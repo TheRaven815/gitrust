@@ -1,0 +1,19 @@
+[package]
+name = "gitrust-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "GPU-accelerated native Rust desktop Git client"
+
+[lints]
+workspace = true
+
+[features]
+default = ["gui"]
+# GPUI desktop shell; disable with `--no-default-features` for headless CLI diagnostics.
+gui = ["dep:gpui"]
+
+[dependencies]
+gitrust-core.workspace = true
+gpui = { workspace = true, optional = true }

@@ -1,0 +1,436 @@
+//! Platform-aware keyboard shortcut definitions (`secondary-*` -> `Ctrl+` on Windows/Linux,
+//! `Cmd+` on macOS) and GPUI action bindings for `GitRust`.
+
+use gitrust_core::Locale;
+
+use crate::strings::t;
+
+/// Human-readable metadata for a registered keyboard shortcut (used by Command Palette and
+/// shortcut hints).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortcutSpec {
+    pub id: &'static str,
+    pub keystroke: &'static str,
+    pub label_en: &'static str,
+    pub label_tr: &'static str,
+    pub category_en: &'static str,
+    pub category_tr: &'static str,
+    pub context: Option<&'static str>,
+}
+
+impl ShortcutSpec {
+    pub const fn label(self, locale: Locale) -> &'static str {
+        t(locale, self.label_en, self.label_tr)
+    }
+
+    pub const fn category(self, locale: Locale) -> &'static str {
+        t(locale, self.category_en, self.category_tr)
+    }
+
+    /// Formats the GPUI keystroke string (`secondary-shift-p`) into a clean platform-native
+    /// display badge (`Ctrl+Shift+P` on Windows/Linux, `⌘⇧P` on macOS).
+    pub fn display_badge(self) -> String {
+        format_keystroke_for_platform(self.keystroke)
+    }
+}
+
+/// Complete catalog of global cockpit shortcuts.
+pub const COCKPIT_SHORTCUTS: &[ShortcutSpec] = &[
+    ShortcutSpec {
+        id: "command_palette",
+        keystroke: "secondary-shift-p",
+        label_en: "Open Command Palette",
+        label_tr: "Komut Paletini Aç",
+        category_en: "Navigation",
+        category_tr: "Gezinme",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "open_repo_picker",
+        keystroke: "secondary-o",
+        label_en: "Switch Repository",
+        label_tr: "Depo Değiştir",
+        category_en: "Repository",
+        category_tr: "Depo",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "open_branch_picker",
+        keystroke: "secondary-t",
+        label_en: "Switch or Filter Branch",
+        label_tr: "Branch Değiştir veya Filtrele",
+        category_en: "Branch",
+        category_tr: "Branch",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "focus_changes",
+        keystroke: "secondary-k",
+        label_en: "Focus Commit & Changes",
+        label_tr: "Commit ve Değişikliklere Odaklan",
+        category_en: "Navigation",
+        category_tr: "Gezinme",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "push_dialog",
+        keystroke: "secondary-shift-k",
+        label_en: "Push to Remote",
+        label_tr: "Uzağa Push Et",
+        category_en: "Sync",
+        category_tr: "Senkronizasyon",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "focus_log",
+        keystroke: "secondary-l",
+        label_en: "Focus Commit Log",
+        label_tr: "Commit Geçmişine Odaklan",
+        category_en: "Navigation",
+        category_tr: "Gezinme",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "toggle_detached_branches",
+        keystroke: "secondary-b",
+        label_en: "Detach / Attach Branches Column in Log",
+        label_tr: "Log İçinde Branch Sütununu Ayır / Birleştir",
+        category_en: "View",
+        category_tr: "Görünüm",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "toggle_sidebar",
+        keystroke: "secondary-\\",
+        label_en: "Toggle Left Sidebar",
+        label_tr: "Sol Kenar Çubuğunu Aç / Kapat",
+        category_en: "View",
+        category_tr: "Görünüm",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "sidebar_tab_1",
+        keystroke: "secondary-1",
+        label_en: "Show Repos Tab",
+        label_tr: "Depolar Sekmesini Göster",
+        category_en: "Sidebar",
+        category_tr: "Kenar Çubuğu",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "sidebar_tab_2",
+        keystroke: "secondary-2",
+        label_en: "Show Changes Tab",
+        label_tr: "Değişiklikler Sekmesini Göster",
+        category_en: "Sidebar",
+        category_tr: "Kenar Çubuğu",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "sidebar_tab_3",
+        keystroke: "secondary-3",
+        label_en: "Show Worktrees Tab",
+        label_tr: "Worktree Sekmesini Göster",
+        category_en: "Sidebar",
+        category_tr: "Kenar Çubuğu",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "sidebar_tab_4",
+        keystroke: "secondary-4",
+        label_en: "Show Stash / Shelf Tab",
+        label_tr: "Stash / Raf Sekmesini Göster",
+        category_en: "Sidebar",
+        category_tr: "Kenar Çubuğu",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "sidebar_tab_5",
+        keystroke: "secondary-5",
+        label_en: "Show Pull Requests Tab",
+        label_tr: "Pull Request Sekmesini Göster",
+        category_en: "Sidebar",
+        category_tr: "Kenar Çubuğu",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "commit_staged",
+        keystroke: "secondary-enter",
+        label_en: "Commit Staged Changes",
+        label_tr: "Hazırlanan Değişiklikleri Commit Et",
+        category_en: "Commit",
+        category_tr: "Commit",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "commit_and_push",
+        keystroke: "secondary-shift-enter",
+        label_en: "Commit & Push",
+        label_tr: "Commit ve Push Et",
+        category_en: "Commit",
+        category_tr: "Commit",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "rename_item",
+        keystroke: "f2",
+        label_en: "Rename Selected Branch or Item",
+        label_tr: "Seçili Branch veya Öğeyi Yeniden Adlandır",
+        category_en: "Branch",
+        category_tr: "Branch",
+        context: Some("CockpitWorkspace"),
+    },
+    ShortcutSpec {
+        id: "nav_prev",
+        keystroke: "left",
+        label_en: "Previous File / Collapse Tree",
+        label_tr: "Önceki Dosya / Ağacı Daralt",
+        category_en: "Navigation",
+        category_tr: "Gezinme",
+        context: Some("CockpitWorkspace"),
+    },
+    ShortcutSpec {
+        id: "nav_next",
+        keystroke: "right",
+        label_en: "Next File / Expand Tree",
+        label_tr: "Sonraki Dosya / Ağacı Genişlet",
+        category_en: "Navigation",
+        category_tr: "Gezinme",
+        context: Some("CockpitWorkspace"),
+    },
+    ShortcutSpec {
+        id: "zoom_in",
+        keystroke: "secondary-=",
+        label_en: "Zoom In UI",
+        label_tr: "Arayüzü Yakınlaştır",
+        category_en: "View",
+        category_tr: "Görünüm",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "zoom_out",
+        keystroke: "secondary--",
+        label_en: "Zoom Out UI",
+        label_tr: "Arayüzü Uzaklaştır",
+        category_en: "View",
+        category_tr: "Görünüm",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "zoom_reset",
+        keystroke: "secondary-0",
+        label_en: "Reset UI Scale (100%)",
+        label_tr: "Arayüz Ölçeğini Sıfırla (%100)",
+        category_en: "View",
+        category_tr: "Görünüm",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "dismiss_overlay",
+        keystroke: "escape",
+        label_en: "Dismiss Overlay or Dialog",
+        label_tr: "Açılır Pencereyi Kapat",
+        category_en: "Navigation",
+        category_tr: "Gezinme",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "focus_next_zone",
+        keystroke: "tab",
+        label_en: "Focus Next Cockpit Region",
+        label_tr: "Sonraki Kokpit Bölgesine Odaklan",
+        category_en: "Accessibility",
+        category_tr: "Erişilebilirlik",
+        context: Some("CockpitWorkspace"),
+    },
+    ShortcutSpec {
+        id: "focus_prev_zone",
+        keystroke: "shift-tab",
+        label_en: "Focus Previous Cockpit Region",
+        label_tr: "Önceki Kokpit Bölgesine Odaklan",
+        category_en: "Accessibility",
+        category_tr: "Erişilebilirlik",
+        context: Some("CockpitWorkspace"),
+    },
+    ShortcutSpec {
+        id: "toggle_high_contrast",
+        keystroke: "alt-shift-h",
+        label_en: "Toggle High Contrast Mode",
+        label_tr: "Yüksek Kontrast Modunu Aç / Kapat",
+        category_en: "Accessibility",
+        category_tr: "Erişilebilirlik",
+        context: None,
+    },
+];
+
+/// Formats a GPUI keystroke specification into a compact platform-appropriate shortcut label.
+pub fn format_keystroke_for_platform(keystroke: &str) -> String {
+    let is_macos = cfg!(target_os = "macos");
+    let mut tokens: Vec<String> = Vec::new();
+    let mut parts = keystroke.split('-').peekable();
+
+    while let Some(part) = parts.next() {
+        // Preserve trailing literal `-` (e.g., `secondary--` splits into `["secondary", "", ""]`).
+        if part.is_empty() && parts.peek().is_some() {
+            tokens.push("-".to_string());
+            let _ = parts.next();
+            continue;
+        }
+        let formatted = match part {
+            "secondary" => {
+                if is_macos {
+                    "Cmd"
+                } else {
+                    "Ctrl"
+                }
+            }
+            "ctrl" => "Ctrl",
+            "shift" => "Shift",
+            "alt" => {
+                if is_macos {
+                    "Opt"
+                } else {
+                    "Alt"
+                }
+            }
+            "enter" => "Enter",
+            "tab" => "Tab",
+            "escape" => "Esc",
+            "left" => "←",
+            "right" => "→",
+            "up" => "↑",
+            "down" => "↓",
+            "f2" => "F2",
+            "\\" => "\\",
+            other => {
+                tokens.push(other.to_ascii_uppercase());
+                continue;
+            }
+        };
+        tokens.push(formatted.to_string());
+    }
+
+    tokens.join("+")
+}
+
+#[cfg(feature = "gui")]
+pub mod gpui_actions {
+    use gpui::{App, KeyBinding, actions};
+
+    actions!(
+        gitrust,
+        [
+            OpenCommandPalette,
+            OpenRepoPicker,
+            OpenBranchPicker,
+            FocusChanges,
+            OpenPushDialog,
+            FocusLog,
+            ToggleDetachedBranches,
+            ToggleSidebar,
+            SelectSidebarTab1,
+            SelectSidebarTab2,
+            SelectSidebarTab3,
+            SelectSidebarTab4,
+            SelectSidebarTab5,
+            CommitStaged,
+            CommitAndPush,
+            RenameSelected,
+            NavigatePrev,
+            NavigateNext,
+            ZoomIn,
+            ZoomOut,
+            ZoomReset,
+            DismissOverlay,
+            ToggleInspectorDock,
+            CycleTheme,
+            ToggleHighContrast,
+            ToggleLocale,
+            FocusNextZone,
+            FocusPrevZone,
+            ActivateFocusedZone,
+        ]
+    );
+
+    /// Registers all `GitRust` keyboard shortcuts into the GPUI application keymap.
+    pub fn register_keybindings(cx: &mut App) {
+        cx.bind_keys([
+            KeyBinding::new("secondary-shift-p", OpenCommandPalette, None),
+            KeyBinding::new("secondary-o", OpenRepoPicker, None),
+            KeyBinding::new("secondary-t", OpenBranchPicker, None),
+            KeyBinding::new("secondary-k", FocusChanges, None),
+            KeyBinding::new("secondary-shift-k", OpenPushDialog, None),
+            KeyBinding::new("secondary-l", FocusLog, None),
+            KeyBinding::new("secondary-b", ToggleDetachedBranches, None),
+            KeyBinding::new("secondary-\\", ToggleSidebar, None),
+            KeyBinding::new("secondary-1", SelectSidebarTab1, None),
+            KeyBinding::new("secondary-2", SelectSidebarTab2, None),
+            KeyBinding::new("secondary-3", SelectSidebarTab3, None),
+            KeyBinding::new("secondary-4", SelectSidebarTab4, None),
+            KeyBinding::new("secondary-5", SelectSidebarTab5, None),
+            KeyBinding::new("secondary-enter", CommitStaged, None),
+            KeyBinding::new("secondary-shift-enter", CommitAndPush, None),
+            KeyBinding::new("f2", RenameSelected, Some("CockpitWorkspace")),
+            KeyBinding::new("left", NavigatePrev, Some("CockpitWorkspace")),
+            KeyBinding::new("right", NavigateNext, Some("CockpitWorkspace")),
+            KeyBinding::new("secondary-=", ZoomIn, None),
+            KeyBinding::new("secondary-+", ZoomIn, None),
+            KeyBinding::new("secondary--", ZoomOut, None),
+            KeyBinding::new("secondary-0", ZoomReset, None),
+            KeyBinding::new("escape", DismissOverlay, None),
+            KeyBinding::new("tab", FocusNextZone, Some("CockpitWorkspace")),
+            KeyBinding::new("shift-tab", FocusPrevZone, Some("CockpitWorkspace")),
+            KeyBinding::new("enter", ActivateFocusedZone, Some("CockpitWorkspace")),
+            KeyBinding::new("alt-shift-h", ToggleHighContrast, None),
+        ]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_keystrokes_cleanly() {
+        let palette = format_keystroke_for_platform("secondary-shift-p");
+        let zoom_out = format_keystroke_for_platform("secondary--");
+        let sidebar = format_keystroke_for_platform("secondary-\\");
+        assert!(palette.ends_with("+Shift+P"));
+        assert!(zoom_out.ends_with("+-"));
+        assert!(sidebar.ends_with("+\\"));
+        assert_eq!(format_keystroke_for_platform("f2"), "F2");
+        assert_eq!(format_keystroke_for_platform("left"), "←");
+    }
+
+    #[test]
+    fn shortcut_catalog_contains_all_required_bindings() {
+        let required = [
+            "secondary-o",
+            "secondary-k",
+            "secondary-shift-k",
+            "secondary-t",
+            "secondary-l",
+            "secondary-b",
+            "secondary-\\",
+            "secondary-1",
+            "secondary-2",
+            "secondary-3",
+            "secondary-4",
+            "secondary-5",
+            "secondary-enter",
+            "secondary-shift-p",
+            "secondary-=",
+            "secondary--",
+            "secondary-0",
+            "f2",
+            "left",
+            "right",
+        ];
+        for key in required {
+            assert!(
+                COCKPIT_SHORTCUTS.iter().any(|s| s.keystroke == key),
+                "missing required shortcut {key}"
+            );
+        }
+    }
+}

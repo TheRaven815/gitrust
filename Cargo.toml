@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/gitrust-core",
+    "crates/gitrust-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+authors = ["GitRust Contributors"]
+
+[workspace.dependencies]
+gitrust-core = { path = "crates/gitrust-core" }
+gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
+notify = "7.0"
+pulldown-cmark = { version = "0.12", default-features = false }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
+thiserror = "2.0"
+toml = "0.8"
+ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs", "gzip", "json"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+# Pragmatic allowances for clean desktop/systems Rust
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+cast_possible_wrap = "allow"
+
+# Keep debug builds fast and UI silky-smooth at 120Hz+ by fully optimizing third-party crates
+# (`gpui`, `taffy`, `resvg`, `syntect`) while stripping their debuginfo.
+[profile.dev.package."*"]
+debug = false
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

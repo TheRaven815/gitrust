@@ -1,0 +1,782 @@
+//! Working tree status (`git status --porcelain=v2 -z`), dual-mode staging models
+//! (Unified pure-UI selection vs Classic Staged/Unstaged tri-state tree), `.gitignore` editing,
+//! and safe discard/stage/unstage commands.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use crate::error::{CoreError, CoreResult};
+use crate::git_cli::GitCommand;
+use crate::platform::strip_verbatim_prefix;
+use crate::runtime::repo_write_lock;
+use crate::worktree::{SyncCounts, resolve_git_dirs};
+
+/// File change classification matching Git porcelain status badges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileStatusKind {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Untracked,
+    Conflicted,
+}
+
+impl FileStatusKind {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Modified => "M",
+            Self::Added => "A",
+            Self::Deleted => "D",
+            Self::Renamed => "R",
+            Self::Untracked => "U",
+            Self::Conflicted => "!",
+        }
+    }
+}
+
+/// Dual-mode commit tree staging UX.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StagingMode {
+    /// Default modern mode: checkboxes live in UI state, rows never jump on toggle, atomic commit.
+    #[default]
+    Unified,
+    /// Classic mode: directly mirrors Git's Staged (index) and Unstaged (working tree) sections.
+    Classic,
+}
+
+/// Tri-state checkbox state for directories and partially-staged files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TriCheckState {
+    Unchecked,
+    Partial,
+    Checked,
+}
+
+impl TriCheckState {
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::Unchecked => " ",
+            Self::Partial => "−",
+            Self::Checked => "✓",
+        }
+    }
+}
+
+/// Single file entry parsed from `git status --porcelain=v2 -z`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusEntry {
+    pub path: String,
+    pub orig_path: Option<String>,
+    pub index_status: Option<FileStatusKind>,
+    pub worktree_status: Option<FileStatusKind>,
+    pub is_untracked: bool,
+    pub is_conflicted: bool,
+}
+
+impl StatusEntry {
+    /// Returns the most prominent status badge for Unified list/tree rendering.
+    pub const fn primary_status(&self) -> FileStatusKind {
+        if self.is_conflicted {
+            return FileStatusKind::Conflicted;
+        }
+        if self.is_untracked {
+            return FileStatusKind::Untracked;
+        }
+        if let Some(ws) = self.worktree_status {
+            return ws;
+        }
+        if let Some(is) = self.index_status {
+            return is;
+        }
+        FileStatusKind::Modified
+    }
+
+    pub const fn has_staged(&self) -> bool {
+        self.index_status.is_some()
+    }
+
+    pub const fn has_unstaged(&self) -> bool {
+        self.worktree_status.is_some() || self.is_untracked || self.is_conflicted
+    }
+
+    /// Classic-mode tri-state representing this file's Git index staging status.
+    pub const fn classic_check_state(&self) -> TriCheckState {
+        match (self.has_staged(), self.has_unstaged()) {
+            (true, false) => TriCheckState::Checked,
+            (true, true) => TriCheckState::Partial,
+            (false, _) => TriCheckState::Unchecked,
+        }
+    }
+}
+
+/// Full parsed working tree + branch header snapshot.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct WorkingTreeStatus {
+    pub branch: Option<String>,
+    pub head_oid: Option<String>,
+    pub upstream: Option<String>,
+    pub counts: SyncCounts,
+    pub is_detached: bool,
+    pub is_unborn: bool,
+    pub has_conflicts: bool,
+    pub entries: Vec<StatusEntry>,
+}
+
+/// Hierarchical folder tree node for rendering changes in tree view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StatusTreeNode {
+    Directory {
+        name: String,
+        full_path: String,
+        check_state: TriCheckState,
+        children: Vec<Self>,
+    },
+    File {
+        name: String,
+        entry_index: usize,
+        check_state: TriCheckState,
+    },
+}
+
+/// Pure-UI selection state for **Unified View** so checking/unchecking files or folders never
+/// causes rows to jump between sections.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UnifiedSelection {
+    selected: BTreeSet<String>,
+}
+
+impl UnifiedSelection {
+    /// Initializes Unified selection with all non-conflicted changed files checked by default.
+    pub fn select_all_from(entries: &[StatusEntry]) -> Self {
+        let selected = entries
+            .iter()
+            .filter(|e| !e.is_conflicted)
+            .map(|e| e.path.clone())
+            .collect();
+        Self { selected }
+    }
+
+    /// Synchronizes selection with a freshly refreshed status list: drops disappeared paths while
+    /// preserving existing toggles and optionally auto-selecting newly appeared files.
+    pub fn reconcile(&mut self, entries: &[StatusEntry], known_paths: &BTreeSet<String>) {
+        let current_set: BTreeSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+        self.selected.retain(|p| current_set.contains(p.as_str()));
+        for entry in entries {
+            if !entry.is_conflicted && !known_paths.contains(&entry.path) {
+                self.selected.insert(entry.path.clone());
+            }
+        }
+    }
+
+    pub fn is_selected(&self, path: &str) -> bool {
+        self.selected.contains(path)
+    }
+
+    pub fn toggle_file(&mut self, path: &str) {
+        if !self.selected.remove(path) {
+            self.selected.insert(path.to_string());
+        }
+    }
+
+    pub fn toggle_directory(&mut self, dir_prefix: &str, entries: &[StatusEntry]) {
+        let prefix = if dir_prefix.ends_with('/') {
+            dir_prefix.to_string()
+        } else {
+            format!("{dir_prefix}/")
+        };
+        let matching: Vec<&str> = entries
+            .iter()
+            .filter(|e| !e.is_conflicted && e.path.starts_with(&prefix))
+            .map(|e| e.path.as_str())
+            .collect();
+        let all_selected =
+            !matching.is_empty() && matching.iter().all(|p| self.selected.contains(*p));
+        if all_selected {
+            for p in matching {
+                self.selected.remove(p);
+            }
+        } else {
+            for p in matching {
+                self.selected.insert(p.to_string());
+            }
+        }
+    }
+
+    pub fn selected_paths(&self) -> Vec<String> {
+        self.selected.iter().cloned().collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.selected.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.selected.is_empty()
+    }
+}
+
+/// Runs `git status --porcelain=v2 -z --branch --untracked-files=all` and parses the output.
+pub fn read_working_tree_status(repo_root: &Path) -> CoreResult<WorkingTreeStatus> {
+    let clean = strip_verbatim_prefix(repo_root);
+    let out = GitCommand::in_repo(&clean)
+        .args([
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--branch",
+            "--untracked-files=all",
+        ])
+        .run_checked()?;
+    Ok(parse_porcelain_v2_z(&out.stdout))
+}
+
+/// Parses raw NUL-delimited bytes emitted by `git status --porcelain=v2 -z --branch`.
+pub fn parse_porcelain_v2_z(raw: &[u8]) -> WorkingTreeStatus {
+    let mut status = WorkingTreeStatus::default();
+    let records: Vec<&[u8]> = raw.split(|&b| b == 0).collect();
+    let mut i = 0;
+
+    while i < records.len() {
+        let rec = records[i];
+        i += 1;
+        if rec.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(rec);
+
+        if let Some(rest) = text.strip_prefix("# ") {
+            parse_branch_header(rest, &mut status);
+            continue;
+        }
+
+        if let Some(rest) = text.strip_prefix("1 ") {
+            // Ordinary changed entry: `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>`
+            let mut parts = rest.splitn(8, ' ');
+            let xy = parts.next().unwrap_or("..");
+            let path = parts.nth(6).unwrap_or("");
+            if !path.is_empty() {
+                let (index_status, worktree_status) = parse_xy(xy);
+                status.entries.push(StatusEntry {
+                    path: path.to_string(),
+                    orig_path: None,
+                    index_status,
+                    worktree_status,
+                    is_untracked: false,
+                    is_conflicted: false,
+                });
+            }
+            continue;
+        }
+
+        if let Some(rest) = text.strip_prefix("2 ") {
+            // Renamed or copied entry: `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>\0`
+            let mut parts = rest.splitn(9, ' ');
+            let xy = parts.next().unwrap_or("..");
+            let path = parts.nth(7).unwrap_or("");
+            let orig_path = records
+                .get(i)
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .filter(|s| !s.is_empty());
+            if i < records.len() {
+                i += 1;
+            }
+            if !path.is_empty() {
+                let (mut index_status, worktree_status) = parse_xy(xy);
+                if index_status.is_none() {
+                    index_status = Some(FileStatusKind::Renamed);
+                }
+                status.entries.push(StatusEntry {
+                    path: path.to_string(),
+                    orig_path,
+                    index_status,
+                    worktree_status,
+                    is_untracked: false,
+                    is_conflicted: false,
+                });
+            }
+            continue;
+        }
+
+        if let Some(rest) = text.strip_prefix("u ") {
+            // Unmerged (conflicted) entry: `u <xy> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
+            let mut parts = rest.splitn(10, ' ');
+            let path = parts.nth(9).unwrap_or("");
+            if !path.is_empty() {
+                status.has_conflicts = true;
+                status.entries.push(StatusEntry {
+                    path: path.to_string(),
+                    orig_path: None,
+                    index_status: Some(FileStatusKind::Conflicted),
+                    worktree_status: Some(FileStatusKind::Conflicted),
+                    is_untracked: false,
+                    is_conflicted: true,
+                });
+            }
+            continue;
+        }
+
+        if let Some(path) = text.strip_prefix("? ")
+            && !path.is_empty()
+        {
+            status.entries.push(StatusEntry {
+                path: path.to_string(),
+                orig_path: None,
+                index_status: None,
+                worktree_status: None,
+                is_untracked: true,
+                is_conflicted: false,
+            });
+        }
+    }
+
+    status.entries.sort_by(|a, b| a.path.cmp(&b.path));
+    status
+}
+
+fn parse_branch_header(rest: &str, status: &mut WorkingTreeStatus) {
+    if let Some(oid) = rest.strip_prefix("branch.oid ") {
+        let trimmed = oid.trim();
+        if trimmed == "(initial)" {
+            status.is_unborn = true;
+            status.head_oid = None;
+        } else {
+            status.head_oid = Some(trimmed.to_string());
+        }
+    } else if let Some(head) = rest.strip_prefix("branch.head ") {
+        let trimmed = head.trim();
+        if trimmed == "(detached)" {
+            status.is_detached = true;
+            status.branch = None;
+        } else {
+            status.is_detached = false;
+            status.branch = Some(trimmed.to_string());
+        }
+    } else if let Some(up) = rest.strip_prefix("branch.upstream ") {
+        let trimmed = up.trim();
+        if !trimmed.is_empty() {
+            status.upstream = Some(trimmed.to_string());
+        }
+    } else if let Some(ab) = rest.strip_prefix("branch.ab ") {
+        let mut iter = ab.split_whitespace();
+        let ahead = iter
+            .next()
+            .and_then(|s| s.strip_prefix('+'))
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        let behind = iter
+            .next()
+            .and_then(|s| s.strip_prefix('-'))
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        status.counts = SyncCounts { ahead, behind };
+    }
+}
+
+fn parse_xy(xy: &str) -> (Option<FileStatusKind>, Option<FileStatusKind>) {
+    let mut chars = xy.chars();
+    let x = chars.next().unwrap_or('.');
+    let y = chars.next().unwrap_or('.');
+    (map_porcelain_code(x), map_porcelain_code(y))
+}
+
+const fn map_porcelain_code(ch: char) -> Option<FileStatusKind> {
+    match ch {
+        'M' | 'T' => Some(FileStatusKind::Modified),
+        'A' => Some(FileStatusKind::Added),
+        'D' => Some(FileStatusKind::Deleted),
+        'R' | 'C' => Some(FileStatusKind::Renamed),
+        'U' => Some(FileStatusKind::Conflicted),
+        _ => None,
+    }
+}
+
+/// Builds a sorted folder tree from `entries`, aggregating exact tri-state checkboxes for every
+/// directory based on `file_check_state`.
+pub fn build_status_tree<F>(entries: &[StatusEntry], file_check_state: F) -> Vec<StatusTreeNode>
+where
+    F: Fn(&StatusEntry) -> TriCheckState,
+{
+    #[derive(Default)]
+    struct DirBuilder {
+        dirs: BTreeMap<String, DirBuilder>,
+        files: Vec<(String, usize, TriCheckState)>,
+    }
+
+    impl DirBuilder {
+        fn build(self, prefix: &str) -> (Vec<StatusTreeNode>, TriCheckState) {
+            let mut nodes = Vec::new();
+            let mut saw_checked = false;
+            let mut saw_unchecked = false;
+            let mut saw_partial = false;
+
+            for (dir_name, child) in self.dirs {
+                let full_path = if prefix.is_empty() {
+                    dir_name.clone()
+                } else {
+                    format!("{prefix}/{dir_name}")
+                };
+                let (children, state) = child.build(&full_path);
+                record_state(
+                    state,
+                    &mut saw_checked,
+                    &mut saw_unchecked,
+                    &mut saw_partial,
+                );
+                nodes.push(StatusTreeNode::Directory {
+                    name: dir_name,
+                    full_path,
+                    check_state: state,
+                    children,
+                });
+            }
+
+            let mut files = self.files;
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, entry_index, state) in files {
+                record_state(
+                    state,
+                    &mut saw_checked,
+                    &mut saw_unchecked,
+                    &mut saw_partial,
+                );
+                nodes.push(StatusTreeNode::File {
+                    name,
+                    entry_index,
+                    check_state: state,
+                });
+            }
+
+            let combined = combine_states(saw_checked, saw_unchecked, saw_partial);
+            (nodes, combined)
+        }
+    }
+
+    let mut root = DirBuilder::default();
+    for (idx, entry) in entries.iter().enumerate() {
+        let state = file_check_state(entry);
+        let segments: Vec<&str> = entry.path.split('/').filter(|s| !s.is_empty()).collect();
+        let Some((file_name, dirs)) = segments.split_last() else {
+            continue;
+        };
+        let mut cursor = &mut root;
+        for &dir in dirs {
+            cursor = cursor.dirs.entry(dir.to_string()).or_default();
+        }
+        cursor.files.push(((*file_name).to_string(), idx, state));
+    }
+
+    root.build("").0
+}
+
+const fn record_state(
+    state: TriCheckState,
+    saw_checked: &mut bool,
+    saw_unchecked: &mut bool,
+    saw_partial: &mut bool,
+) {
+    match state {
+        TriCheckState::Checked => *saw_checked = true,
+        TriCheckState::Unchecked => *saw_unchecked = true,
+        TriCheckState::Partial => *saw_partial = true,
+    }
+}
+
+const fn combine_states(
+    saw_checked: bool,
+    saw_unchecked: bool,
+    saw_partial: bool,
+) -> TriCheckState {
+    if saw_partial || (saw_checked && saw_unchecked) {
+        TriCheckState::Partial
+    } else if saw_checked {
+        TriCheckState::Checked
+    } else {
+        TriCheckState::Unchecked
+    }
+}
+
+/// Stages one or more paths into the Git index (`git add -- <paths>`).
+pub fn stage_paths(repo_root: &Path, paths: &[String]) -> CoreResult<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    GitCommand::in_repo(&dirs.worktree_root)
+        .args(["add", "--all", "--"])
+        .args(paths)
+        .run_checked()?;
+    Ok(())
+}
+
+/// Unstages one or more paths from the Git index (handles unborn `HEAD` safely via `git rm --cached`).
+pub fn unstage_paths(repo_root: &Path, paths: &[String]) -> CoreResult<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let has_head = GitCommand::in_repo(&dirs.worktree_root)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()?
+        .success();
+
+    if has_head {
+        GitCommand::in_repo(&dirs.worktree_root)
+            .args(["reset", "-q", "HEAD", "--"])
+            .args(paths)
+            .run_checked()?;
+    } else {
+        GitCommand::in_repo(&dirs.worktree_root)
+            .args(["rm", "--cached", "-q", "--ignore-unmatch", "--"])
+            .args(paths)
+            .run_checked()?;
+    }
+    Ok(())
+}
+
+/// Discards working-tree changes for the given paths.
+///
+/// Tracked files are restored from the index (`git checkout -- <path>`); untracked files are
+/// deleted from disk only when `remove_untracked` is `true`.
+pub fn discard_paths(
+    repo_root: &Path,
+    entries: &[StatusEntry],
+    remove_untracked: bool,
+) -> CoreResult<()> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut tracked_paths = Vec::new();
+    let mut untracked_paths = Vec::new();
+
+    for entry in entries {
+        if entry.is_untracked {
+            untracked_paths.push(entry.path.clone());
+        } else {
+            tracked_paths.push(entry.path.clone());
+        }
+    }
+
+    if !tracked_paths.is_empty() {
+        // Restore working tree files from index (or HEAD if newly added in index).
+        GitCommand::in_repo(&dirs.worktree_root)
+            .args(["checkout", "--"])
+            .args(&tracked_paths)
+            .run_checked()?;
+    }
+
+    if remove_untracked {
+        for rel in untracked_paths {
+            let full = dirs.worktree_root.join(&rel);
+            if full.is_dir() {
+                std::fs::remove_dir_all(&full)
+                    .map_err(|e| CoreError::io(format!("removing untracked dir {rel}"), e))?;
+            } else if full.exists() {
+                std::fs::remove_file(&full)
+                    .map_err(|e| CoreError::io(format!("removing untracked file {rel}"), e))?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Appends a file path or extension pattern (`*.ext`) to `<repo_root>/.gitignore` without
+/// duplicating existing rules, returning the exact pattern written.
+pub fn add_to_gitignore(
+    repo_root: &Path,
+    relative_path: &str,
+    by_extension: bool,
+) -> CoreResult<String> {
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let normalized = relative_path.trim().replace('\\', "/");
+    if normalized.is_empty() {
+        return Err(CoreError::invalid_input("path for .gitignore is empty"));
+    }
+
+    let pattern = if by_extension {
+        let ext = Path::new(&normalized)
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::invalid_input(format!("`{normalized}` has no file extension"))
+            })?;
+        format!("*.{ext}")
+    } else {
+        normalized
+    };
+
+    let gitignore_path = dirs.worktree_root.join(".gitignore");
+    let mut existing = if gitignore_path.is_file() {
+        std::fs::read_to_string(&gitignore_path)
+            .map_err(|e| CoreError::io("reading .gitignore", e))?
+    } else {
+        String::new()
+    };
+
+    if existing.lines().any(|line| line.trim() == pattern) {
+        return Ok(pattern);
+    }
+
+    let newline = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        existing.push_str(newline);
+    }
+    existing.push_str(&pattern);
+    existing.push_str(newline);
+
+    std::fs::write(&gitignore_path, existing)
+        .map_err(|e| CoreError::io("writing .gitignore", e))?;
+    Ok(pattern)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn create_test_repo(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("gitrust_status_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).expect("create src");
+
+        GitCommand::in_repo(&dir)
+            .args(["init", "-b", "main"])
+            .run_checked()
+            .expect("init");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.email", "test@gitrust.dev"])
+            .run_checked()
+            .expect("email");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.name", "GitRust Test"])
+            .run_checked()
+            .expect("name");
+        std::fs::write(dir.join("src").join("lib.rs"), "pub fn a() {}\n").expect("write lib");
+        std::fs::write(dir.join("src").join("main.rs"), "fn main() {}\n").expect("write main");
+        GitCommand::in_repo(&dir)
+            .args(["add", "."])
+            .run_checked()
+            .expect("add");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "initial"])
+            .run_checked()
+            .expect("commit");
+        dir
+    }
+
+    #[test]
+    fn parses_status_builds_tri_state_tree_and_manages_gitignore() {
+        let repo = create_test_repo("tree");
+
+        // Modify src/lib.rs and stage it; modify src/main.rs unstaged; add untracked temp.log
+        std::fs::write(repo.join("src").join("lib.rs"), "pub fn a() -> i32 { 1 }\n").expect("mod");
+        stage_paths(&repo, &["src/lib.rs".to_string()]).expect("stage lib.rs");
+        std::fs::write(
+            repo.join("src").join("main.rs"),
+            "fn main() { println!(\"hi\"); }\n",
+        )
+        .expect("mod main");
+        std::fs::write(repo.join("debug.log"), "trace\n").expect("write log");
+
+        let status = read_working_tree_status(&repo).expect("read status");
+        assert_eq!(status.branch.as_deref(), Some("main"));
+        assert_eq!(status.entries.len(), 3);
+
+        // Build Classic tri-state tree: `src` has one staged (`lib.rs`) + one unstaged (`main.rs`) -> Partial!
+        let tree = build_status_tree(&status.entries, StatusEntry::classic_check_state);
+        let src_node = tree
+            .iter()
+            .find(|n| matches!(n, StatusTreeNode::Directory { name, .. } if name == "src"))
+            .expect("src directory node");
+        assert!(matches!(
+            src_node,
+            StatusTreeNode::Directory {
+                check_state: TriCheckState::Partial,
+                ..
+            }
+        ));
+
+        // Add `*.log` to .gitignore -> debug.log disappears from untracked list
+        let pattern = add_to_gitignore(&repo, "debug.log", true).expect("gitignore");
+        assert_eq!(pattern, "*.log");
+        let after_ignore = read_working_tree_status(&repo).expect("status after ignore");
+        assert!(after_ignore.entries.iter().all(|e| e.path != "debug.log"));
+
+        // Discard unstaged modification to src/main.rs
+        let main_entry = after_ignore
+            .entries
+            .iter()
+            .find(|e| e.path == "src/main.rs")
+            .cloned()
+            .expect("main.rs entry");
+        discard_paths(&repo, &[main_entry], false).expect("discard main.rs");
+        let after_discard = read_working_tree_status(&repo).expect("status after discard");
+        assert!(
+            after_discard
+                .entries
+                .iter()
+                .all(|e| e.path != "src/main.rs")
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn unified_selection_toggles_without_jumping() {
+        let entries = vec![
+            StatusEntry {
+                path: "src/a.rs".into(),
+                orig_path: None,
+                index_status: None,
+                worktree_status: Some(FileStatusKind::Modified),
+                is_untracked: false,
+                is_conflicted: false,
+            },
+            StatusEntry {
+                path: "src/b.rs".into(),
+                orig_path: None,
+                index_status: None,
+                worktree_status: None,
+                is_untracked: true,
+                is_conflicted: false,
+            },
+        ];
+
+        let mut sel = UnifiedSelection::select_all_from(&entries);
+        assert_eq!(sel.len(), 2);
+        sel.toggle_file("src/a.rs");
+        assert!(!sel.is_selected("src/a.rs"));
+        assert!(sel.is_selected("src/b.rs"));
+
+        sel.toggle_directory("src", &entries);
+        assert_eq!(sel.len(), 2);
+        sel.toggle_directory("src", &entries);
+        assert!(sel.is_empty());
+    }
+}

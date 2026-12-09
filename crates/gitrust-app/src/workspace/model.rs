@@ -1,0 +1,818 @@
+//! Pure-Rust state model and responsive layout geometry for `GitRust`'s 3-column cockpit.
+
+use std::collections::BTreeMap;
+
+use gitrust_core::{
+    CommitFileChange, CommitRecord, CommitRefKind, FileStatusKind, GraphRowLayout, Locale,
+    StatusEntry, WorktreeId, WorktreeRecord, current_unix_secs, format_relative_timestamp,
+};
+
+/// Far-left activity rail destinations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActivityRailTab {
+    Git,
+    Files,
+    GitHub,
+    Settings,
+}
+
+/// Top segmented tabs inside the resizable left sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SidebarTab {
+    Repos,
+    Changes,
+    Worktrees,
+    Stashes,
+    Prs,
+}
+
+/// Center main workspace tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CenterTab {
+    Log,
+    Changes,
+    CommitDiff,
+    FileViewer,
+    StashDiff,
+    PrDiff,
+    Conflicts,
+    FileHistory,
+    Compare,
+    RepoManage,
+}
+
+/// Dock placement of the Commit Inspector panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InspectorDock {
+    Right,
+    Bottom,
+    Hidden,
+}
+
+/// Layout mode for rendering working-tree changes in the sidebar.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChangesListLayout {
+    #[default]
+    Tree,
+    Flat,
+}
+
+/// Live network sync indicator shown in the Top Chrome Bar Fetch/Pull/Push buttons.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SyncActivity {
+    #[default]
+    Idle,
+    Fetching {
+        percent: u8,
+        detail: String,
+    },
+    Pulling {
+        percent: u8,
+        detail: String,
+    },
+    Pushing {
+        percent: u8,
+        detail: String,
+    },
+    Cloning {
+        percent: u8,
+        detail: String,
+    },
+}
+
+impl SyncActivity {
+    pub const fn is_busy(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+}
+
+/// Sidebar/picker repository summary entry.
+#[derive(Debug, Clone)]
+pub struct RepoSummary {
+    pub worktree_id: Option<WorktreeId>,
+    pub name: String,
+    pub path: String,
+    pub active_branch: String,
+    pub linked_worktree: Option<String>,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub dirty_count: usize,
+    pub last_fetched: Option<String>,
+    pub is_missing: bool,
+    pub is_real_repo: bool,
+}
+
+impl RepoSummary {
+    pub fn from_worktree_record(rec: &WorktreeRecord) -> Self {
+        let path_str = rec.path.to_string_lossy().into_owned();
+        let name = if rec.display_name.trim().is_empty() {
+            rec.path
+                .file_name()
+                .map_or_else(|| path_str.clone(), |s| s.to_string_lossy().into_owned())
+        } else {
+            rec.display_name.clone()
+        };
+        let expected_primary_git = rec.path.join(".git");
+        let is_linked = rec
+            .common_dir
+            .as_ref()
+            .is_some_and(|cd| cd != &expected_primary_git);
+        let linked_worktree = is_linked.then(|| name.clone());
+        Self {
+            worktree_id: Some(rec.id),
+            name,
+            path: path_str,
+            active_branch: rec
+                .cached_branch
+                .clone()
+                .unwrap_or_else(|| "main".to_string()),
+            linked_worktree,
+            upstream: rec.cached_upstream.clone(),
+            ahead: rec.cached_counts.ahead,
+            behind: rec.cached_counts.behind,
+            dirty_count: 0,
+            last_fetched: None,
+            is_missing: rec.is_missing || !rec.path.exists(),
+            is_real_repo: true,
+        }
+    }
+}
+
+/// Real Git worktree entry discovered via `git worktree list --porcelain`.
+#[derive(Debug, Clone)]
+pub struct WorktreeItem {
+    pub path: String,
+    pub branch: String,
+    pub head_sha: String,
+    pub is_main: bool,
+    pub is_bare: bool,
+}
+
+/// Real Git stash entry discovered via `git stash list`.
+#[derive(Debug, Clone)]
+pub struct StashItem {
+    pub reference: String,
+    pub message: String,
+}
+
+/// Branch / tag classification inside the Branches & Tags drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefKind {
+    Head,
+    Local,
+    Remote,
+    Tag,
+}
+
+/// Entry inside the Branches & Tags drawer and Branch Picker popover.
+#[derive(Debug, Clone)]
+pub struct BranchEntry {
+    pub name: String,
+    pub kind: RefKind,
+    pub favorite: bool,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+impl BranchEntry {
+    /// Returns `(Some(folder), leaf)` if the branch contains a `/` namespace (e.g., `feature/ui`),
+    /// otherwise `(None, name)`.
+    pub fn split_folder(&self) -> (Option<&str>, &str) {
+        if let Some((folder, rest)) = self.name.split_once('/') {
+            (Some(folder), rest)
+        } else {
+            (None, self.name.as_str())
+        }
+    }
+}
+
+/// File change status badge matching Git porcelain codes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FileChangeStatus {
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    Untracked,
+    Conflicted,
+}
+
+impl FileChangeStatus {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Modified => "M",
+            Self::Added => "A",
+            Self::Deleted => "D",
+            Self::Renamed => "R",
+            Self::Untracked => "U",
+            Self::Conflicted => "!",
+        }
+    }
+
+    pub const fn from_core(kind: FileStatusKind) -> Self {
+        match kind {
+            FileStatusKind::Modified => Self::Modified,
+            FileStatusKind::Added => Self::Added,
+            FileStatusKind::Deleted => Self::Deleted,
+            FileStatusKind::Renamed => Self::Renamed,
+            FileStatusKind::Untracked => Self::Untracked,
+            FileStatusKind::Conflicted => Self::Conflicted,
+        }
+    }
+
+    pub const fn to_core(self) -> FileStatusKind {
+        match self {
+            Self::Modified => FileStatusKind::Modified,
+            Self::Added => FileStatusKind::Added,
+            Self::Deleted => FileStatusKind::Deleted,
+            Self::Renamed => FileStatusKind::Renamed,
+            Self::Untracked => FileStatusKind::Untracked,
+            Self::Conflicted => FileStatusKind::Conflicted,
+        }
+    }
+}
+
+/// Changed file entry for both working tree Changes and Commit Inspector changed-files list.
+#[derive(Debug, Clone)]
+pub struct ChangedFileEntry {
+    pub path: String,
+    pub status: FileChangeStatus,
+    pub additions: u32,
+    pub deletions: u32,
+    pub staged: bool,
+    pub unstaged: bool,
+}
+
+impl ChangedFileEntry {
+    pub fn from_status_entry(entry: &StatusEntry) -> Self {
+        Self {
+            path: entry.path.clone(),
+            status: FileChangeStatus::from_core(entry.primary_status()),
+            additions: 0,
+            deletions: 0,
+            staged: entry.has_staged(),
+            unstaged: entry.has_unstaged(),
+        }
+    }
+
+    pub fn from_commit_file(change: &CommitFileChange) -> Self {
+        Self {
+            path: change.path.clone(),
+            status: FileChangeStatus::from_core(change.status),
+            additions: change.additions,
+            deletions: change.deletions,
+            staged: true,
+            unstaged: false,
+        }
+    }
+}
+
+/// Commit entry rendered in the virtualized Commit Log and inspected in the Inspector panel.
+#[derive(Debug, Clone)]
+pub struct CommitEntry {
+    pub sha: String,
+    pub short_sha: String,
+    pub summary: String,
+    pub body: String,
+    pub author: String,
+    pub relative_time: String,
+    pub iso_date: String,
+    pub parents: Vec<String>,
+    pub refs: Vec<(RefKind, String)>,
+    pub lane: usize,
+    pub graph: Option<GraphRowLayout>,
+    pub changed_files: Vec<ChangedFileEntry>,
+    pub containing_branches: Vec<String>,
+    pub containing_tags: Vec<String>,
+}
+
+impl CommitEntry {
+    pub fn from_core(rec: &CommitRecord, graph: GraphRowLayout, locale: Locale) -> Self {
+        let now = current_unix_secs();
+        let relative_time =
+            format_relative_timestamp(rec.author_timestamp, now, &rec.author_date_iso, locale);
+        let refs = rec
+            .refs
+            .iter()
+            .map(|(k, name)| {
+                let mapped = match k {
+                    CommitRefKind::Head => RefKind::Head,
+                    CommitRefKind::LocalBranch => RefKind::Local,
+                    CommitRefKind::RemoteBranch => RefKind::Remote,
+                    CommitRefKind::Tag => RefKind::Tag,
+                };
+                (mapped, name.clone())
+            })
+            .collect();
+        let lane = graph.lane;
+        Self {
+            sha: rec.sha.clone(),
+            short_sha: rec.short_sha.clone(),
+            summary: rec.summary.clone(),
+            body: String::new(),
+            author: rec.author.clone(),
+            relative_time,
+            iso_date: rec.author_date_iso.clone(),
+            parents: rec
+                .parents
+                .iter()
+                .map(|p| p.chars().take(7).collect())
+                .collect(),
+            refs,
+            lane,
+            graph: Some(graph),
+            changed_files: Vec::new(),
+            containing_branches: Vec::new(),
+            containing_tags: Vec::new(),
+        }
+    }
+}
+
+/// Grouped representation of branches by optional `/` prefix folder.
+#[derive(Debug, Clone)]
+pub struct BranchFolderGroup<'a> {
+    pub folder: Option<String>,
+    pub items: Vec<&'a BranchEntry>,
+}
+
+/// Groups a slice of branches by their `/` namespace prefix while keeping unprefixed branches
+/// first in deterministic order.
+pub fn group_branches_by_folder<'a>(entries: &[&'a BranchEntry]) -> Vec<BranchFolderGroup<'a>> {
+    let mut root_items: Vec<&'a BranchEntry> = Vec::new();
+    let mut folders: BTreeMap<String, Vec<&'a BranchEntry>> = BTreeMap::new();
+
+    for &entry in entries {
+        match entry.split_folder() {
+            (Some(folder), _) => folders.entry(folder.to_string()).or_default().push(entry),
+            (None, _) => root_items.push(entry),
+        }
+    }
+
+    let mut groups = Vec::new();
+    if !root_items.is_empty() {
+        groups.push(BranchFolderGroup {
+            folder: None,
+            items: root_items,
+        });
+    }
+    for (folder, items) in folders {
+        groups.push(BranchFolderGroup {
+            folder: Some(folder),
+            items,
+        });
+    }
+    groups
+}
+
+/// Resizable & responsive 3-column cockpit layout metrics.
+#[derive(Debug, Clone)]
+pub struct WorkspaceLayoutState {
+    pub sidebar_visible: bool,
+    pub sidebar_width: f32,
+    pub branches_drawer_open: bool,
+    pub branches_drawer_height: f32,
+    pub branches_detached_in_log: bool,
+    pub inspector_dock: InspectorDock,
+    pub inspector_width: f32,
+    pub inspector_height: f32,
+}
+
+impl Default for WorkspaceLayoutState {
+    fn default() -> Self {
+        Self {
+            sidebar_visible: true,
+            sidebar_width: 248.0,
+            branches_drawer_open: true,
+            branches_drawer_height: 184.0,
+            branches_detached_in_log: false,
+            inspector_dock: InspectorDock::Right,
+            inspector_width: 288.0,
+            inspector_height: 196.0,
+        }
+    }
+}
+
+/// Computed effective layout after applying responsive viewport width breakpoints.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffectiveLayout {
+    pub show_sidebar: bool,
+    pub sidebar_width: f32,
+    pub show_detached_branches: bool,
+    pub inspector_dock: InspectorDock,
+    pub compact_sidebar_tabs: bool,
+}
+
+impl WorkspaceLayoutState {
+    pub const SIDEBAR_MIN_W: f32 = 196.0;
+    pub const SIDEBAR_MAX_W: f32 = 420.0;
+    pub const DRAWER_MIN_H: f32 = 96.0;
+    pub const DRAWER_MAX_H: f32 = 380.0;
+    pub const INSPECTOR_MIN_W: f32 = 232.0;
+    pub const INSPECTOR_MAX_W: f32 = 460.0;
+    pub const INSPECTOR_MIN_H: f32 = 140.0;
+    pub const INSPECTOR_MAX_H: f32 = 340.0;
+
+    pub fn set_sidebar_width(&mut self, width: f32) {
+        self.sidebar_width = width.clamp(Self::SIDEBAR_MIN_W, Self::SIDEBAR_MAX_W);
+    }
+
+    pub fn set_branches_drawer_height(&mut self, height: f32) {
+        self.branches_drawer_height = height.clamp(Self::DRAWER_MIN_H, Self::DRAWER_MAX_H);
+    }
+
+    pub fn set_inspector_width(&mut self, width: f32) {
+        self.inspector_width = width.clamp(Self::INSPECTOR_MIN_W, Self::INSPECTOR_MAX_W);
+    }
+
+    pub fn set_inspector_height(&mut self, height: f32) {
+        self.inspector_height = height.clamp(Self::INSPECTOR_MIN_H, Self::INSPECTOR_MAX_H);
+    }
+
+    /// Computes responsive collapse decisions for narrow windows without clobbering user settings.
+    pub fn effective_for_width(&self, viewport_width: f32) -> EffectiveLayout {
+        let show_sidebar = self.sidebar_visible && viewport_width >= 760.0;
+        let sidebar_width = if viewport_width < 1020.0 {
+            self.sidebar_width.min(224.0)
+        } else {
+            self.sidebar_width
+        };
+        let inspector_dock = match self.inspector_dock {
+            InspectorDock::Hidden => InspectorDock::Hidden,
+            InspectorDock::Right if viewport_width < 1100.0 => InspectorDock::Bottom,
+            other => other,
+        };
+        let show_detached_branches = self.branches_detached_in_log && viewport_width >= 960.0;
+        EffectiveLayout {
+            show_sidebar,
+            sidebar_width,
+            show_detached_branches,
+            inspector_dock,
+            compact_sidebar_tabs: sidebar_width < 260.0,
+        }
+    }
+}
+
+/// Starter sample dataset used exclusively in unit tests.
+#[cfg(test)]
+#[allow(dead_code, clippy::too_many_lines)]
+pub fn default_preview_data() -> (
+    Vec<RepoSummary>,
+    Vec<BranchEntry>,
+    Vec<CommitEntry>,
+    Vec<ChangedFileEntry>,
+) {
+    let repos = vec![
+        RepoSummary {
+            worktree_id: None,
+            name: "gitrust".to_string(),
+            path: std::env::current_dir().map_or_else(
+                |_| "C:/Projects/gitrust".to_string(),
+                |p| p.display().to_string(),
+            ),
+            active_branch: "main".to_string(),
+            linked_worktree: None,
+            upstream: Some("origin/main".to_string()),
+            ahead: 2,
+            behind: 1,
+            dirty_count: 5,
+            last_fetched: Some("2m ago".to_string()),
+            is_missing: false,
+            is_real_repo: false,
+        },
+        RepoSummary {
+            worktree_id: None,
+            name: "rust-core-utils".to_string(),
+            path: "C:/Projects/rust-core-utils".to_string(),
+            active_branch: "feature/io-uring".to_string(),
+            linked_worktree: None,
+            upstream: Some("origin/feature/io-uring".to_string()),
+            ahead: 0,
+            behind: 3,
+            dirty_count: 1,
+            last_fetched: Some("14m ago".to_string()),
+            is_missing: false,
+            is_real_repo: false,
+        },
+        RepoSummary {
+            worktree_id: None,
+            name: "design-tokens".to_string(),
+            path: "C:/Projects/design-tokens".to_string(),
+            active_branch: "release/v2".to_string(),
+            linked_worktree: None,
+            upstream: None,
+            ahead: 4,
+            behind: 0,
+            dirty_count: 0,
+            last_fetched: None,
+            is_missing: false,
+            is_real_repo: false,
+        },
+    ];
+
+    let branches = vec![
+        BranchEntry {
+            name: "main".to_string(),
+            kind: RefKind::Head,
+            favorite: true,
+            ahead: 2,
+            behind: 1,
+        },
+        BranchEntry {
+            name: "feature/ui-cockpit".to_string(),
+            kind: RefKind::Local,
+            favorite: true,
+            ahead: 3,
+            behind: 0,
+        },
+        BranchEntry {
+            name: "feature/diff-engine".to_string(),
+            kind: RefKind::Local,
+            favorite: false,
+            ahead: 1,
+            behind: 2,
+        },
+        BranchEntry {
+            name: "fix/windows-path-max".to_string(),
+            kind: RefKind::Local,
+            favorite: false,
+            ahead: 0,
+            behind: 0,
+        },
+        BranchEntry {
+            name: "origin/main".to_string(),
+            kind: RefKind::Remote,
+            favorite: false,
+            ahead: 0,
+            behind: 0,
+        },
+        BranchEntry {
+            name: "origin/release/0.1".to_string(),
+            kind: RefKind::Remote,
+            favorite: false,
+            ahead: 0,
+            behind: 0,
+        },
+        BranchEntry {
+            name: "v0.1.0-alpha.1".to_string(),
+            kind: RefKind::Tag,
+            favorite: false,
+            ahead: 0,
+            behind: 0,
+        },
+    ];
+
+    let sample_files = vec![
+        ChangedFileEntry {
+            path: "crates/gitrust-app/src/theme.rs".to_string(),
+            status: FileChangeStatus::Modified,
+            additions: 148,
+            deletions: 12,
+            staged: true,
+            unstaged: false,
+        },
+        ChangedFileEntry {
+            path: "crates/gitrust-app/src/workspace/mod.rs".to_string(),
+            status: FileChangeStatus::Added,
+            additions: 390,
+            deletions: 0,
+            staged: true,
+            unstaged: false,
+        },
+        ChangedFileEntry {
+            path: "crates/gitrust-app/src/components/status_bar.rs".to_string(),
+            status: FileChangeStatus::Modified,
+            additions: 44,
+            deletions: 9,
+            staged: false,
+            unstaged: true,
+        },
+        ChangedFileEntry {
+            path: "crates/gitrust-core/src/registry.rs".to_string(),
+            status: FileChangeStatus::Modified,
+            additions: 18,
+            deletions: 4,
+            staged: false,
+            unstaged: true,
+        },
+        ChangedFileEntry {
+            path: "docs/design-tokens.md".to_string(),
+            status: FileChangeStatus::Untracked,
+            additions: 65,
+            deletions: 0,
+            staged: false,
+            unstaged: true,
+        },
+    ];
+
+    let commits = vec![
+        CommitEntry {
+            sha: "8f4c9a12d7e5b6a034c189f4e21b7a98c0314e2a".to_string(),
+            short_sha: "8f4c9a1".to_string(),
+            summary: "feat(ui): build 3-column GPUI cockpit with 5-level slate theme".to_string(),
+            body: String::new(),
+            author: "Alex Rivera".to_string(),
+            relative_time: "5m ago".to_string(),
+            iso_date: "2026-12-09".to_string(),
+            parents: vec!["3a9d71e".to_string()],
+            refs: vec![
+                (RefKind::Head, "main".to_string()),
+                (RefKind::Local, "feature/ui-cockpit".to_string()),
+            ],
+            lane: 0,
+            graph: None,
+            changed_files: sample_files.clone(),
+            containing_branches: vec!["main".to_string()],
+            containing_tags: Vec::new(),
+        },
+        CommitEntry {
+            sha: "3a9d71e80b4c2d1f9e6a3052b1749c8d2045ef91".to_string(),
+            short_sha: "3a9d71e".to_string(),
+            summary: "feat(core): add single-actor WAL SQLite registry and preferences writer"
+                .to_string(),
+            body: String::new(),
+            author: "Alex Rivera".to_string(),
+            relative_time: "42m ago".to_string(),
+            iso_date: "2026-12-09".to_string(),
+            parents: vec!["c51e02b".to_string()],
+            refs: vec![(RefKind::Remote, "origin/main".to_string())],
+            lane: 0,
+            graph: None,
+            changed_files: vec![
+                ChangedFileEntry {
+                    path: "crates/gitrust-core/src/registry.rs".to_string(),
+                    status: FileChangeStatus::Added,
+                    additions: 512,
+                    deletions: 0,
+                    staged: true,
+                    unstaged: false,
+                },
+                ChangedFileEntry {
+                    path: "crates/gitrust-core/src/preferences.rs".to_string(),
+                    status: FileChangeStatus::Added,
+                    additions: 416,
+                    deletions: 0,
+                    staged: true,
+                    unstaged: false,
+                },
+            ],
+            containing_branches: vec!["main".to_string()],
+            containing_tags: Vec::new(),
+        },
+        CommitEntry {
+            sha: "c51e02b99f18c7d231a40b8e63512a79f4019c3d".to_string(),
+            short_sha: "c51e02b".to_string(),
+            summary: "perf(runtime): isolate 9 worker pools with per-common-dir write locks"
+                .to_string(),
+            body: String::new(),
+            author: "Ada Lovelace".to_string(),
+            relative_time: "Today 16:10".to_string(),
+            iso_date: "2026-12-09".to_string(),
+            parents: vec!["91b4f0c".to_string(), "77de120".to_string()],
+            refs: vec![(RefKind::Tag, "v0.1.0-alpha.1".to_string())],
+            lane: 1,
+            graph: None,
+            changed_files: vec![ChangedFileEntry {
+                path: "crates/gitrust-core/src/runtime.rs".to_string(),
+                status: FileChangeStatus::Added,
+                additions: 488,
+                deletions: 0,
+                staged: true,
+                unstaged: false,
+            }],
+            containing_branches: vec!["main".to_string()],
+            containing_tags: vec!["v0.1.0-alpha.1".to_string()],
+        },
+        CommitEntry {
+            sha: "91b4f0c11a2b3c4d5e6f708192a3b4c5d6e7f809".to_string(),
+            short_sha: "91b4f0c".to_string(),
+            summary: "fix(platform): strip Windows verbatim prefix and guard shell metacharacters"
+                .to_string(),
+            body: String::new(),
+            author: "Linus Kernel".to_string(),
+            relative_time: "Yesterday".to_string(),
+            iso_date: "2026-12-08".to_string(),
+            parents: vec!["1108ab4".to_string()],
+            refs: Vec::new(),
+            lane: 2,
+            graph: None,
+            changed_files: vec![ChangedFileEntry {
+                path: "crates/gitrust-core/src/platform.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                additions: 124,
+                deletions: 18,
+                staged: true,
+                unstaged: false,
+            }],
+            containing_branches: vec!["main".to_string()],
+            containing_tags: Vec::new(),
+        },
+        CommitEntry {
+            sha: "1108ab400229933445566778899aabbccddeeff0".to_string(),
+            short_sha: "1108ab4".to_string(),
+            summary: "chore: initialize Cargo workspace with edition 2024 and strict lints"
+                .to_string(),
+            body: String::new(),
+            author: "Alex Rivera".to_string(),
+            relative_time: "2 days ago".to_string(),
+            iso_date: "2026-12-07".to_string(),
+            parents: Vec::new(),
+            refs: Vec::new(),
+            lane: 0,
+            graph: None,
+            changed_files: vec![
+                ChangedFileEntry {
+                    path: "Cargo.toml".to_string(),
+                    status: FileChangeStatus::Added,
+                    additions: 52,
+                    deletions: 0,
+                    staged: true,
+                    unstaged: false,
+                },
+                ChangedFileEntry {
+                    path: "rustfmt.toml".to_string(),
+                    status: FileChangeStatus::Added,
+                    additions: 8,
+                    deletions: 0,
+                    staged: true,
+                    unstaged: false,
+                },
+            ],
+            containing_branches: vec!["main".to_string()],
+            containing_tags: Vec::new(),
+        },
+    ];
+
+    (repos, branches, commits, sample_files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn responsive_layout_collapses_gracefully_on_narrow_windows() {
+        let mut layout = WorkspaceLayoutState {
+            branches_detached_in_log: true,
+            ..WorkspaceLayoutState::default()
+        };
+
+        let wide = layout.effective_for_width(1440.0);
+        assert!(wide.show_sidebar);
+        assert!(wide.show_detached_branches);
+        assert_eq!(wide.inspector_dock, InspectorDock::Right);
+
+        let medium = layout.effective_for_width(1000.0);
+        assert!(medium.show_sidebar);
+        assert_eq!(medium.inspector_dock, InspectorDock::Bottom);
+        assert!(medium.compact_sidebar_tabs);
+
+        let narrow = layout.effective_for_width(700.0);
+        assert!(!narrow.show_sidebar);
+        assert!(!narrow.show_detached_branches);
+
+        layout.set_sidebar_width(999.0);
+        assert!((layout.sidebar_width - WorkspaceLayoutState::SIDEBAR_MAX_W).abs() < 0.01);
+    }
+
+    #[test]
+    fn groups_branches_by_slash_folder() {
+        let branches = [
+            BranchEntry {
+                name: "main".to_string(),
+                kind: RefKind::Head,
+                favorite: true,
+                ahead: 0,
+                behind: 0,
+            },
+            BranchEntry {
+                name: "feature/alpha".to_string(),
+                kind: RefKind::Local,
+                favorite: false,
+                ahead: 1,
+                behind: 0,
+            },
+            BranchEntry {
+                name: "feature/beta".to_string(),
+                kind: RefKind::Local,
+                favorite: false,
+                ahead: 0,
+                behind: 0,
+            },
+            BranchEntry {
+                name: "fix/path".to_string(),
+                kind: RefKind::Local,
+                favorite: false,
+                ahead: 0,
+                behind: 0,
+            },
+        ];
+        let refs: Vec<&BranchEntry> = branches.iter().collect();
+        let groups = group_branches_by_folder(&refs);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].folder, None);
+        assert_eq!(groups[1].folder.as_deref(), Some("feature"));
+        assert_eq!(groups[1].items.len(), 2);
+        assert_eq!(groups[2].folder.as_deref(), Some("fix"));
+    }
+}

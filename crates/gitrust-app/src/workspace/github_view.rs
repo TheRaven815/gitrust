@@ -1,0 +1,3035 @@
+//! GitHub Ecosystem, Pull Requests, CI Actions & Account UI for `CockpitWorkspace`:
+//! - OAuth Device Flow + Personal Access Token (PAT) sign-in modal with OS Keyring Vault
+//! - Multi-account (personal + work) & GitHub Enterprise Server (GHES) account bar
+//! - "Clone from GitHub" (Owned / Organization / Starred) searchable modal
+//! - 1-click "Publish to GitHub" (Public / Private) modal
+//! - Fork detection banner, 1-click "Sync Fork", and "View on GitHub" (repo/branch/commit/file:line)
+//! - Pull Request sidebar list (filters: All, Assigned, Review Requested, Mine, Drafts)
+//! - Pull Request detail center view (Markdown renderer, labels, reviews, changed files + patch
+//!   viewer, 1-click local PR checkout including fork PRs via `refs/pull/<id>/head`)
+//! - In-app "Create Pull Request" modal with `.github/PULL_REQUEST_TEMPLATE.md` auto-loading
+//! - Asynchronous CI / GitHub Actions status badges and expandable workflow step inspector.
+
+#[cfg(feature = "gui")]
+use std::path::PathBuf;
+#[cfg(feature = "gui")]
+use std::time::Duration;
+
+#[cfg(feature = "gui")]
+use gpui::{
+    ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+};
+
+#[cfg(feature = "gui")]
+use gitrust_core::{
+    CiAggregateState, CreateGitHubRepoRequest, CreatePullRequestRequest, DEFAULT_GITHUB_HOST,
+    DevicePollOutcome, GitHubClient, GitHubRepoCategory, GitHubRepoInfo, Locale, MarkdownBlock,
+    OsKeyringVault, PrFilter, PrReviewState, TokenVault, active_locale,
+    checkout_pull_request_locally, complete_device_sign_in, ensure_upstream_remote_for_fork,
+    filter_pull_requests, github_branch_url, github_commit_url, github_compare_pr_url,
+    github_file_line_url, github_repo_url, load_pull_request_template, open_url_in_browser,
+    parse_simple_markdown, poll_device_access_token, publish_local_repo_to_github,
+    remove_github_account, request_device_code, resolve_oauth_client_id,
+    resolve_primary_github_remote, select_account_for_host, sign_in_with_pat,
+    upsert_github_account,
+};
+
+#[cfg(feature = "gui")]
+use crate::components::overlays::{ActiveDeviceFlow, ActiveOverlay, CommandId, GitHubAuthTab};
+#[cfg(feature = "gui")]
+use crate::components::status_bar::NoticeLevel;
+#[cfg(feature = "gui")]
+use crate::fuzzy::fuzzy_match;
+#[cfg(feature = "gui")]
+use crate::theme::active_palette;
+#[cfg(feature = "gui")]
+use crate::workspace::CockpitWorkspace;
+#[cfg(feature = "gui")]
+use crate::workspace::model::CenterTab;
+
+#[cfg(feature = "gui")]
+impl CockpitWorkspace {
+    /// Returns a configured [`GitHubClient`] and authenticated username for `host` using the OS
+    /// credential vault (falling back to anonymous client when no account is signed in).
+    pub(crate) fn build_github_client_for_host(
+        &self,
+        host: &str,
+    ) -> (Option<GitHubClient>, Option<String>) {
+        let prefs = self.prefs_store.snapshot();
+        let account = select_account_for_host(&prefs.github_accounts, host).cloned();
+        let token = account
+            .as_ref()
+            .and_then(|acc| OsKeyringVault.get_token(&acc.id).ok().flatten());
+        let login = account.map(|a| a.login);
+        let client = GitHubClient::new(host, token).ok();
+        (client, login)
+    }
+
+    /// Resolves the active repository's GitHub remote and asynchronously refreshes repository
+    /// fork metadata, open Pull Requests, and CI / GitHub Actions check runs.
+    pub(crate) fn refresh_github_context(&mut self, cx: &mut Context<Self>) {
+        let Some(repo_path) = self.active_real_repo_path() else {
+            self.active_github_remote = None;
+            self.active_github_repo_info = None;
+            self.pull_requests.clear();
+            self.active_pr_detail = None;
+            self.ci_by_ref.clear();
+            return;
+        };
+
+        let remote = resolve_primary_github_remote(&repo_path).ok().flatten();
+        self.active_github_remote.clone_from(&remote);
+        let Some(remote) = remote else {
+            self.active_github_repo_info = None;
+            self.pull_requests.clear();
+            self.active_pr_detail = None;
+            self.ci_by_ref.clear();
+            return;
+        };
+
+        let (Some(client), _login) = self.build_github_client_for_host(&remote.host) else {
+            return;
+        };
+
+        let active_branch = self
+            .active_repo()
+            .map_or_else(|| "main".to_string(), |r| r.active_branch.clone());
+        let top_shas: Vec<String> = self.commits.iter().take(5).map(|c| c.sha.clone()).collect();
+        let owner = remote.owner.clone();
+        let repo_name = remote.repo.clone();
+        self.github_loading = true;
+        self.github_error = None;
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    let repo_info = client.get_repository(&owner, &repo_name).ok();
+                    let prs_res = client.list_pull_requests(&owner, &repo_name, "open");
+                    let mut ci_map = std::collections::HashMap::new();
+                    if let Ok(ci) = client.get_commit_ci_status(&owner, &repo_name, &active_branch)
+                    {
+                        ci_map.insert(active_branch.clone(), ci);
+                    }
+                    for sha in top_shas {
+                        if let Ok(ci) = client.get_commit_ci_status(&owner, &repo_name, &sha)
+                            && ci.state != CiAggregateState::None
+                        {
+                            ci_map.insert(sha, ci);
+                        }
+                    }
+                    (repo_info, prs_res, ci_map)
+                })
+                .await;
+
+            let _ = this.update(cx, |ws, cx| {
+                ws.github_loading = false;
+                let (repo_info, prs_res, ci_map) = outcome;
+                if let Some(info) = repo_info {
+                    ws.active_github_repo_info = Some(info);
+                }
+                match prs_res {
+                    Ok(prs) => {
+                        ws.pull_requests = prs;
+                        ws.github_error = None;
+                    }
+                    Err(e) => {
+                        ws.github_error = Some(e.user_message_active());
+                    }
+                }
+                for (k, v) in ci_map {
+                    ws.ci_by_ref.insert(k, v);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Loads full detail (Markdown description, labels, reviews, changed files, and CI runs) for
+    /// a Pull Request asynchronously and focuses the `PR Diff` center tab.
+    pub(crate) fn select_pull_request(&mut self, pr_number: u64, cx: &mut Context<Self>) {
+        self.selected_pr_number = Some(pr_number);
+        self.selected_pr_file_idx = 0;
+        self.center_tab = CenterTab::PrDiff;
+
+        let Some(remote) = self.active_github_remote.clone() else {
+            cx.notify();
+            return;
+        };
+        let (Some(client), _) = self.build_github_client_for_host(&remote.host) else {
+            cx.notify();
+            return;
+        };
+
+        self.github_loading = true;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    client.get_pull_request_detail(&remote.owner, &remote.repo, pr_number)
+                })
+                .await;
+
+            let _ = this.update(cx, |ws, cx| {
+                ws.github_loading = false;
+                match res {
+                    Ok(detail) => {
+                        if let Some(ref ci) = detail.checks {
+                            ws.ci_by_ref
+                                .insert(detail.summary.head_sha.clone(), ci.clone());
+                        }
+                        if let Some(item) =
+                            ws.pull_requests.iter_mut().find(|p| p.number == pr_number)
+                        {
+                            item.review_state = detail.summary.review_state;
+                            item.ci_state = detail.summary.ci_state;
+                        }
+                        ws.active_pr_detail = Some(detail);
+                    }
+                    Err(e) => {
+                        ws.report_core_error(&e, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Handles all GitHub, PR, CI, and View-on-GitHub commands.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn handle_github_command(
+        &mut self,
+        cmd: CommandId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let locale = active_locale();
+        match cmd {
+            CommandId::OpenGitHubAuthDialog => {
+                let prefs = self.prefs_store.snapshot();
+                self.dialog_primary_input.update(cx, |f, cx| {
+                    f.set_placeholder("github.com (or GHES host e.g. git.corp.internal)", cx);
+                    f.set_text(DEFAULT_GITHUB_HOST, cx);
+                });
+                self.dialog_secondary_input.update(cx, |f, cx| {
+                    f.set_placeholder(
+                        if locale == Locale::Tr {
+                            "Hesap etiketi (örn. Kişisel / İş)"
+                        } else {
+                            "Account label (e.g. Personal / Work)"
+                        },
+                        cx,
+                    );
+                    f.set_text(
+                        if locale == Locale::Tr {
+                            "Kişisel"
+                        } else {
+                            "Personal"
+                        },
+                        cx,
+                    );
+                });
+                let default_cid = resolve_oauth_client_id(prefs.github_oauth_client_id.as_deref());
+                self.dialog_tertiary_input.update(cx, |f, cx| {
+                    f.set_placeholder(
+                        if locale == Locale::Tr {
+                            "OAuth Client ID (veya PAT sekmesinde token)"
+                        } else {
+                            "OAuth Client ID (or token in PAT tab)"
+                        },
+                        cx,
+                    );
+                    f.set_text(default_cid, cx);
+                    f.focus(window);
+                });
+                self.overlay = Some(ActiveOverlay::GitHubAuthDialog {
+                    tab: GitHubAuthTab::DeviceFlow,
+                    device_flow: None,
+                    busy: false,
+                    error: None,
+                });
+            }
+            CommandId::OpenCloneFromGitHubDialog => {
+                self.github_repo_search_input.update(cx, |f, cx| {
+                    f.set_placeholder(
+                        if locale == Locale::Tr {
+                            "GitHub repolarında ara (kendi, org, yıldızlı)..."
+                        } else {
+                            "Search GitHub repositories (owned, org, starred)..."
+                        },
+                        cx,
+                    );
+                    f.clear(cx);
+                    f.focus(window);
+                });
+                let default_dir = std::env::current_dir()
+                    .ok()
+                    .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+                    .unwrap_or_else(std::env::temp_dir);
+                self.dialog_secondary_input.update(cx, |f, cx| {
+                    f.set_placeholder(
+                        if locale == Locale::Tr {
+                            "Hedef üst klasör (örn. C:\\Projects)"
+                        } else {
+                            "Destination parent folder (e.g. C:\\Projects)"
+                        },
+                        cx,
+                    );
+                    f.set_text(default_dir.to_string_lossy().into_owned(), cx);
+                });
+                self.overlay = Some(ActiveOverlay::CloneFromGitHubDialog {
+                    category: None,
+                    use_ssh: false,
+                });
+                self.load_cloneable_github_repos(cx);
+            }
+            CommandId::OpenPublishGitHubDialog => {
+                let default_name = self
+                    .active_repo()
+                    .map_or_else(|| "my-repo".to_string(), |r| r.name.clone());
+                self.dialog_primary_input.update(cx, |f, cx| {
+                    f.set_placeholder(
+                        if locale == Locale::Tr {
+                            "GitHub depo adı"
+                        } else {
+                            "GitHub repository name"
+                        },
+                        cx,
+                    );
+                    f.set_text(default_name, cx);
+                    f.focus(window);
+                });
+                self.dialog_secondary_input.update(cx, |f, cx| {
+                    f.set_placeholder(
+                        if locale == Locale::Tr {
+                            "Açıklama (isteğe bağlı)"
+                        } else {
+                            "Description (optional)"
+                        },
+                        cx,
+                    );
+                    f.clear(cx);
+                });
+                self.dialog_tertiary_input.update(cx, |f, cx| {
+                    f.set_placeholder(
+                        if locale == Locale::Tr {
+                            "Organizasyon (boş bırakılırsa kişisel hesap)"
+                        } else {
+                            "Organization (leave blank for personal account)"
+                        },
+                        cx,
+                    );
+                    f.clear(cx);
+                });
+                self.overlay = Some(ActiveOverlay::PublishGitHubDialog {
+                    private: true,
+                    use_ssh: false,
+                    busy: false,
+                });
+            }
+            CommandId::OpenCreatePrDialog => {
+                let head_branch = self
+                    .active_repo()
+                    .map_or_else(|| "feature".to_string(), |r| r.active_branch.clone());
+                let base_branch = self
+                    .active_github_repo_info
+                    .as_ref()
+                    .map_or_else(|| "main".to_string(), |r| r.default_branch.clone());
+                let default_title = self
+                    .commits
+                    .first()
+                    .map_or_else(|| head_branch.clone(), |c| c.summary.clone());
+                let template = self
+                    .active_real_repo_path()
+                    .and_then(|p| load_pull_request_template(&p))
+                    .unwrap_or_default();
+
+                self.dialog_primary_input.update(cx, |f, cx| {
+                    f.set_placeholder(
+                        if locale == Locale::Tr {
+                            "Pull Request başlığı"
+                        } else {
+                            "Pull Request title"
+                        },
+                        cx,
+                    );
+                    f.set_text(default_title, cx);
+                    f.focus(window);
+                });
+                self.dialog_secondary_input.update(cx, |f, cx| {
+                    f.set_placeholder("head branch", cx);
+                    f.set_text(head_branch, cx);
+                });
+                self.dialog_tertiary_input.update(cx, |f, cx| {
+                    f.set_placeholder("base branch", cx);
+                    f.set_text(base_branch, cx);
+                });
+                self.dialog_body_input.update(cx, |f, cx| {
+                    f.set_placeholder(
+                        if locale == Locale::Tr {
+                            "PR açıklaması (Markdown — .github/PULL_REQUEST_TEMPLATE.md otomatik yüklenir)"
+                        } else {
+                            "PR description (Markdown — auto-loads .github/PULL_REQUEST_TEMPLATE.md)"
+                        },
+                        cx,
+                    );
+                    f.set_text(template, cx);
+                });
+                self.overlay = Some(ActiveOverlay::CreatePrDialog {
+                    draft: false,
+                    busy: false,
+                });
+            }
+            CommandId::RefreshGitHubData => {
+                self.refresh_github_context(cx);
+            }
+            CommandId::SyncActiveFork => {
+                self.trigger_sync_active_fork(cx);
+            }
+            CommandId::ViewRepoOnGitHub => {
+                if let Some(remote) = &self.active_github_remote {
+                    let url = github_repo_url(remote);
+                    let res = open_url_in_browser(&url);
+                    self.report_core_result(res, Some(url), cx);
+                } else {
+                    self.push_no_github_remote_notice(cx);
+                }
+            }
+            CommandId::ViewBranchOnGitHub => {
+                if let Some(remote) = &self.active_github_remote {
+                    let branch = self
+                        .active_repo()
+                        .map_or_else(|| "main".to_string(), |r| r.active_branch.clone());
+                    let url = github_branch_url(remote, &branch);
+                    let res = open_url_in_browser(&url);
+                    self.report_core_result(res, Some(url), cx);
+                } else {
+                    self.push_no_github_remote_notice(cx);
+                }
+            }
+            CommandId::ViewCommitOnGitHub => {
+                if let (Some(remote), Some(commit)) =
+                    (&self.active_github_remote, self.selected_commit())
+                {
+                    let url = github_commit_url(remote, &commit.sha);
+                    let res = open_url_in_browser(&url);
+                    self.report_core_result(res, Some(url), cx);
+                } else {
+                    self.push_no_github_remote_notice(cx);
+                }
+            }
+            CommandId::ViewFileOnGitHub { path, line } => {
+                if let Some(remote) = &self.active_github_remote {
+                    let git_ref = self
+                        .active_repo()
+                        .map_or_else(|| "main".to_string(), |r| r.active_branch.clone());
+                    let url = github_file_line_url(remote, &git_ref, &path, line);
+                    let res = open_url_in_browser(&url);
+                    self.report_core_result(res, Some(url), cx);
+                } else {
+                    self.push_no_github_remote_notice(cx);
+                }
+            }
+            CommandId::CheckoutPrLocally { number, head_ref } => {
+                self.trigger_checkout_pr_locally(number, head_ref, cx);
+            }
+            CommandId::OpenCiChecksForRef(git_ref) => {
+                if let Some(summary) = self.ci_by_ref.get(&git_ref).cloned() {
+                    self.overlay = Some(ActiveOverlay::CiChecksDialog { summary });
+                }
+            }
+            CommandId::OpenUrlExternal(url) => {
+                let res = open_url_in_browser(&url);
+                self.report_core_result(res, None, cx);
+            }
+            CommandId::SetDefaultGitHubAccount(account_id) => {
+                let _ = self.prefs_store.update(|p| {
+                    if let Some(target_host) = p
+                        .github_accounts
+                        .iter()
+                        .find(|a| a.id == account_id)
+                        .map(|a| a.host.clone())
+                    {
+                        for acc in &mut p.github_accounts {
+                            if acc.host.eq_ignore_ascii_case(&target_host) {
+                                acc.is_default = acc.id == account_id;
+                            }
+                        }
+                    }
+                });
+                self.refresh_github_context(cx);
+            }
+            CommandId::SignOutGitHubAccount(account_id) => {
+                let mut accounts = self.prefs_store.snapshot().github_accounts;
+                let res = remove_github_account(&mut accounts, &account_id, &OsKeyringVault);
+                if res.is_ok() {
+                    let _ = self.prefs_store.update(|p| p.github_accounts = accounts);
+                    self.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(
+                            NoticeLevel::Info,
+                            if locale == Locale::Tr {
+                                "GitHub hesabı ve OS kasa belirteci kaldırıldı."
+                            } else {
+                                "GitHub account and OS vault token removed."
+                            },
+                            cx,
+                        );
+                    });
+                } else {
+                    self.report_core_result(res, None, cx);
+                }
+            }
+            _ => return false,
+        }
+        cx.notify();
+        true
+    }
+
+    fn push_no_github_remote_notice(&self, cx: &mut Context<Self>) {
+        let msg = if active_locale() == Locale::Tr {
+            "Aktif depoda çözümlenebilir bir GitHub remote URL'si bulunamadı."
+        } else {
+            "No resolvable GitHub remote URL found in the active repository."
+        };
+        self.status_bar.update(cx, |bar, cx| {
+            bar.push_notice(NoticeLevel::Warning, msg, cx);
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn start_device_flow_login(&mut self, cx: &mut Context<Self>) {
+        let host = self.dialog_primary_input.read(cx).text().trim().to_string();
+        let label = self
+            .dialog_secondary_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let client_id = self
+            .dialog_tertiary_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let host_eff = if host.is_empty() {
+            DEFAULT_GITHUB_HOST.to_string()
+        } else {
+            host
+        };
+        let cid_eff = resolve_oauth_client_id(Some(&client_id));
+        let _ = self.prefs_store.update(|p| {
+            if !client_id.is_empty() {
+                p.github_oauth_client_id = Some(client_id.clone());
+            }
+        });
+
+        self.overlay = Some(ActiveOverlay::GitHubAuthDialog {
+            tab: GitHubAuthTab::DeviceFlow,
+            device_flow: None,
+            busy: true,
+            error: None,
+        });
+        cx.notify();
+
+        let host_bg = host_eff.clone();
+        let cid_bg = cid_eff.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { request_device_code(&host_bg, &cid_bg, None) })
+                .await;
+
+            let mut poll_state: Option<ActiveDeviceFlow> = None;
+            let _ = this.update(cx, |ws, cx| match res {
+                Ok(dc) => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(dc.user_code.clone()));
+                    let _ = open_url_in_browser(&dc.verification_uri);
+                    let flow = ActiveDeviceFlow {
+                        host: host_eff.clone(),
+                        client_id: cid_eff.clone(),
+                        label: label.clone(),
+                        device_code: dc.device_code,
+                        user_code: dc.user_code,
+                        verification_uri: dc.verification_uri,
+                        interval_secs: dc.interval.max(5),
+                        status_message: if active_locale() == Locale::Tr {
+                            "Kod panoya kopyalandı — tarayıcıda onay bekleniyor...".to_string()
+                        } else {
+                            "Code copied to clipboard — waiting for browser authorization..."
+                                .to_string()
+                        },
+                    };
+                    poll_state = Some(flow.clone());
+                    ws.overlay = Some(ActiveOverlay::GitHubAuthDialog {
+                        tab: GitHubAuthTab::DeviceFlow,
+                        device_flow: Some(flow),
+                        busy: false,
+                        error: None,
+                    });
+                    cx.notify();
+                }
+                Err(e) => {
+                    ws.overlay = Some(ActiveOverlay::GitHubAuthDialog {
+                        tab: GitHubAuthTab::DeviceFlow,
+                        device_flow: None,
+                        busy: false,
+                        error: Some(e.user_message_active()),
+                    });
+                    cx.notify();
+                }
+            });
+
+            // Background OAuth Device Flow polling loop (automatically stops if modal closes).
+            let Some(mut flow) = poll_state else {
+                return;
+            };
+            for _ in 0..60 {
+                cx.background_executor()
+                    .timer(Duration::from_secs(flow.interval_secs.max(5)))
+                    .await;
+
+                // Stop polling if user dismissed the dialog.
+                let still_open = this
+                    .read_with(cx, |ws, _| {
+                        matches!(
+                            ws.overlay,
+                            Some(ActiveOverlay::GitHubAuthDialog {
+                                device_flow: Some(_),
+                                ..
+                            })
+                        )
+                    })
+                    .unwrap_or(false);
+                if !still_open {
+                    break;
+                }
+
+                let h = flow.host.clone();
+                let cid = flow.client_id.clone();
+                let dc = flow.device_code.clone();
+                let interval = flow.interval_secs;
+                let poll_res = cx
+                    .background_executor()
+                    .spawn(async move { poll_device_access_token(&h, &cid, &dc, interval) })
+                    .await;
+
+                match poll_res {
+                    Ok(
+                        DevicePollOutcome::Pending { interval_secs }
+                        | DevicePollOutcome::SlowDown { interval_secs },
+                    ) => {
+                        flow.interval_secs = interval_secs;
+                    }
+                    Ok(DevicePollOutcome::Authorized { access_token, .. }) => {
+                        let h2 = flow.host.clone();
+                        let lbl = flow.label.clone();
+                        let finish = cx
+                            .background_executor()
+                            .spawn(async move {
+                                complete_device_sign_in(
+                                    &h2,
+                                    &access_token,
+                                    Some(&lbl),
+                                    &OsKeyringVault,
+                                )
+                            })
+                            .await;
+                        let _ = this.update(cx, |ws, cx| match finish {
+                            Ok(account) => {
+                                let login = account.login.clone();
+                                let _ = ws.prefs_store.update(|p| {
+                                    upsert_github_account(&mut p.github_accounts, account);
+                                });
+                                ws.overlay = None;
+                                ws.status_bar.update(cx, |bar, cx| {
+                                    bar.push_notice(
+                                        NoticeLevel::Success,
+                                        format!("Signed in to GitHub as @{login}"),
+                                        cx,
+                                    );
+                                });
+                                ws.refresh_github_context(cx);
+                                cx.notify();
+                            }
+                            Err(e) => {
+                                ws.overlay = Some(ActiveOverlay::GitHubAuthDialog {
+                                    tab: GitHubAuthTab::DeviceFlow,
+                                    device_flow: Some(flow.clone()),
+                                    busy: false,
+                                    error: Some(e.user_message_active()),
+                                });
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    Ok(DevicePollOutcome::Expired | DevicePollOutcome::AccessDenied) => {
+                        let _ = this.update(cx, |ws, cx| {
+                            ws.overlay = Some(ActiveOverlay::GitHubAuthDialog {
+                                tab: GitHubAuthTab::DeviceFlow,
+                                device_flow: None,
+                                busy: false,
+                                error: Some(if active_locale() == Locale::Tr {
+                                    "OAuth yetkilendirmesi iptal edildi veya süresi doldu."
+                                        .to_string()
+                                } else {
+                                    "OAuth authorization expired or was denied.".to_string()
+                                }),
+                            });
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = this.update(cx, |ws, cx| {
+                            ws.overlay = Some(ActiveOverlay::GitHubAuthDialog {
+                                tab: GitHubAuthTab::DeviceFlow,
+                                device_flow: Some(flow.clone()),
+                                busy: false,
+                                error: Some(e.user_message_active()),
+                            });
+                            cx.notify();
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn submit_pat_login(&mut self, cx: &mut Context<Self>) {
+        let host = self.dialog_primary_input.read(cx).text().trim().to_string();
+        let label = self
+            .dialog_secondary_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let token = self
+            .dialog_tertiary_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let host_eff = if host.is_empty() {
+            DEFAULT_GITHUB_HOST.to_string()
+        } else {
+            host
+        };
+
+        self.overlay = Some(ActiveOverlay::GitHubAuthDialog {
+            tab: GitHubAuthTab::PersonalAccessToken,
+            device_flow: None,
+            busy: true,
+            error: None,
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res =
+                cx.background_executor()
+                    .spawn(async move {
+                        sign_in_with_pat(&host_eff, &token, Some(&label), &OsKeyringVault)
+                    })
+                    .await;
+
+            let _ = this.update(cx, |ws, cx| match res {
+                Ok(account) => {
+                    let login = account.login.clone();
+                    let _ = ws.prefs_store.update(|p| {
+                        upsert_github_account(&mut p.github_accounts, account);
+                    });
+                    ws.dialog_tertiary_input
+                        .update(cx, crate::text_field::TextField::clear);
+                    ws.overlay = None;
+                    ws.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(
+                            NoticeLevel::Success,
+                            format!("GitHub PAT verified & stored in OS Vault (@{login})"),
+                            cx,
+                        );
+                    });
+                    ws.refresh_github_context(cx);
+                    cx.notify();
+                }
+                Err(e) => {
+                    ws.overlay = Some(ActiveOverlay::GitHubAuthDialog {
+                        tab: GitHubAuthTab::PersonalAccessToken,
+                        device_flow: None,
+                        busy: false,
+                        error: Some(e.user_message_active()),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn load_cloneable_github_repos(&mut self, cx: &mut Context<Self>) {
+        let host = self
+            .active_github_remote
+            .as_ref()
+            .map_or(DEFAULT_GITHUB_HOST, |r| r.host.as_str())
+            .to_string();
+        let (Some(client), Some(login)) = self.build_github_client_for_host(&host) else {
+            self.github_error = Some(if active_locale() == Locale::Tr {
+                "Repolarınızı listelemek için önce GitHub hesabınızla giriş yapın.".to_string()
+            } else {
+                "Sign in with a GitHub account first to browse your repositories.".to_string()
+            });
+            return;
+        };
+
+        self.github_loading = true;
+        self.github_error = None;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { client.list_all_cloneable_repos(&login) })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.github_loading = false;
+                match res {
+                    Ok(repos) => {
+                        ws.cloneable_github_repos = repos;
+                        ws.github_error = None;
+                    }
+                    Err(e) => {
+                        ws.github_error = Some(e.user_message_active());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clone_selected_github_repo(
+        &mut self,
+        repo: &GitHubRepoInfo,
+        use_ssh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let parent_dir = self
+            .dialog_secondary_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let base = if parent_dir.is_empty() {
+            std::env::temp_dir()
+        } else {
+            PathBuf::from(parent_dir)
+        };
+        let dest = base.join(&repo.name);
+        let url = if use_ssh && !repo.ssh_url.is_empty() {
+            repo.ssh_url.clone()
+        } else {
+            repo.clone_url.clone()
+        };
+        self.overlay = None;
+        self.start_async_clone(url, dest, None, cx);
+    }
+
+    fn submit_publish_to_github(&mut self, private: bool, use_ssh: bool, cx: &mut Context<Self>) {
+        let Some(repo_path) = self.active_real_repo_path() else {
+            return;
+        };
+        let name = self.dialog_primary_input.read(cx).text().trim().to_string();
+        let desc = self
+            .dialog_secondary_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let org = self
+            .dialog_tertiary_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let host = self
+            .active_github_remote
+            .as_ref()
+            .map_or(DEFAULT_GITHUB_HOST, |r| r.host.as_str())
+            .to_string();
+        let (Some(client), Some(_)) = self.build_github_client_for_host(&host) else {
+            self.status_bar.update(cx, |bar, cx| {
+                bar.push_notice(
+                    NoticeLevel::Warning,
+                    if active_locale() == Locale::Tr {
+                        "Yayınlamak için önce GitHub hesabı bağlayın."
+                    } else {
+                        "Sign in to GitHub before publishing a repository."
+                    },
+                    cx,
+                );
+            });
+            return;
+        };
+
+        self.overlay = Some(ActiveOverlay::PublishGitHubDialog {
+            private,
+            use_ssh,
+            busy: true,
+        });
+        cx.notify();
+
+        let req = CreateGitHubRepoRequest {
+            name,
+            description: (!desc.is_empty()).then_some(desc),
+            private,
+            organization: (!org.is_empty()).then_some(org),
+        };
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(
+                    async move { publish_local_repo_to_github(&repo_path, &client, &req, use_ssh) },
+                )
+                .await;
+
+            let _ = this.update(cx, |ws, cx| {
+                ws.overlay = None;
+                match res {
+                    Ok(published) => {
+                        ws.status_bar.update(cx, |bar, cx| {
+                            bar.push_notice(
+                                NoticeLevel::Success,
+                                format!(
+                                    "Published {} ({})",
+                                    published.repo.full_name, published.pushed_branch
+                                ),
+                                cx,
+                            );
+                        });
+                        ws.refresh_active_repo(cx);
+                    }
+                    Err(e) => ws.report_core_error(&e, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_sync_active_fork(&mut self, cx: &mut Context<Self>) {
+        let Some(remote) = self.active_github_remote.clone() else {
+            self.push_no_github_remote_notice(cx);
+            return;
+        };
+        let (Some(client), _) = self.build_github_client_for_host(&remote.host) else {
+            return;
+        };
+        let branch = self
+            .active_repo()
+            .map_or_else(|| "main".to_string(), |r| r.active_branch.clone());
+        let repo_path = self.active_real_repo_path();
+        let parent = self
+            .active_github_repo_info
+            .as_ref()
+            .and_then(|r| r.parent.clone());
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let (Some(path), Some(p)) = (repo_path.as_deref(), parent.as_ref()) {
+                        let _ = ensure_upstream_remote_for_fork(path, p, false);
+                    }
+                    client.sync_fork(&remote.owner, &remote.repo, &branch)
+                })
+                .await;
+
+            let _ = this.update(cx, |ws, cx| match res {
+                Ok(sync) => {
+                    ws.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(
+                            NoticeLevel::Success,
+                            format!("Fork synced ({}): {}", sync.merge_type, sync.message),
+                            cx,
+                        );
+                    });
+                    ws.start_async_fetch(cx);
+                }
+                Err(e) => ws.report_core_error(&e, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_checkout_pr_locally(
+        &mut self,
+        pr_number: u64,
+        head_ref: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo_path) = self.active_real_repo_path() else {
+            return;
+        };
+        let remote_name = self
+            .active_github_remote
+            .as_ref()
+            .map_or_else(|| "origin".to_string(), |r| r.remote_name.clone());
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    checkout_pull_request_locally(&repo_path, &remote_name, pr_number, &head_ref)
+                })
+                .await;
+
+            let _ = this.update(cx, |ws, cx| match res {
+                Ok(local_branch) => {
+                    ws.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(
+                            NoticeLevel::Success,
+                            format!("Checked out PR #{pr_number} → {local_branch}"),
+                            cx,
+                        );
+                    });
+                    ws.refresh_active_repo(cx);
+                }
+                Err(e) => ws.report_core_error(&e, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn submit_create_pr(
+        &mut self,
+        draft: bool,
+        open_in_browser_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(remote) = self.active_github_remote.clone() else {
+            self.push_no_github_remote_notice(cx);
+            return;
+        };
+        let title = self.dialog_primary_input.read(cx).text().trim().to_string();
+        let head = self
+            .dialog_secondary_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let base = self
+            .dialog_tertiary_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let body = self.dialog_body_input.read(cx).text().to_string();
+
+        if open_in_browser_only {
+            let url = github_compare_pr_url(&remote, &base, &head, Some(&title), Some(&body));
+            self.overlay = None;
+            let res = open_url_in_browser(&url);
+            self.report_core_result(res, Some(url), cx);
+            cx.notify();
+            return;
+        }
+
+        let (Some(client), Some(_)) = self.build_github_client_for_host(&remote.host) else {
+            self.status_bar.update(cx, |bar, cx| {
+                bar.push_notice(
+                    NoticeLevel::Warning,
+                    if active_locale() == Locale::Tr {
+                        "PR oluşturmak için GitHub hesabınızla giriş yapın veya 'Tarayıcıda Aç'ı seçin."
+                    } else {
+                        "Sign in to GitHub to create a PR via API, or use 'Open in Browser'."
+                    },
+                    cx,
+                );
+            });
+            return;
+        };
+
+        self.overlay = Some(ActiveOverlay::CreatePrDialog { draft, busy: true });
+        cx.notify();
+
+        let req = CreatePullRequestRequest {
+            title,
+            body,
+            head,
+            base,
+            draft,
+        };
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { client.create_pull_request(&remote.owner, &remote.repo, &req) })
+                .await;
+
+            let _ = this.update(cx, |ws, cx| {
+                ws.overlay = None;
+                match res {
+                    Ok(pr) => {
+                        let num = pr.number;
+                        ws.status_bar.update(cx, |bar, cx| {
+                            bar.push_notice(
+                                NoticeLevel::Success,
+                                format!("Created PR #{num}: {}", pr.title),
+                                cx,
+                            );
+                        });
+                        ws.refresh_github_context(cx);
+                        ws.select_pull_request(num, cx);
+                    }
+                    Err(e) => ws.report_core_error(&e, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Reusable clickable CI / GitHub Actions status pill for Top Bar, Commit Log, and PR views.
+    pub(crate) fn render_ci_badge_pill(
+        &self,
+        id: (&'static str, usize),
+        git_ref: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let summary = self.ci_by_ref.get(git_ref)?;
+        if summary.state == CiAggregateState::None {
+            return None;
+        }
+        let palette = active_palette();
+        let (glyph, color) = match summary.state {
+            CiAggregateState::Success => ("✓", palette.success.gpui()),
+            CiAggregateState::Running => ("◌", palette.warning.gpui()),
+            CiAggregateState::Failure => ("✕", palette.danger.gpui()),
+            CiAggregateState::Neutral | CiAggregateState::None => ("•", palette.muted.gpui()),
+        };
+        let ref_key = git_ref.to_string();
+        Some(
+            div()
+                .id(id)
+                .px(px(5.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(palette.card.gpui())
+                .border_1()
+                .border_color(color)
+                .hover(|s| s.bg(palette.hover.gpui()))
+                .text_xs()
+                .font_family("JetBrains Mono")
+                .text_color(color)
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.execute_command(
+                            CommandId::OpenCiChecksForRef(ref_key.clone()),
+                            window,
+                            cx,
+                        );
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(format!(
+                    "{glyph} {}/{}",
+                    summary.passed_count, summary.total_count
+                ))
+                .into_any_element(),
+        )
+    }
+
+    /// Renders the Left Sidebar `PRs` tab with filter chips (All, Assigned, Review, Mine, Drafts)
+    /// and clickable PR entries.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn render_prs_sidebar_panel(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let palette = active_palette();
+        let locale = active_locale();
+        let prefs = self.prefs_store.snapshot();
+        let current_login = self
+            .active_github_remote
+            .as_ref()
+            .and_then(|r| select_account_for_host(&prefs.github_accounts, &r.host))
+            .or_else(|| prefs.github_accounts.first())
+            .map(|a| a.login.as_str());
+
+        let filtered = filter_pull_requests(&self.pull_requests, self.pr_filter, current_login);
+
+        let filters = [
+            (
+                PrFilter::AllOpen,
+                if locale == Locale::Tr {
+                    "Tümü"
+                } else {
+                    "All"
+                },
+            ),
+            (
+                PrFilter::AssignedToMe,
+                if locale == Locale::Tr {
+                    "Atanan"
+                } else {
+                    "Assigned"
+                },
+            ),
+            (
+                PrFilter::ReviewRequested,
+                if locale == Locale::Tr {
+                    "İnceleme"
+                } else {
+                    "Review"
+                },
+            ),
+            (
+                PrFilter::CreatedByMe,
+                if locale == Locale::Tr {
+                    "Benim"
+                } else {
+                    "Mine"
+                },
+            ),
+            (
+                PrFilter::Drafts,
+                if locale == Locale::Tr {
+                    "Taslak"
+                } else {
+                    "Draft"
+                },
+            ),
+        ];
+
+        let mut root = div()
+            .flex_1()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .overflow_hidden()
+            // Top action row (+ New PR, Refresh, Sign In)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .pb(px(3.0))
+                    .border_b_1()
+                    .border_color(palette.border.gpui())
+                    .child(
+                        div()
+                            .id("pr-sidebar-new")
+                            .flex_1()
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(palette.select_soft.gpui())
+                            .border_1()
+                            .border_color(palette.active_border.gpui())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .text_color(palette.primary.gpui())
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.execute_command(
+                                        CommandId::OpenCreatePrDialog,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(if locale == Locale::Tr {
+                                "+ PR Oluştur"
+                            } else {
+                                "+ New PR"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("pr-sidebar-refresh")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(palette.card.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .text_size(px(11.0))
+                            .text_color(palette.muted.gpui())
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.execute_command(CommandId::RefreshGitHubData, window, cx);
+                                }),
+                            )
+                            .child("↻"),
+                    ),
+            )
+            // Filter pills
+            .child(div().flex().flex_wrap().gap(px(2.5)).children(
+                filters.into_iter().enumerate().map(|(idx, (f, label))| {
+                    let active = self.pr_filter == f;
+                    div()
+                        .id(("pr-filter-chip", idx))
+                        .px(px(5.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(if active {
+                            palette.active.gpui()
+                        } else {
+                            palette.card.gpui()
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            palette.active_border.gpui()
+                        } else {
+                            palette.border.gpui()
+                        })
+                        .text_size(px(10.5))
+                        .text_color(if active {
+                            palette.text.gpui()
+                        } else {
+                            palette.muted.gpui()
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.pr_filter = f;
+                                cx.notify();
+                            }),
+                        )
+                        .child(label)
+                }),
+            ));
+
+        if self.active_github_remote.is_none() {
+            root = root.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(palette.card.gpui())
+                    .text_xs()
+                    .text_color(palette.subtle.gpui())
+                    .child(if locale == Locale::Tr {
+                        "Bu depoda GitHub remote algılanmadı. 'GitHub'a Yayınla' veya GitHub hesabı ekleyebilirsiniz."
+                    } else {
+                        "No GitHub remote detected for this repo. Use 'Publish to GitHub' or sign in."
+                    }),
+            );
+            return root;
+        }
+
+        if filtered.is_empty() {
+            let msg = if self.github_loading {
+                if locale == Locale::Tr {
+                    "Pull Request'ler yükleniyor..."
+                } else {
+                    "Loading Pull Requests..."
+                }
+            } else if let Some(ref err) = self.github_error {
+                err.as_str()
+            } else if locale == Locale::Tr {
+                "Bu filtrede açık Pull Request yok."
+            } else {
+                "No open Pull Requests match this filter."
+            };
+            root = root.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(palette.card.gpui())
+                    .text_xs()
+                    .text_color(palette.subtle.gpui())
+                    .child(msg.to_string()),
+            );
+            return root;
+        }
+
+        let mut list = div()
+            .id("pr-sidebar-list-scroll")
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(3.0))
+            .overflow_y_scroll();
+
+        for (idx, pr) in filtered.into_iter().take(20).enumerate() {
+            let selected = self.selected_pr_number == Some(pr.number);
+            let pr_num = pr.number;
+            let ci_glyph = match pr.ci_state {
+                Some(CiAggregateState::Success) => Some(("✓", palette.success.gpui())),
+                Some(CiAggregateState::Running) => Some(("◌", palette.warning.gpui())),
+                Some(CiAggregateState::Failure) => Some(("✕", palette.danger.gpui())),
+                _ => None,
+            };
+            list = list.child(
+                div()
+                    .id(("sidebar-pr-row", idx))
+                    .px(px(6.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(if selected {
+                        palette.select_soft.gpui()
+                    } else {
+                        palette.card.gpui()
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        palette.active_border.gpui()
+                    } else {
+                        palette.border.gpui()
+                    })
+                    .hover(|s| s.bg(palette.hover.gpui()))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.select_pull_request(pr_num, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.text.gpui())
+                                    .truncate()
+                                    .child(format!("#{} {}", pr.number, pr.title)),
+                            )
+                            .when_some(ci_glyph, |el, (g, col)| {
+                                el.child(div().text_xs().text_color(col).child(g))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .text_xs()
+                            .text_color(palette.subtle.gpui())
+                            .child(format!("@{}", pr.author))
+                            .when(pr.draft, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(4.0))
+                                        .rounded(px(3.0))
+                                        .bg(palette.chrome.gpui())
+                                        .text_color(palette.muted.gpui())
+                                        .child("Draft"),
+                                )
+                            })
+                            .when(pr.is_fork_pr, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(4.0))
+                                        .rounded(px(3.0))
+                                        .bg(palette.chrome.gpui())
+                                        .text_color(palette.remote.gpui())
+                                        .child("Fork"),
+                                )
+                            }),
+                    ),
+            );
+        }
+
+        root.child(list)
+    }
+
+    /// Renders the Center **GitHub Hub & PR Detail / Diff** workspace (`CenterTab::PrDiff`).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn render_pr_center_workspace(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let palette = active_palette();
+        let locale = active_locale();
+        let prefs = self.prefs_store.snapshot();
+
+        // 1. GitHub Hub Action Header (Accounts, Clone from GitHub, Publish, Fork Sync, View on GitHub)
+        let remote_badge = self.active_github_remote.as_ref().map_or_else(
+            || {
+                if locale == Locale::Tr {
+                    "GitHub remote bağlı değil".to_string()
+                } else {
+                    "No GitHub remote linked".to_string()
+                }
+            },
+            |r| format!("{} · {}", r.host, r.full_name()),
+        );
+        let fork_parent = self
+            .active_github_repo_info
+            .as_ref()
+            .filter(|r| r.fork)
+            .and_then(|r| r.parent.as_ref())
+            .map(|p| p.full_name.clone());
+
+        let header = div()
+            .w_full()
+            .px(px(8.0))
+            .py(px(5.0))
+            .bg(palette.card.gpui())
+            .border_b_1()
+            .border_color(palette.border.gpui())
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .font_family("JetBrains Mono")
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(palette.text.gpui())
+                            .child(remote_badge),
+                    )
+                    .when_some(fork_parent, |el, parent| {
+                        el.child(
+                            div()
+                                .id("github-sync-fork-btn")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(palette.select_soft.gpui())
+                                .border_1()
+                                .border_color(palette.active_border.gpui())
+                                .text_xs()
+                                .text_color(palette.primary.gpui())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.execute_command(CommandId::SyncActiveFork, window, cx);
+                                    }),
+                                )
+                                .child(format!(
+                                    "⇄ {} ({parent})",
+                                    if locale == Locale::Tr {
+                                        "Fork Eşitle"
+                                    } else {
+                                        "Sync Fork"
+                                    }
+                                )),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(Self::gh_action_chip(
+                        "gh-btn-accounts",
+                        if prefs.github_accounts.is_empty() {
+                            if locale == Locale::Tr {
+                                "GitHub Giriş"
+                            } else {
+                                "Sign In"
+                            }
+                        } else if locale == Locale::Tr {
+                            "+ Hesap"
+                        } else {
+                            "+ Account"
+                        },
+                        CommandId::OpenGitHubAuthDialog,
+                        cx,
+                    ))
+                    .child(Self::gh_action_chip(
+                        "gh-btn-clone",
+                        if locale == Locale::Tr {
+                            "GitHub'dan Klonla"
+                        } else {
+                            "Clone from GitHub"
+                        },
+                        CommandId::OpenCloneFromGitHubDialog,
+                        cx,
+                    ))
+                    .child(Self::gh_action_chip(
+                        "gh-btn-publish",
+                        if locale == Locale::Tr {
+                            "GitHub'a Yayınla"
+                        } else {
+                            "Publish to GitHub"
+                        },
+                        CommandId::OpenPublishGitHubDialog,
+                        cx,
+                    ))
+                    .child(Self::gh_action_chip(
+                        "gh-btn-create-pr",
+                        if locale == Locale::Tr {
+                            "PR Oluştur"
+                        } else {
+                            "Create PR"
+                        },
+                        CommandId::OpenCreatePrDialog,
+                        cx,
+                    ))
+                    .when(self.active_github_remote.is_some(), |el| {
+                        el.child(Self::gh_action_chip(
+                            "gh-btn-view",
+                            if locale == Locale::Tr {
+                                "GitHub'da Aç ↗"
+                            } else {
+                                "View on GitHub ↗"
+                            },
+                            CommandId::ViewRepoOnGitHub,
+                            cx,
+                        ))
+                    }),
+            );
+
+        // Connected accounts bar (multi-account + GHES switching)
+        let accounts_strip = if prefs.github_accounts.is_empty() {
+            None
+        } else {
+            let mut row = div()
+                .w_full()
+                .px(px(8.0))
+                .py(px(3.5))
+                .bg(palette.sidebar_bg.gpui())
+                .border_b_1()
+                .border_color(palette.border.gpui())
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.0));
+            for (idx, acc) in prefs.github_accounts.iter().enumerate() {
+                let default_account_id = acc.id.clone();
+                let remove_account_id = acc.id.clone();
+                row = row.child(
+                    div()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(if acc.is_default {
+                            palette.select_soft.gpui()
+                        } else {
+                            palette.card.gpui()
+                        })
+                        .border_1()
+                        .border_color(if acc.is_default {
+                            palette.active_border.gpui()
+                        } else {
+                            palette.border.gpui()
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_xs()
+                        .child(
+                            div()
+                                .id(("gh-acc-def", idx))
+                                .text_color(palette.text.gpui())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.execute_command(
+                                            CommandId::SetDefaultGitHubAccount(
+                                                default_account_id.clone(),
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(format!(
+                                    "{} @{} ({} · {})",
+                                    if acc.is_default { "★" } else { "○" },
+                                    acc.login,
+                                    acc.label,
+                                    acc.host
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id(("gh-acc-signout", idx))
+                                .text_color(palette.danger.gpui())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.execute_command(
+                                            CommandId::SignOutGitHubAccount(
+                                                remove_account_id.clone(),
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child("✕"),
+                        ),
+                );
+            }
+            Some(row)
+        };
+
+        // 2. Selected Pull Request Detail View
+        let body = if let Some(detail) = self.active_pr_detail.clone() {
+            let sum = &detail.summary;
+            let review_badge = match sum.review_state {
+                PrReviewState::Approved => (
+                    if locale == Locale::Tr {
+                        "Onaylandı"
+                    } else {
+                        "Approved"
+                    },
+                    palette.success.gpui(),
+                ),
+                PrReviewState::ChangesRequested => (
+                    if locale == Locale::Tr {
+                        "Değişiklik İstendi"
+                    } else {
+                        "Changes Requested"
+                    },
+                    palette.danger.gpui(),
+                ),
+                PrReviewState::Commented => (
+                    if locale == Locale::Tr {
+                        "Yorumlandı"
+                    } else {
+                        "Commented"
+                    },
+                    palette.remote.gpui(),
+                ),
+                PrReviewState::Pending => (
+                    if locale == Locale::Tr {
+                        "İnceleme Bekliyor"
+                    } else {
+                        "Review Pending"
+                    },
+                    palette.muted.gpui(),
+                ),
+            };
+            let ci_pill = self.render_ci_badge_pill(("pr-detail-ci", 0), &sum.head_sha, cx);
+            let pr_num = sum.number;
+            let head_ref_co = sum.head_ref.clone();
+            let pr_url = sum.html_url.clone();
+
+            // Render Markdown description blocks
+            let md_blocks = parse_simple_markdown(&sum.body);
+            let mut md_col = div().flex().flex_col().gap(px(5.0)).w_full();
+            if md_blocks.is_empty() {
+                md_col = md_col.child(div().text_xs().text_color(palette.subtle.gpui()).child(
+                    if locale == Locale::Tr {
+                        "PR açıklaması girilmemiş."
+                    } else {
+                        "No description provided."
+                    },
+                ));
+            } else {
+                for block in md_blocks.into_iter().take(40) {
+                    match block {
+                        MarkdownBlock::Heading { level, text } => {
+                            let el = div()
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(palette.text.gpui())
+                                .pt(px(4.0))
+                                .child(text);
+                            md_col = md_col.child(if level <= 1 {
+                                el.text_sm()
+                            } else {
+                                el.text_xs()
+                            });
+                        }
+                        MarkdownBlock::Paragraph(text) => {
+                            md_col = md_col
+                                .child(div().text_xs().text_color(palette.text.gpui()).child(text));
+                        }
+                        MarkdownBlock::BulletItem(text) => {
+                            md_col = md_col.child(
+                                div()
+                                    .pl(px(8.0))
+                                    .text_xs()
+                                    .text_color(palette.text.gpui())
+                                    .child(format!("• {text}")),
+                            );
+                        }
+                        MarkdownBlock::TaskItem { checked, text } => {
+                            md_col = md_col.child(
+                                div()
+                                    .pl(px(8.0))
+                                    .text_xs()
+                                    .text_color(if checked {
+                                        palette.success.gpui()
+                                    } else {
+                                        palette.text.gpui()
+                                    })
+                                    .child(format!("{} {text}", if checked { "☑" } else { "☐" })),
+                            );
+                        }
+                        MarkdownBlock::Quote(text) => {
+                            md_col = md_col.child(
+                                div()
+                                    .pl(px(8.0))
+                                    .border_l_2()
+                                    .border_color(palette.active_border.gpui())
+                                    .text_xs()
+                                    .text_color(palette.muted.gpui())
+                                    .child(text),
+                            );
+                        }
+                        MarkdownBlock::CodeBlock { code, .. } => {
+                            md_col = md_col.child(
+                                div()
+                                    .p(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(palette.chrome.gpui())
+                                    .border_1()
+                                    .border_color(palette.border.gpui())
+                                    .font_family("JetBrains Mono")
+                                    .text_xs()
+                                    .text_color(palette.text.gpui())
+                                    .child(code),
+                            );
+                        }
+                        MarkdownBlock::Divider => {
+                            md_col =
+                                md_col.child(div().w_full().h(px(1.0)).bg(palette.border.gpui()));
+                        }
+                    }
+                }
+            }
+
+            // Changed files selector + selected file patch preview
+            let mut files_row = div().flex().flex_wrap().gap(px(4.0));
+            for (idx, f) in detail.files.iter().enumerate() {
+                let active = idx == self.selected_pr_file_idx;
+                files_row = files_row.child(
+                    div()
+                        .id(("pr-file-pill", idx))
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .bg(if active {
+                            palette.select_soft.gpui()
+                        } else {
+                            palette.card.gpui()
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            palette.active_border.gpui()
+                        } else {
+                            palette.border.gpui()
+                        })
+                        .text_xs()
+                        .font_family("JetBrains Mono")
+                        .text_color(palette.text.gpui())
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.selected_pr_file_idx = idx;
+                                cx.notify();
+                            }),
+                        )
+                        .child(format!(
+                            "{} (+{} -{})",
+                            f.filename, f.additions, f.deletions
+                        )),
+                );
+            }
+
+            let selected_patch = detail
+                .files
+                .get(self.selected_pr_file_idx)
+                .and_then(|f| f.patch.as_deref())
+                .unwrap_or("");
+            let mut patch_col = div()
+                .w_full()
+                .p(px(8.0))
+                .rounded(px(6.0))
+                .bg(palette.chrome.gpui())
+                .border_1()
+                .border_color(palette.border.gpui())
+                .font_family("JetBrains Mono")
+                .text_xs()
+                .flex()
+                .flex_col()
+                .gap(px(1.0));
+            for line in selected_patch.lines().take(120) {
+                let (bg, fg) = if line.starts_with('+') {
+                    (palette.diff.add_line_bg.gpui(), palette.success.gpui())
+                } else if line.starts_with('-') {
+                    (palette.diff.del_line_bg.gpui(), palette.danger.gpui())
+                } else if line.starts_with("@@") {
+                    (palette.diff.hunk_bg.gpui(), palette.primary.gpui())
+                } else {
+                    (gpui::rgba(0x0000_0000), palette.text.gpui())
+                };
+                patch_col = patch_col.child(
+                    div()
+                        .w_full()
+                        .px(px(4.0))
+                        .bg(bg)
+                        .text_color(fg)
+                        .child(line.to_string()),
+                );
+            }
+
+            div()
+                .id("pr-detail-scroll-body")
+                .flex_1()
+                .min_h_0()
+                .p(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(palette.text.gpui())
+                                        .child(format!("#{} {}", sum.number, sum.title)),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(palette.card.gpui())
+                                        .border_1()
+                                        .border_color(review_badge.1)
+                                        .text_xs()
+                                        .text_color(review_badge.1)
+                                        .child(review_badge.0),
+                                )
+                                .when_some(ci_pill, ParentElement::child),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("pr-checkout-local-btn")
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.primary.gpui())
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(palette.primary_text.gpui())
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.execute_command(
+                                                    CommandId::CheckoutPrLocally {
+                                                        number: pr_num,
+                                                        head_ref: head_ref_co.clone(),
+                                                    },
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(if locale == Locale::Tr {
+                                            "PR Branch'ini Yerelde Checkout Et"
+                                        } else {
+                                            "Checkout PR Locally"
+                                        }),
+                                )
+                                .when(!pr_url.is_empty(), |el| {
+                                    el.child(Self::gh_action_chip(
+                                        "pr-open-web-btn",
+                                        "GitHub ↗",
+                                        CommandId::OpenUrlExternal(pr_url),
+                                        cx,
+                                    ))
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_xs()
+                        .text_color(palette.muted.gpui())
+                        .child(format!(
+                            "@{} · {} → {}{}",
+                            sum.author,
+                            sum.head_ref,
+                            sum.base_ref,
+                            if sum.is_fork_pr { " (fork PR)" } else { "" }
+                        ))
+                        .children(sum.labels.iter().map(|lbl| {
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(999.0))
+                                .bg(palette.card.gpui())
+                                .border_1()
+                                .border_color(palette.border_strong.gpui())
+                                .text_xs()
+                                .text_color(palette.text.gpui())
+                                .child(lbl.name.clone())
+                        })),
+                )
+                .child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(palette.card.gpui())
+                        .border_1()
+                        .border_color(palette.border.gpui())
+                        .child(md_col),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(palette.muted.gpui())
+                        .child(format!(
+                            "{} ({})",
+                            if locale == Locale::Tr {
+                                "Değişen Dosyalar"
+                            } else {
+                                "Changed Files"
+                            },
+                            detail.files.len()
+                        )),
+                )
+                .child(files_row)
+                .when(!selected_patch.is_empty(), |el| el.child(patch_col))
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .p(px(14.0))
+                .child(
+                    div()
+                        .max_w(px(520.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.text.gpui())
+                                .child(if locale == Locale::Tr {
+                                    "GitHub ve Pull Request Çalışma Alanı"
+                                } else {
+                                    "GitHub & Pull Request Workspace"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.muted.gpui())
+                                .child(if locale == Locale::Tr {
+                                    "Sol kenar çubuğundaki PR'lar sekmesinden bir Pull Request seçin veya üst araç çubuğundan GitHub hesabınızı bağlayın, depo klonlayın ya da yeni PR oluşturun."
+                                } else {
+                                    "Select a Pull Request from the PRs sidebar tab, or use the toolbar above to sign in to GitHub, clone repositories, publish your local repo, or create a new PR."
+                                }),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header)
+            .when_some(accounts_strip, ParentElement::child)
+            .child(body)
+    }
+
+    fn gh_action_chip(
+        id: &'static str,
+        label: &'static str,
+        cmd: CommandId,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let palette = active_palette();
+        div()
+            .id(id)
+            .px(px(7.0))
+            .py(px(2.5))
+            .rounded(px(4.0))
+            .bg(palette.panel.gpui())
+            .border_1()
+            .border_color(palette.border.gpui())
+            .hover(|s| s.bg(palette.hover.gpui()))
+            .text_size(px(11.0))
+            .text_color(palette.text.gpui())
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.execute_command(cmd.clone(), window, cx);
+                }),
+            )
+            .child(label)
+    }
+
+    /// Renders all GitHub modals (`GitHubAuthDialog`, `CloneFromGitHubDialog`, `PublishGitHubDialog`,
+    /// `CreatePrDialog`, `CiChecksDialog`).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn render_github_modal(
+        &mut self,
+        overlay: ActiveOverlay,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let palette = active_palette();
+        let locale = active_locale();
+
+        let backdrop = |cx: &mut Context<Self>| {
+            div()
+                .id("github-modal-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(gpui::rgba(0x00_00_00_78))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.overlay = None;
+                        cx.notify();
+                    }),
+                )
+        };
+        let card = |w: f32| {
+            div()
+                .id("github-modal-card")
+                .w(px(w))
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(palette.popup.gpui())
+                .border_1()
+                .border_color(palette.border_strong.gpui())
+                .flex()
+                .flex_col()
+                .gap(px(7.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+        let cancel_btn = |cx: &mut Context<Self>| {
+            div()
+                .id("github-modal-cancel")
+                .px(px(10.0))
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .bg(palette.card.gpui())
+                .border_1()
+                .border_color(palette.border.gpui())
+                .text_xs()
+                .text_color(palette.text.gpui())
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.overlay = None;
+                        cx.notify();
+                    }),
+                )
+                .child(if locale == Locale::Tr {
+                    "Kapat"
+                } else {
+                    "Close"
+                })
+        };
+
+        match overlay {
+            ActiveOverlay::GitHubAuthDialog {
+                tab,
+                device_flow,
+                busy,
+                error,
+            } => Some(
+                backdrop(cx)
+                    .child(
+                        card(500.0)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(palette.text.gpui())
+                                    .child(if locale == Locale::Tr {
+                                        "GitHub Kimlik Doğrulama (OS Kasa + GHES)"
+                                    } else {
+                                        "GitHub Sign In (OS Keyring Vault + GHES)"
+                                    }),
+                            )
+                            // Mode switcher tabs
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("auth-tab-device")
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .bg(if tab == GitHubAuthTab::DeviceFlow {
+                                                palette.active.gpui()
+                                            } else {
+                                                palette.card.gpui()
+                                            })
+                                            .border_1()
+                                            .border_color(palette.border.gpui())
+                                            .text_xs()
+                                            .text_color(palette.text.gpui())
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    let cid = resolve_oauth_client_id(
+                                                        this.prefs_store
+                                                            .snapshot()
+                                                            .github_oauth_client_id
+                                                            .as_deref(),
+                                                    );
+                                                    this.dialog_tertiary_input.update(cx, |f, cx| {
+                                                        f.set_placeholder("OAuth Client ID", cx);
+                                                        f.set_text(cid, cx);
+                                                    });
+                                                    this.overlay =
+                                                        Some(ActiveOverlay::GitHubAuthDialog {
+                                                            tab: GitHubAuthTab::DeviceFlow,
+                                                            device_flow: None,
+                                                            busy: false,
+                                                            error: None,
+                                                        });
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("OAuth Device Flow"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("auth-tab-pat")
+                                            .px(px(10.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .bg(if tab == GitHubAuthTab::PersonalAccessToken {
+                                                palette.active.gpui()
+                                            } else {
+                                                palette.card.gpui()
+                                            })
+                                            .border_1()
+                                            .border_color(palette.border.gpui())
+                                            .text_xs()
+                                            .text_color(palette.text.gpui())
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.dialog_tertiary_input.update(cx, |f, cx| {
+                                                        f.set_placeholder(
+                                                            "ghp_... / github_pat_...",
+                                                            cx,
+                                                        );
+                                                        f.clear(cx);
+                                                    });
+                                                    this.overlay =
+                                                        Some(ActiveOverlay::GitHubAuthDialog {
+                                                            tab: GitHubAuthTab::PersonalAccessToken,
+                                                            device_flow: None,
+                                                            busy: false,
+                                                            error: None,
+                                                        });
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child("Personal Access Token (PAT)"),
+                                    ),
+                            )
+                            .child(self.dialog_primary_input.clone())
+                            .child(self.dialog_secondary_input.clone())
+                            .child(self.dialog_tertiary_input.clone())
+                            .when_some(device_flow, |el, flow| {
+                                let uri_open = flow.verification_uri.clone();
+                                let code_copy = flow.user_code.clone();
+                                el.child(
+                                    div()
+                                        .p(px(10.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.select_soft.gpui())
+                                        .border_1()
+                                        .border_color(palette.active_border.gpui())
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .font_family("JetBrains Mono")
+                                                .text_base()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(palette.primary.gpui())
+                                                .child(flow.user_code),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.text.gpui())
+                                                .child(flow.status_message),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .id("auth-device-copy")
+                                                        .px(px(8.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(palette.card.gpui())
+                                                        .text_xs()
+                                                        .text_color(palette.text.gpui())
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |_, _, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        code_copy.clone(),
+                                                                    ),
+                                                                );
+                                                            }),
+                                                        )
+                                                        .child("Copy Code"),
+                                                )
+                                                .child(Self::gh_action_chip(
+                                                    "auth-device-open-url",
+                                                    "Open Verification URL ↗",
+                                                    CommandId::OpenUrlExternal(uri_open),
+                                                    cx,
+                                                )),
+                                        ),
+                                )
+                            })
+                            .when_some(error, |el, err| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.danger.gpui())
+                                        .child(err),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap(px(8.0))
+                                    .child(cancel_btn(cx))
+                                    .child(
+                                        div()
+                                            .id("auth-modal-submit")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(palette.primary.gpui())
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(palette.primary_text.gpui())
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if busy {
+                                                        return;
+                                                    }
+                                                    match tab {
+                                                        GitHubAuthTab::DeviceFlow => {
+                                                            this.start_device_flow_login(cx);
+                                                        }
+                                                        GitHubAuthTab::PersonalAccessToken => {
+                                                            this.submit_pat_login(cx);
+                                                        }
+                                                    }
+                                                }),
+                                            )
+                                            .child(if busy {
+                                                "..."
+                                            } else if tab == GitHubAuthTab::DeviceFlow {
+                                                if locale == Locale::Tr {
+                                                    "Tarayıcıda Yetkilendir"
+                                                } else {
+                                                    "Authorize in Browser"
+                                                }
+                                            } else if locale == Locale::Tr {
+                                                "PAT Doğrula ve Kaydet"
+                                            } else {
+                                                "Verify & Save PAT"
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+            ),
+            ActiveOverlay::CloneFromGitHubDialog { category, use_ssh } => {
+                let query = self.github_repo_search_input.read(cx).text().to_string();
+                let matching: Vec<GitHubRepoInfo> = self
+                    .cloneable_github_repos
+                    .iter()
+                    .filter(|r| category.is_none_or(|c| r.category == c))
+                    .filter(|r| {
+                        query.trim().is_empty() || fuzzy_match(&query, &r.full_name).is_some()
+                    })
+                    .take(12)
+                    .cloned()
+                    .collect();
+
+                let cats = [
+                    (
+                        None,
+                        if locale == Locale::Tr {
+                            "Tümü"
+                        } else {
+                            "All"
+                        },
+                    ),
+                    (
+                        Some(GitHubRepoCategory::Owned),
+                        if locale == Locale::Tr {
+                            "Kendi"
+                        } else {
+                            "Owned"
+                        },
+                    ),
+                    (
+                        Some(GitHubRepoCategory::Organization),
+                        if locale == Locale::Tr {
+                            "Organizasyon"
+                        } else {
+                            "Org"
+                        },
+                    ),
+                    (
+                        Some(GitHubRepoCategory::Starred),
+                        if locale == Locale::Tr {
+                            "Yıldızlı"
+                        } else {
+                            "Starred"
+                        },
+                    ),
+                ];
+
+                let mut rows = div()
+                    .id("clone-gh-rows-scroll")
+                    .w_full()
+                    .max_h(px(260.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0));
+                if matching.is_empty() {
+                    rows = rows.child(
+                        div()
+                            .p(px(10.0))
+                            .text_xs()
+                            .text_color(palette.subtle.gpui())
+                            .child(
+                                if self.github_loading {
+                                    if locale == Locale::Tr {
+                                        "GitHub repoları yükleniyor..."
+                                    } else {
+                                        "Loading GitHub repositories..."
+                                    }
+                                } else if let Some(ref err) = self.github_error {
+                                    err.as_str()
+                                } else if locale == Locale::Tr {
+                                    "Eşleşen depo bulunamadı."
+                                } else {
+                                    "No matching repositories."
+                                }
+                                .to_string(),
+                            ),
+                    );
+                } else {
+                    for (idx, repo) in matching.into_iter().enumerate() {
+                        let repo_clone = repo.clone();
+                        rows = rows.child(
+                            div()
+                                .id(("clone-gh-row", idx))
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(palette.card.gpui())
+                                .border_1()
+                                .border_color(palette.border.gpui())
+                                .hover(|s| s.bg(palette.hover.gpui()))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(palette.text.gpui())
+                                                .truncate()
+                                                .child(format!(
+                                                    "{}{}",
+                                                    repo.full_name,
+                                                    if repo.private { " 🔒" } else { "" }
+                                                )),
+                                        )
+                                        .when_some(repo.description.clone(), |el, d| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.subtle.gpui())
+                                                    .truncate()
+                                                    .child(d),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id(("clone-gh-go", idx))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(palette.primary.gpui())
+                                        .text_xs()
+                                        .text_color(palette.primary_text.gpui())
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.clone_selected_github_repo(
+                                                    &repo_clone,
+                                                    use_ssh,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(if locale == Locale::Tr {
+                                            "Klonla"
+                                        } else {
+                                            "Clone"
+                                        }),
+                                ),
+                        );
+                    }
+                }
+
+                Some(
+                    backdrop(cx)
+                        .child(
+                            card(560.0)
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(palette.text.gpui())
+                                        .child(if locale == Locale::Tr {
+                                            "GitHub'dan Depo Klonla"
+                                        } else {
+                                            "Clone Repository from GitHub"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .child(div().flex().gap(px(4.0)).children(
+                                            cats.into_iter().enumerate().map(|(i, (cat, lbl))| {
+                                                let active = category == cat;
+                                                div()
+                                                    .id(("clone-gh-cat", i))
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(if active {
+                                                        palette.active.gpui()
+                                                    } else {
+                                                        palette.card.gpui()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(palette.border.gpui())
+                                                    .text_xs()
+                                                    .text_color(palette.text.gpui())
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.overlay = Some(
+                                                                ActiveOverlay::CloneFromGitHubDialog {
+                                                                    category: cat,
+                                                                    use_ssh,
+                                                                },
+                                                            );
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(lbl)
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .id("clone-gh-proto-toggle")
+                                                .px(px(7.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.card.gpui())
+                                                .border_1()
+                                                .border_color(palette.border.gpui())
+                                                .font_family("JetBrains Mono")
+                                                .text_xs()
+                                                .text_color(palette.primary.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.overlay = Some(
+                                                            ActiveOverlay::CloneFromGitHubDialog {
+                                                                category,
+                                                                use_ssh: !use_ssh,
+                                                            },
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(if use_ssh { "SSH" } else { "HTTPS" }),
+                                        ),
+                                )
+                                .child(self.github_repo_search_input.clone())
+                                .child(self.dialog_secondary_input.clone())
+                                .child(rows)
+                                .child(div().flex().justify_end().child(cancel_btn(cx))),
+                        )
+                        .into_any_element(),
+                )
+            }
+            ActiveOverlay::PublishGitHubDialog {
+                private,
+                use_ssh,
+                busy,
+            } => Some(
+                backdrop(cx)
+                    .child(
+                        card(460.0)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(palette.text.gpui())
+                                    .child(if locale == Locale::Tr {
+                                        "Yerel Depoyu GitHub'a Yayınla"
+                                    } else {
+                                        "Publish Local Repository to GitHub"
+                                    }),
+                            )
+                            .child(self.dialog_primary_input.clone())
+                            .child(self.dialog_secondary_input.clone())
+                            .child(self.dialog_tertiary_input.clone())
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("pub-vis-toggle")
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .bg(palette.select_soft.gpui())
+                                            .border_1()
+                                            .border_color(palette.active_border.gpui())
+                                            .text_xs()
+                                            .text_color(palette.text.gpui())
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.overlay =
+                                                        Some(ActiveOverlay::PublishGitHubDialog {
+                                                            private: !private,
+                                                            use_ssh,
+                                                            busy,
+                                                        });
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(if private {
+                                                "🔒 Private"
+                                            } else {
+                                                "🌐 Public"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pub-proto-toggle")
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(5.0))
+                                            .bg(palette.card.gpui())
+                                            .border_1()
+                                            .border_color(palette.border.gpui())
+                                            .font_family("JetBrains Mono")
+                                            .text_xs()
+                                            .text_color(palette.text.gpui())
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.overlay =
+                                                        Some(ActiveOverlay::PublishGitHubDialog {
+                                                            private,
+                                                            use_ssh: !use_ssh,
+                                                            busy,
+                                                        });
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(if use_ssh { "SSH" } else { "HTTPS" }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap(px(8.0))
+                                    .child(cancel_btn(cx))
+                                    .child(
+                                        div()
+                                            .id("pub-submit-btn")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(palette.primary.gpui())
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(palette.primary_text.gpui())
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if !busy {
+                                                        this.submit_publish_to_github(
+                                                            private, use_ssh, cx,
+                                                        );
+                                                    }
+                                                }),
+                                            )
+                                            .child(if busy {
+                                                "..."
+                                            } else if locale == Locale::Tr {
+                                                "Yayınla ve Push Et"
+                                            } else {
+                                                "Publish & Push"
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+            ),
+            ActiveOverlay::CreatePrDialog { draft, busy } => Some(
+                backdrop(cx)
+                    .child(
+                        card(540.0)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(palette.text.gpui())
+                                    .child(if locale == Locale::Tr {
+                                        "Pull Request Oluştur"
+                                    } else {
+                                        "Create Pull Request"
+                                    }),
+                            )
+                            .child(self.dialog_primary_input.clone())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div().flex_1().child(self.dialog_secondary_input.clone()),
+                                    )
+                                    .child(
+                                        div().text_xs().text_color(palette.muted.gpui()).child("→"),
+                                    )
+                                    .child(
+                                        div().flex_1().child(self.dialog_tertiary_input.clone()),
+                                    ),
+                            )
+                            .child(self.dialog_body_input.clone())
+                            .child(
+                                div()
+                                    .id("create-pr-draft-toggle")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(if draft {
+                                        palette.select_soft.gpui()
+                                    } else {
+                                        palette.card.gpui()
+                                    })
+                                    .border_1()
+                                    .border_color(palette.border.gpui())
+                                    .text_xs()
+                                    .text_color(palette.text.gpui())
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.overlay = Some(ActiveOverlay::CreatePrDialog {
+                                                draft: !draft,
+                                                busy,
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(format!(
+                                        "{} {}",
+                                        if draft { "☑" } else { "☐" },
+                                        if locale == Locale::Tr {
+                                            "Taslak Pull Request (Draft PR)"
+                                        } else {
+                                            "Create as Draft Pull Request"
+                                        }
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap(px(8.0))
+                                    .child(cancel_btn(cx))
+                                    .child(
+                                        div()
+                                            .id("create-pr-browser-btn")
+                                            .px(px(10.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(palette.card.gpui())
+                                            .border_1()
+                                            .border_color(palette.border.gpui())
+                                            .text_xs()
+                                            .text_color(palette.text.gpui())
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.submit_create_pr(draft, true, cx);
+                                                }),
+                                            )
+                                            .child(if locale == Locale::Tr {
+                                                "Tarayıcıda Aç ↗"
+                                            } else {
+                                                "Open in Browser ↗"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("create-pr-api-btn")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(palette.primary.gpui())
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(palette.primary_text.gpui())
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    if !busy {
+                                                        this.submit_create_pr(draft, false, cx);
+                                                    }
+                                                }),
+                                            )
+                                            .child(if busy {
+                                                "..."
+                                            } else if locale == Locale::Tr {
+                                                "PR Oluştur"
+                                            } else {
+                                                "Create PR"
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+            ),
+            ActiveOverlay::CiChecksDialog { summary } => {
+                let mut runs_col = div()
+                    .id("ci-runs-scroll")
+                    .w_full()
+                    .max_h(px(280.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0));
+                for (idx, run) in summary.runs.iter().enumerate() {
+                    let (glyph, col) = match run.state() {
+                        CiAggregateState::Success => ("✓", palette.success.gpui()),
+                        CiAggregateState::Running => ("◌", palette.warning.gpui()),
+                        CiAggregateState::Failure => ("✕", palette.danger.gpui()),
+                        CiAggregateState::Neutral | CiAggregateState::None => {
+                            ("•", palette.muted.gpui())
+                        }
+                    };
+                    let url = if run.html_url.is_empty() {
+                        summary.actions_url.clone()
+                    } else {
+                        run.html_url.clone()
+                    };
+                    runs_col = runs_col.child(
+                        div()
+                            .id(("ci-run-row", idx))
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(palette.card.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.execute_command(
+                                        CommandId::OpenUrlExternal(url.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(div().text_xs().text_color(col).child(glyph))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.text.gpui())
+                                            .truncate()
+                                            .child(run.name.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.primary.gpui())
+                                    .flex_shrink_0()
+                                    .child(format!(
+                                        "{} ↗",
+                                        run.conclusion.as_deref().unwrap_or(&run.status)
+                                    )),
+                            ),
+                    );
+                }
+
+                let actions_url = summary.actions_url.clone();
+                Some(
+                    backdrop(cx)
+                        .child(
+                            card(500.0)
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(palette.text.gpui())
+                                        .child(format!(
+                                            "GitHub Actions / Check Runs · {}",
+                                            &summary.git_ref[..7.min(summary.git_ref.len())]
+                                        )),
+                                )
+                                .child(div().text_xs().text_color(palette.muted.gpui()).child(
+                                    format!(
+                                        "✓ {}   ◌ {}   ✕ {}",
+                                        summary.passed_count,
+                                        summary.running_count,
+                                        summary.failed_count
+                                    ),
+                                ))
+                                .child(runs_col)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_end()
+                                        .gap(px(8.0))
+                                        .child(Self::gh_action_chip(
+                                            "ci-open-all-actions",
+                                            if locale == Locale::Tr {
+                                                "Actions Sayfasını Aç ↗"
+                                            } else {
+                                                "Open Actions Page ↗"
+                                            },
+                                            CommandId::OpenUrlExternal(actions_url),
+                                            cx,
+                                        ))
+                                        .child(cancel_btn(cx)),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            _ => None,
+        }
+    }
+}

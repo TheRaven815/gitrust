@@ -1,0 +1,840 @@
+//! Multi-commit net analysis (`git log --stdin` + `git diff-tree --stdin`), File History,
+//! line-by-line Git Blame, Revision Compare, Project Files tree + inline gutter diff +
+//! single-hunk revert, and `pulldown-cmark` Markdown rendering AST.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+use crate::diff::{ComputedDiff, DiffOptions, parse_unified_diff};
+use crate::error::{CoreError, CoreResult};
+use crate::git_cli::GitCommand;
+use crate::history::{CommitFileChange, CommitRecord, parse_nul_git_log};
+use crate::platform::is_reparse_or_symlink_dir;
+use crate::staging::{discard_hunk, load_raw_file_patch};
+use crate::status::FileStatusKind;
+
+/// Ignored directories when listing workspace project files.
+const IGNORED_PROJECT_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".next",
+    ".nuxt",
+    "dist",
+    "build",
+];
+
+/// Combined net summary across multiple selected commits computed via single-process stdin
+/// pipelines (`git log --stdin` + `git diff-tree --stdin`).
+#[derive(Debug, Clone, Default)]
+pub struct MultiCommitSummary {
+    pub commits: Vec<CommitRecord>,
+    pub files: Vec<CommitFileChange>,
+    pub total_additions: u32,
+    pub total_deletions: u32,
+}
+
+/// Single annotated source line parsed from `git blame --line-porcelain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlameLine {
+    pub line_no: usize,
+    pub sha: String,
+    pub short_sha: String,
+    pub author: String,
+    pub author_time: i64,
+    pub summary: String,
+    pub content: String,
+    /// `true` when this line starts a new contiguous commit group for cleaner gutter styling.
+    pub is_group_start: bool,
+}
+
+/// Endpoint for Revision Compare: either a named commit/branch/tag ref or the live working tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompareTarget {
+    Ref(String),
+    WorkingTree,
+}
+
+impl CompareTarget {
+    pub fn display_label(&self) -> &str {
+        match self {
+            Self::Ref(r) => r.as_str(),
+            Self::WorkingTree => "Working Tree",
+        }
+    }
+}
+
+/// Comparison summary between two [`CompareTarget`] endpoints.
+#[derive(Debug, Clone)]
+pub struct CompareSummary {
+    pub left: CompareTarget,
+    pub right: CompareTarget,
+    pub files: Vec<CommitFileChange>,
+    pub commits_between: Vec<CommitRecord>,
+    pub total_additions: u32,
+    pub total_deletions: u32,
+}
+
+/// Flat entry inside the Project Files explorer tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectFileEntry {
+    pub rel_path: String,
+    pub name: String,
+    pub depth: usize,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+}
+
+/// Inline Git diff marker displayed in the Project File editor gutter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GutterMarkerKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// Hunk descriptor for inline editor gutter display and single-hunk revert.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorGutterHunk {
+    pub hunk_index: usize,
+    pub new_start: usize,
+    pub new_count: usize,
+    pub kind: GutterMarkerKind,
+    pub header: String,
+}
+
+/// Complete inline Git gutter diff state for an open project file.
+#[derive(Debug, Clone, Default)]
+pub struct FileGutterDiff {
+    /// 1-based line number -> gutter marker.
+    pub line_markers: BTreeMap<usize, (GutterMarkerKind, usize)>,
+    pub hunks: Vec<EditorGutterHunk>,
+}
+
+/// Structured Markdown block parsed via `pulldown-cmark` for native preview rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkdownDocBlock {
+    Heading { level: u8, text: String },
+    Paragraph(String),
+    CodeBlock { language: String, code: String },
+    ListItem { ordered: bool, text: String },
+    BlockQuote(String),
+    HorizontalRule,
+}
+
+/// Loads combined metadata and aggregated file changes across `shas` in a **single** Git
+/// subprocess (`git log --no-walk=unsorted --stdin --raw --numstat`).
+pub fn load_multi_commit_summary(
+    repo_root: &Path,
+    shas: &[String],
+) -> CoreResult<MultiCommitSummary> {
+    if shas.is_empty() {
+        return Ok(MultiCommitSummary::default());
+    }
+
+    let stdin_payload = format!("{}\n", shas.join("\n"));
+
+    let combined = GitCommand::in_repo(repo_root)
+        .args([
+            "log",
+            "--no-walk=unsorted",
+            "--stdin",
+            "--root",
+            "-m",
+            "--first-parent",
+            "--raw",
+            "--numstat",
+            "--format=%x1f%H%x00%P%x00%an%x00%as%x00%at%x00%D%x00%s",
+        ])
+        .stdin_bytes(stdin_payload.as_bytes().to_vec())
+        .run_stdout_string()?;
+
+    let mut log_records = String::new();
+    let mut file_map: BTreeMap<String, CommitFileChange> = BTreeMap::new();
+
+    for line in combined.lines() {
+        if let Some(meta) = line.strip_prefix('\u{1f}') {
+            log_records.push_str(meta);
+            log_records.push('\u{1e}');
+            continue;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        // `--raw` line: `:100644 100644 <old> <new> <status>\t<path>[\t<new_path>]`
+        if line.starts_with(':')
+            && let Some((meta_part, path_part)) = line.split_once('\t')
+        {
+            let status_tok = meta_part.split_whitespace().last().unwrap_or("M");
+            let status = parse_status_char(status_tok.chars().next().unwrap_or('M'));
+            let mut paths = path_part.split('\t');
+            let clean_path = match (paths.next(), paths.next()) {
+                (Some(_), Some(new_p)) => new_p.trim(),
+                (Some(p), None) => p.trim(),
+                _ => continue,
+            };
+            if !clean_path.is_empty() {
+                file_map
+                    .entry(clean_path.to_string())
+                    .and_modify(|e| e.status = status)
+                    .or_insert_with(|| CommitFileChange {
+                        path: clean_path.to_string(),
+                        old_path: None,
+                        status,
+                        additions: 0,
+                        deletions: 0,
+                    });
+            }
+            continue;
+        }
+
+        // `--numstat` line: `<add>\t<del>\t<path>`
+        let mut parts = line.splitn(3, '\t');
+        let Some(add_s) = parts.next() else { continue };
+        let Some(del_s) = parts.next() else { continue };
+        let Some(path) = parts.next() else { continue };
+        let clean_path = path.trim();
+        if clean_path.is_empty() {
+            continue;
+        }
+        let add = add_s.parse::<u32>().unwrap_or(0);
+        let del = del_s.parse::<u32>().unwrap_or(0);
+        let entry = file_map
+            .entry(clean_path.to_string())
+            .or_insert_with(|| CommitFileChange {
+                path: clean_path.to_string(),
+                old_path: None,
+                status: FileStatusKind::Modified,
+                additions: 0,
+                deletions: 0,
+            });
+        entry.additions = entry.additions.saturating_add(add);
+        entry.deletions = entry.deletions.saturating_add(del);
+    }
+
+    let commits = parse_nul_git_log(&log_records);
+    let files: Vec<CommitFileChange> = file_map.into_values().collect();
+    let total_additions = files.iter().map(|f| f.additions).sum();
+    let total_deletions = files.iter().map(|f| f.deletions).sum();
+
+    Ok(MultiCommitSummary {
+        commits,
+        files,
+        total_additions,
+        total_deletions,
+    })
+}
+
+/// Loads the combined diff for `file_path` across multiple selected commits (`shas`).
+pub fn load_multi_commit_file_diff(
+    repo_root: &Path,
+    shas: &[String],
+    file_path: &str,
+    opts: &DiffOptions,
+) -> CoreResult<ComputedDiff> {
+    if shas.is_empty() {
+        return Ok(parse_unified_diff(file_path, b"", *opts));
+    }
+
+    let unified = if opts.full_context {
+        "--unified=999999"
+    } else {
+        "--unified=3"
+    };
+
+    // Use a single diff-tree --stdin -p call to stay single-process even for disjoint selections.
+    let stdin_payload = format!("{}\n", shas.join("\n"));
+    let mut cmd = GitCommand::in_repo(repo_root).args([
+        "diff-tree",
+        "--stdin",
+        "--root",
+        "-p",
+        "-m",
+        "--first-parent",
+        "--no-commit-id",
+        unified,
+    ]);
+    if opts.ignore_whitespace {
+        cmd = cmd.arg("-w");
+    }
+    let raw = cmd
+        .args(["--", file_path])
+        .stdin_bytes(stdin_payload.into_bytes())
+        .run_stdout_string()?;
+
+    Ok(parse_unified_diff(file_path, raw.as_bytes(), *opts))
+}
+
+/// Loads commit history for a single file path (following renames via `--follow`).
+pub fn load_file_history(
+    repo_root: &Path,
+    file_path: &str,
+    limit: usize,
+) -> CoreResult<Vec<CommitRecord>> {
+    let max_arg = format!("--max-count={}", limit.max(1));
+    let stdout = GitCommand::in_repo(repo_root)
+        .args([
+            "log",
+            "--follow",
+            &max_arg,
+            "--format=%H%x00%P%x00%an%x00%as%x00%at%x00%D%x00%s%x1e",
+            "--",
+            file_path,
+        ])
+        .run_stdout_string()?;
+    Ok(parse_nul_git_log(&stdout))
+}
+
+/// Loads line-by-line Git Blame annotations via `git blame --line-porcelain`.
+pub fn load_file_blame(
+    repo_root: &Path,
+    file_path: &str,
+    rev: Option<&str>,
+) -> CoreResult<Vec<BlameLine>> {
+    let mut cmd = GitCommand::in_repo(repo_root).args(["blame", "--line-porcelain"]);
+    if let Some(r) = rev.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd = cmd.arg(r);
+    }
+    let stdout = cmd.args(["--", file_path]).run_stdout_string()?;
+    Ok(parse_blame_porcelain(&stdout))
+}
+
+/// Parses `git blame --line-porcelain` output into [`BlameLine`] entries.
+pub fn parse_blame_porcelain(stdout: &str) -> Vec<BlameLine> {
+    let mut lines = Vec::new();
+    let mut cur_sha = String::new();
+    let mut cur_line_no = 0_usize;
+    let mut cur_author = String::new();
+    let mut cur_time = 0_i64;
+    let mut cur_summary = String::new();
+    let mut prev_sha = String::new();
+
+    for raw in stdout.lines() {
+        if let Some(content) = raw.strip_prefix('\t') {
+            let short_sha: String = cur_sha.chars().take(7).collect();
+            let is_group_start = cur_sha != prev_sha;
+            prev_sha.clone_from(&cur_sha);
+            lines.push(BlameLine {
+                line_no: if cur_line_no == 0 {
+                    lines.len() + 1
+                } else {
+                    cur_line_no
+                },
+                sha: cur_sha.clone(),
+                short_sha,
+                author: cur_author.clone(),
+                author_time: cur_time,
+                summary: cur_summary.clone(),
+                content: content.to_string(),
+                is_group_start,
+            });
+            continue;
+        }
+
+        if let Some(author) = raw.strip_prefix("author ") {
+            cur_author = author.trim().to_string();
+        } else if let Some(ts) = raw.strip_prefix("author-time ") {
+            cur_time = ts.trim().parse::<i64>().unwrap_or(0);
+        } else if let Some(sum) = raw.strip_prefix("summary ") {
+            cur_summary = sum.trim().to_string();
+        } else {
+            let mut parts = raw.split_whitespace();
+            if let (Some(sha), Some(_orig_ln), Some(final_ln)) =
+                (parts.next(), parts.next(), parts.next())
+                && sha.len() >= 40
+                && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                cur_sha = sha.to_string();
+                cur_line_no = final_ln.parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+
+    lines
+}
+
+/// Compares any two revisions (`Ref` or `WorkingTree`) and returns changed files plus commits
+/// between them (when both endpoints are refs).
+pub fn compare_revisions(
+    repo_root: &Path,
+    left: &CompareTarget,
+    right: &CompareTarget,
+) -> CoreResult<CompareSummary> {
+    let mut diff_args: Vec<String> = Vec::new();
+    let mut commits_between = Vec::new();
+
+    match (left, right) {
+        (CompareTarget::Ref(a), CompareTarget::Ref(b)) => {
+            diff_args.push(a.clone());
+            diff_args.push(b.clone());
+            let range = format!("{a}..{b}");
+            if let Ok(log_out) = GitCommand::in_repo(repo_root)
+                .args([
+                    "log",
+                    "--max-count=100",
+                    "--format=%H%x00%P%x00%an%x00%as%x00%at%x00%D%x00%s%x1e",
+                    &range,
+                ])
+                .run_stdout_string()
+            {
+                commits_between = parse_nul_git_log(&log_out);
+            }
+        }
+        (CompareTarget::Ref(a), CompareTarget::WorkingTree) => {
+            diff_args.push(a.clone());
+        }
+        (CompareTarget::WorkingTree, CompareTarget::Ref(b)) => {
+            diff_args.push("-R".to_string());
+            diff_args.push(b.clone());
+        }
+        (CompareTarget::WorkingTree, CompareTarget::WorkingTree) => {
+            return Ok(CompareSummary {
+                left: left.clone(),
+                right: right.clone(),
+                files: Vec::new(),
+                commits_between: Vec::new(),
+                total_additions: 0,
+                total_deletions: 0,
+            });
+        }
+    }
+
+    let mut numstat_cmd = GitCommand::in_repo(repo_root).args(["diff", "--numstat"]);
+    let mut status_cmd = GitCommand::in_repo(repo_root).args(["diff", "--name-status"]);
+    for arg in &diff_args {
+        numstat_cmd = numstat_cmd.arg(arg);
+        status_cmd = status_cmd.arg(arg);
+    }
+
+    let numstat_out = numstat_cmd.run_stdout_string()?;
+    let status_out = status_cmd.run_stdout_string()?;
+
+    let mut file_map: BTreeMap<String, CommitFileChange> = BTreeMap::new();
+    for line in numstat_out.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let Some(add_s) = parts.next() else { continue };
+        let Some(del_s) = parts.next() else { continue };
+        let Some(path) = parts.next() else { continue };
+        let clean = path.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        file_map.insert(
+            clean.to_string(),
+            CommitFileChange {
+                path: clean.to_string(),
+                old_path: None,
+                status: FileStatusKind::Modified,
+                additions: add_s.parse::<u32>().unwrap_or(0),
+                deletions: del_s.parse::<u32>().unwrap_or(0),
+            },
+        );
+    }
+
+    for line in status_out.lines() {
+        let mut parts = line.split('\t');
+        let Some(code) = parts.next() else { continue };
+        let path = match (parts.next(), parts.next()) {
+            (Some(_), Some(new_p)) => new_p.trim(),
+            (Some(p), None) => p.trim(),
+            _ => continue,
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let st = parse_status_char(code.chars().next().unwrap_or('M'));
+        file_map
+            .entry(path.to_string())
+            .and_modify(|e| e.status = st)
+            .or_insert_with(|| CommitFileChange {
+                path: path.to_string(),
+                old_path: None,
+                status: st,
+                additions: 0,
+                deletions: 0,
+            });
+    }
+
+    let files: Vec<CommitFileChange> = file_map.into_values().collect();
+    let total_additions = files.iter().map(|f| f.additions).sum();
+    let total_deletions = files.iter().map(|f| f.deletions).sum();
+
+    Ok(CompareSummary {
+        left: left.clone(),
+        right: right.clone(),
+        files,
+        commits_between,
+        total_additions,
+        total_deletions,
+    })
+}
+
+/// Loads the diff of a single `file_path` between `left` and `right` [`CompareTarget`] endpoints.
+pub fn load_compare_file_diff(
+    repo_root: &Path,
+    left: &CompareTarget,
+    right: &CompareTarget,
+    file_path: &str,
+    opts: &DiffOptions,
+) -> CoreResult<ComputedDiff> {
+    let unified = if opts.full_context {
+        "--unified=999999"
+    } else {
+        "--unified=3"
+    };
+
+    let mut cmd = GitCommand::in_repo(repo_root).args(["diff", unified]);
+    if opts.ignore_whitespace {
+        cmd = cmd.arg("-w");
+    }
+    match (left, right) {
+        (CompareTarget::Ref(a), CompareTarget::Ref(b)) => {
+            cmd = cmd.args([a.as_str(), b.as_str()]);
+        }
+        (CompareTarget::Ref(a), CompareTarget::WorkingTree) => {
+            cmd = cmd.arg(a.as_str());
+        }
+        (CompareTarget::WorkingTree, CompareTarget::Ref(b)) => {
+            cmd = cmd.args(["-R", b.as_str()]);
+        }
+        (CompareTarget::WorkingTree, CompareTarget::WorkingTree) => {
+            return Ok(parse_unified_diff(file_path, b"", *opts));
+        }
+    }
+
+    let raw = cmd.args(["--", file_path]).run_stdout_string()?;
+    Ok(parse_unified_diff(file_path, raw.as_bytes(), *opts))
+}
+
+/// Walks the repository directory tree (skipping `.git`, `target`, `node_modules`, and junctions)
+/// to populate the Project Files explorer tab.
+pub fn list_project_files(
+    repo_root: &Path,
+    max_entries: usize,
+) -> CoreResult<Vec<ProjectFileEntry>> {
+    let mut out = Vec::new();
+    walk_project_dir(repo_root, repo_root, 0, max_entries.max(1), &mut out);
+    Ok(out)
+}
+
+fn walk_project_dir(
+    base: &Path,
+    dir: &Path,
+    depth: usize,
+    max_entries: usize,
+    out: &mut Vec<ProjectFileEntry>,
+) {
+    if out.len() >= max_entries || depth > 8 || is_reparse_or_symlink_dir(dir) {
+        return;
+    }
+
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
+
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if path.is_dir() {
+            if is_reparse_or_symlink_dir(&path)
+                || IGNORED_PROJECT_DIRS
+                    .iter()
+                    .any(|ign| name.eq_ignore_ascii_case(ign))
+            {
+                continue;
+            }
+            dirs.push((name, path));
+        } else if path.is_file() {
+            let size = entry.metadata().map_or(0, |m| m.len());
+            files.push((name, path, size));
+        }
+    }
+
+    dirs.sort_by_key(|a| a.0.to_ascii_lowercase());
+    files.sort_by_key(|a| a.0.to_ascii_lowercase());
+
+    for (name, path) in dirs {
+        if out.len() >= max_entries {
+            return;
+        }
+        let rel = path
+            .strip_prefix(base)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        out.push(ProjectFileEntry {
+            rel_path: rel,
+            name,
+            depth,
+            is_dir: true,
+            size_bytes: 0,
+        });
+        walk_project_dir(base, &path, depth + 1, max_entries, out);
+    }
+
+    for (name, path, size_bytes) in files {
+        if out.len() >= max_entries {
+            return;
+        }
+        let rel = path
+            .strip_prefix(base)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        out.push(ProjectFileEntry {
+            rel_path: rel,
+            name,
+            depth,
+            is_dir: false,
+            size_bytes,
+        });
+    }
+}
+
+/// Reads a UTF-8 project file with a safe byte cap (default 2 MiB) for the built-in viewer/editor.
+pub fn read_project_file(repo_root: &Path, rel_path: &str, max_bytes: usize) -> CoreResult<String> {
+    let full = repo_root.join(rel_path);
+    let bytes = std::fs::read(&full)
+        .map_err(|e| CoreError::io(format!("reading project file '{rel_path}'"), e))?;
+    if bytes.len() > max_bytes {
+        return Err(CoreError::invalid_input(format!(
+            "file '{rel_path}' exceeds {} KiB viewer limit",
+            max_bytes / 1024
+        )));
+    }
+    if bytes[..bytes.len().min(4096)].contains(&0) {
+        return Err(CoreError::invalid_input(format!(
+            "file '{rel_path}' appears to be binary"
+        )));
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Saves edited content back to `rel_path` inside `repo_root`.
+pub fn write_project_file(repo_root: &Path, rel_path: &str, content: &str) -> CoreResult<()> {
+    let full = repo_root.join(rel_path);
+    std::fs::write(&full, content.as_bytes())
+        .map_err(|e| CoreError::io(format!("saving project file '{rel_path}'"), e))
+}
+
+/// Computes inline Git gutter change markers (Added / Modified / Deleted) for `rel_path` against
+/// the Git index/HEAD so the Project File editor can show gutter markers and revert single hunks.
+pub fn load_file_gutter_diff(repo_root: &Path, rel_path: &str) -> CoreResult<FileGutterDiff> {
+    let Some(raw_patch) = load_raw_file_patch(repo_root, rel_path, false)? else {
+        return Ok(FileGutterDiff::default());
+    };
+    let mut gutter = FileGutterDiff::default();
+
+    for (hunk_idx, hunk) in raw_patch.hunks.iter().enumerate() {
+        let mut has_add = false;
+        let mut has_del = false;
+        let mut new_ln = hunk.new_start;
+        let mut changed_new_lines = Vec::new();
+
+        for line in &hunk.lines {
+            match line.kind {
+                crate::staging::RawPatchLineKind::Context => {
+                    new_ln += 1;
+                }
+                crate::staging::RawPatchLineKind::Added => {
+                    has_add = true;
+                    changed_new_lines.push(new_ln);
+                    new_ln += 1;
+                }
+                crate::staging::RawPatchLineKind::Removed => {
+                    has_del = true;
+                }
+                crate::staging::RawPatchLineKind::NoNewline => {}
+            }
+        }
+
+        let kind = match (has_add, has_del) {
+            (true, true) => GutterMarkerKind::Modified,
+            (true, false) => GutterMarkerKind::Added,
+            (false, true) => GutterMarkerKind::Deleted,
+            (false, false) => continue,
+        };
+
+        if changed_new_lines.is_empty() {
+            let anchor = hunk.new_start.max(1);
+            gutter.line_markers.insert(anchor, (kind, hunk_idx));
+        } else {
+            for ln in changed_new_lines {
+                gutter.line_markers.insert(ln, (kind, hunk_idx));
+            }
+        }
+
+        gutter.hunks.push(EditorGutterHunk {
+            hunk_index: hunk_idx,
+            new_start: hunk.new_start,
+            new_count: hunk.new_count,
+            kind,
+            header: format!(
+                "@@ -{},{} +{},{} @@",
+                hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
+            ),
+        });
+    }
+
+    Ok(gutter)
+}
+
+/// Reverts a single unstaged hunk inside `rel_path` directly from the Project File editor gutter.
+pub fn revert_editor_hunk(repo_root: &Path, rel_path: &str, hunk_index: usize) -> CoreResult<()> {
+    discard_hunk(repo_root, rel_path, hunk_index, None)
+}
+
+/// Parses Markdown text into structured [`MarkdownDocBlock`] elements using `pulldown-cmark`.
+#[allow(clippy::too_many_lines)]
+pub fn parse_markdown_document(markdown: &str) -> Vec<MarkdownDocBlock> {
+    let mut options = Options::empty();
+    options.insert(Options::ENABLE_STRIKETHROUGH);
+    options.insert(Options::ENABLE_TABLES);
+    options.insert(Options::ENABLE_TASKLISTS);
+
+    let parser = Parser::new_ext(markdown, options);
+    let mut blocks = Vec::new();
+    let mut cur_text = String::new();
+    let mut heading_level: Option<u8> = None;
+    let mut code_lang: Option<String> = None;
+    let mut in_blockquote = false;
+    let mut in_list_item = false;
+    let mut list_ordered_stack: Vec<bool> = Vec::new();
+
+    for event in parser {
+        match event {
+            Event::Start(Tag::Heading { level, .. }) => {
+                cur_text.clear();
+                heading_level = Some(match level {
+                    HeadingLevel::H1 => 1,
+                    HeadingLevel::H2 => 2,
+                    HeadingLevel::H3 => 3,
+                    HeadingLevel::H4 => 4,
+                    HeadingLevel::H5 => 5,
+                    HeadingLevel::H6 => 6,
+                });
+            }
+            Event::End(TagEnd::Heading(_)) => {
+                if let Some(level) = heading_level.take() {
+                    let trimmed = cur_text.trim().to_string();
+                    if !trimmed.is_empty() {
+                        blocks.push(MarkdownDocBlock::Heading {
+                            level,
+                            text: trimmed,
+                        });
+                    }
+                    cur_text.clear();
+                }
+            }
+            Event::Start(Tag::CodeBlock(kind)) => {
+                cur_text.clear();
+                let lang = match kind {
+                    pulldown_cmark::CodeBlockKind::Fenced(l) => l.to_string(),
+                    pulldown_cmark::CodeBlockKind::Indented => String::new(),
+                };
+                code_lang = Some(lang);
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some(language) = code_lang.take() {
+                    blocks.push(MarkdownDocBlock::CodeBlock {
+                        language,
+                        code: cur_text.trim_end_matches('\n').to_string(),
+                    });
+                    cur_text.clear();
+                }
+            }
+            Event::Start(Tag::List(start)) => {
+                list_ordered_stack.push(start.is_some());
+            }
+            Event::End(TagEnd::List(_)) => {
+                list_ordered_stack.pop();
+            }
+            Event::Start(Tag::Item) => {
+                cur_text.clear();
+                in_list_item = true;
+            }
+            Event::End(TagEnd::Item) => {
+                in_list_item = false;
+                let trimmed = cur_text.trim().to_string();
+                if !trimmed.is_empty() {
+                    let ordered = list_ordered_stack.last().copied().unwrap_or(false);
+                    blocks.push(MarkdownDocBlock::ListItem {
+                        ordered,
+                        text: trimmed,
+                    });
+                }
+                cur_text.clear();
+            }
+            Event::Start(Tag::BlockQuote(_)) => {
+                cur_text.clear();
+                in_blockquote = true;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => {
+                in_blockquote = false;
+                let trimmed = cur_text.trim().to_string();
+                if !trimmed.is_empty() {
+                    blocks.push(MarkdownDocBlock::BlockQuote(trimmed));
+                }
+                cur_text.clear();
+            }
+            Event::Start(Tag::Paragraph) => {
+                if !in_list_item && !in_blockquote {
+                    cur_text.clear();
+                }
+            }
+            Event::End(TagEnd::Paragraph) => {
+                if !in_list_item && !in_blockquote && heading_level.is_none() && code_lang.is_none()
+                {
+                    let trimmed = cur_text.trim().to_string();
+                    if !trimmed.is_empty() {
+                        blocks.push(MarkdownDocBlock::Paragraph(trimmed));
+                    }
+                    cur_text.clear();
+                } else if !cur_text.is_empty() && !cur_text.ends_with('\n') {
+                    cur_text.push(' ');
+                }
+            }
+            Event::Rule => {
+                blocks.push(MarkdownDocBlock::HorizontalRule);
+            }
+            Event::Text(text) => {
+                cur_text.push_str(&text);
+            }
+            Event::Code(code) => {
+                cur_text.push('`');
+                cur_text.push_str(&code);
+                cur_text.push('`');
+            }
+            Event::SoftBreak => {
+                cur_text.push(' ');
+            }
+            Event::HardBreak => {
+                cur_text.push('\n');
+            }
+            Event::TaskListMarker(checked) => {
+                cur_text.push_str(if checked { "[x] " } else { "[ ] " });
+            }
+            _ => {}
+        }
+    }
+
+    blocks
+}
+
+const fn parse_status_char(ch: char) -> FileStatusKind {
+    match ch {
+        'A' => FileStatusKind::Added,
+        'D' => FileStatusKind::Deleted,
+        'R' | 'C' => FileStatusKind::Renamed,
+        'U' => FileStatusKind::Conflicted,
+        _ => FileStatusKind::Modified,
+    }
+}

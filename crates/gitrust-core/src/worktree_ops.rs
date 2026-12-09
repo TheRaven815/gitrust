@@ -1,0 +1,462 @@
+//! First-class Git Worktree lifecycle management, async live health/divergence calculation,
+//! and isolated one-click Sync with Main Worktree.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::conflicts::{InProgressOpKind, detect_in_progress_op};
+use crate::error::{CoreError, CoreResult};
+use crate::git_cli::GitCommand;
+use crate::platform::strip_verbatim_prefix;
+use crate::status::read_working_tree_status;
+
+/// Rich metadata for a Git worktree discovered via `git worktree list --porcelain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct DetailedWorktreeInfo {
+    pub path: PathBuf,
+    pub name: String,
+    pub head_sha: String,
+    pub branch: String,
+    pub is_detached: bool,
+    pub is_main: bool,
+    pub is_bare: bool,
+    pub is_locked: bool,
+    pub lock_reason: Option<String>,
+    pub is_prunable: bool,
+    pub prunable_reason: Option<String>,
+    pub dirty_count: usize,
+    pub conflict_count: usize,
+    pub in_progress_op: Option<InProgressOpKind>,
+    pub ahead_of_main: u32,
+    pub behind_main: u32,
+}
+
+/// Strategy for synchronizing a linked worktree with the primary worktree's branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorktreeSyncStrategy {
+    FastForward,
+    RebaseAutostash,
+    Merge,
+}
+
+/// Sync readiness and recommendation plan computed for a linked worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeSyncPlan {
+    pub worktree_path: PathBuf,
+    pub worktree_branch: String,
+    pub main_branch: String,
+    pub remote_main_ref: Option<String>,
+    pub ahead_of_main: u32,
+    pub behind_main: u32,
+    pub remote_main_ahead_of_local_main: u32,
+    pub dirty_count: usize,
+    pub recommended: WorktreeSyncStrategy,
+}
+
+/// Outcome of executing a worktree sync operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeSyncOutcome {
+    UpToDate,
+    Synced {
+        strategy: WorktreeSyncStrategy,
+        target_ref: String,
+    },
+    Conflicts {
+        target_ref: String,
+        conflicted_files: Vec<String>,
+    },
+}
+
+/// Lists all worktrees belonging to the repository containing `repo_root`, including lock and
+/// prune flags from `git worktree list --porcelain`.
+pub fn list_worktrees_detailed(repo_root: &Path) -> CoreResult<Vec<DetailedWorktreeInfo>> {
+    let stdout = GitCommand::in_repo(repo_root)
+        .args(["worktree", "list", "--porcelain"])
+        .run_stdout_string()?;
+
+    let mut items = parse_worktree_porcelain(&stdout);
+    let main_branch = items
+        .iter()
+        .find(|w| w.is_main && !w.is_detached && !w.is_bare)
+        .map(|w| w.branch.clone());
+
+    for item in &mut items {
+        if item.is_bare || !item.path.exists() {
+            continue;
+        }
+        if let Ok(status) = read_working_tree_status(&item.path) {
+            item.dirty_count = status.entries.len();
+            item.conflict_count = status
+                .entries
+                .iter()
+                .filter(|e| e.primary_status() == crate::status::FileStatusKind::Conflicted)
+                .count();
+        }
+        if let Ok(Some(op)) = detect_in_progress_op(&item.path) {
+            item.in_progress_op = Some(op.kind);
+            if item.conflict_count == 0 {
+                item.conflict_count = op.conflicted_files.len();
+            }
+        }
+        if !item.is_main
+            && let Some(ref main_br) = main_branch
+            && let Ok((behind, ahead)) = rev_list_left_right(&item.path, main_br, "HEAD")
+        {
+            item.behind_main = behind;
+            item.ahead_of_main = ahead;
+        }
+    }
+
+    Ok(items)
+}
+
+/// Parses raw `git worktree list --porcelain` output into [`DetailedWorktreeInfo`] records.
+#[allow(clippy::too_many_lines)]
+pub fn parse_worktree_porcelain(stdout: &str) -> Vec<DetailedWorktreeInfo> {
+    let mut items = Vec::new();
+    let mut path: Option<PathBuf> = None;
+    let mut head_sha = String::new();
+    let mut branch = String::new();
+    let mut is_detached = false;
+    let mut is_bare = false;
+    let mut is_locked = false;
+    let mut lock_reason: Option<String> = None;
+    let mut is_prunable = false;
+    let mut prunable_reason: Option<String> = None;
+
+    let flush = |items: &mut Vec<DetailedWorktreeInfo>,
+                 path: &mut Option<PathBuf>,
+                 head_sha: &mut String,
+                 branch: &mut String,
+                 is_detached: &mut bool,
+                 is_bare: &mut bool,
+                 is_locked: &mut bool,
+                 lock_reason: &mut Option<String>,
+                 is_prunable: &mut bool,
+                 prunable_reason: &mut Option<String>| {
+        if let Some(wt_path) = path.take() {
+            let clean = strip_verbatim_prefix(&wt_path);
+            let name = clean
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| clean.display().to_string());
+            let is_main = items.is_empty();
+            let resolved_branch = if *is_bare {
+                "(bare)".to_string()
+            } else if branch.is_empty() {
+                if *is_detached {
+                    format!("HEAD ({head_sha})")
+                } else {
+                    "HEAD".to_string()
+                }
+            } else {
+                branch.clone()
+            };
+            items.push(DetailedWorktreeInfo {
+                path: clean,
+                name,
+                head_sha: head_sha.clone(),
+                branch: resolved_branch,
+                is_detached: *is_detached,
+                is_main,
+                is_bare: *is_bare,
+                is_locked: *is_locked,
+                lock_reason: lock_reason.take(),
+                is_prunable: *is_prunable,
+                prunable_reason: prunable_reason.take(),
+                dirty_count: 0,
+                conflict_count: 0,
+                in_progress_op: None,
+                ahead_of_main: 0,
+                behind_main: 0,
+            });
+        }
+        head_sha.clear();
+        branch.clear();
+        *is_detached = false;
+        *is_bare = false;
+        *is_locked = false;
+        *lock_reason = None;
+        *is_prunable = false;
+        *prunable_reason = None;
+    };
+
+    for line in stdout.lines() {
+        if line.trim().is_empty() {
+            flush(
+                &mut items,
+                &mut path,
+                &mut head_sha,
+                &mut branch,
+                &mut is_detached,
+                &mut is_bare,
+                &mut is_locked,
+                &mut lock_reason,
+                &mut is_prunable,
+                &mut prunable_reason,
+            );
+            continue;
+        }
+        if let Some(p) = line.strip_prefix("worktree ") {
+            path = Some(PathBuf::from(p.trim()));
+        } else if let Some(sha) = line.strip_prefix("HEAD ") {
+            head_sha = sha.trim().chars().take(7).collect();
+        } else if let Some(br) = line.strip_prefix("branch ") {
+            let trimmed = br.trim();
+            branch = trimmed
+                .strip_prefix("refs/heads/")
+                .unwrap_or(trimmed)
+                .to_string();
+        } else if line.trim() == "detached" {
+            is_detached = true;
+        } else if line.trim() == "bare" {
+            is_bare = true;
+        } else if line.trim() == "locked" {
+            is_locked = true;
+        } else if let Some(reason) = line.strip_prefix("locked ") {
+            is_locked = true;
+            let trimmed = reason.trim();
+            if !trimmed.is_empty() {
+                lock_reason = Some(trimmed.to_string());
+            }
+        } else if line.trim() == "prunable" {
+            is_prunable = true;
+        } else if let Some(reason) = line.strip_prefix("prunable ") {
+            is_prunable = true;
+            let trimmed = reason.trim();
+            if !trimmed.is_empty() {
+                prunable_reason = Some(trimmed.to_string());
+            }
+        }
+    }
+
+    flush(
+        &mut items,
+        &mut path,
+        &mut head_sha,
+        &mut branch,
+        &mut is_detached,
+        &mut is_bare,
+        &mut is_locked,
+        &mut lock_reason,
+        &mut is_prunable,
+        &mut prunable_reason,
+    );
+
+    items
+}
+
+/// Creates a new linked worktree at `target_path`, either checking out an existing branch or
+/// creating a new branch from `start_point` (defaults to `HEAD`).
+pub fn create_worktree(
+    repo_root: &Path,
+    target_path: &Path,
+    branch: &str,
+    create_new_branch: bool,
+    start_point: Option<&str>,
+) -> CoreResult<PathBuf> {
+    let branch_trimmed = branch.trim();
+    if branch_trimmed.is_empty() {
+        return Err(CoreError::invalid_input("worktree branch cannot be empty"));
+    }
+    let clean_target = strip_verbatim_prefix(target_path);
+    if let Some(parent) = clean_target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| CoreError::io("creating parent directory for worktree", e))?;
+    }
+
+    let mut cmd = GitCommand::in_repo(repo_root).args(["worktree", "add"]);
+    if create_new_branch {
+        cmd = cmd.args(["-b", branch_trimmed]).arg(&clean_target);
+        if let Some(sp) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd = cmd.arg(sp);
+        }
+    } else {
+        cmd = cmd.arg(&clean_target).arg(branch_trimmed);
+    }
+    cmd.run_checked()?;
+    Ok(clean_target)
+}
+
+/// Locks a linked worktree to protect it from pruning or accidental removal.
+pub fn lock_worktree(
+    repo_root: &Path,
+    worktree_path: &Path,
+    reason: Option<&str>,
+) -> CoreResult<()> {
+    let mut cmd = GitCommand::in_repo(repo_root).args(["worktree", "lock"]);
+    if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd = cmd.args(["--reason", r]);
+    }
+    cmd.arg(worktree_path).run_checked()?;
+    Ok(())
+}
+
+/// Unlocks a previously locked linked worktree.
+pub fn unlock_worktree(repo_root: &Path, worktree_path: &Path) -> CoreResult<()> {
+    GitCommand::in_repo(repo_root)
+        .args(["worktree", "unlock"])
+        .arg(worktree_path)
+        .run_checked()?;
+    Ok(())
+}
+
+/// Prunes stale worktree administrative entries (`git worktree prune`).
+pub fn prune_worktrees(repo_root: &Path) -> CoreResult<()> {
+    GitCommand::in_repo(repo_root)
+        .args(["worktree", "prune"])
+        .run_checked()?;
+    Ok(())
+}
+
+/// Removes a linked worktree and optionally deletes its associated local branch.
+pub fn remove_worktree(
+    repo_root: &Path,
+    worktree_path: &Path,
+    force: bool,
+    delete_branch: Option<&str>,
+) -> CoreResult<()> {
+    let mut cmd = GitCommand::in_repo(repo_root).args(["worktree", "remove"]);
+    if force {
+        cmd = cmd.arg("--force");
+    }
+    cmd.arg(worktree_path).run_checked()?;
+
+    if let Some(branch) = delete_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.starts_with("HEAD") && *s != "(bare)")
+    {
+        let flag = if force { "-D" } else { "-d" };
+        GitCommand::in_repo(repo_root)
+            .args(["branch", flag, branch])
+            .run_checked()?;
+    }
+    Ok(())
+}
+
+/// Evaluates divergence between `worktree_path` and the primary worktree's branch (and its
+/// remote tracking branch if present) and recommends the cleanest sync strategy.
+pub fn plan_sync_with_main_worktree(
+    worktree_path: &Path,
+    main_repo_root: &Path,
+) -> CoreResult<WorktreeSyncPlan> {
+    let worktree_branch = GitCommand::in_repo(worktree_path)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .run_stdout_string()
+        .map_or_else(|_| "HEAD".to_string(), |s| s.trim().to_string());
+
+    let main_branch = GitCommand::in_repo(main_repo_root)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .run_stdout_string()
+        .map_or_else(|_| "main".to_string(), |s| s.trim().to_string());
+
+    let (behind_main, ahead_of_main) =
+        rev_list_left_right(worktree_path, &main_branch, "HEAD").unwrap_or((0, 0));
+
+    let remote_main_ref = GitCommand::in_repo(main_repo_root)
+        .args(["rev-parse", "--abbrev-ref", &format!("{main_branch}@{{u}}")])
+        .run_stdout_string()
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let remote_main_ahead_of_local_main = remote_main_ref
+        .as_deref()
+        .and_then(|remote_ref| rev_list_left_right(main_repo_root, &main_branch, remote_ref).ok())
+        .map_or(0, |(_, ahead)| ahead);
+
+    let dirty_count = read_working_tree_status(worktree_path).map_or(0, |st| st.entries.len());
+
+    let recommended = if ahead_of_main == 0 && dirty_count == 0 {
+        WorktreeSyncStrategy::FastForward
+    } else if ahead_of_main > 0 {
+        WorktreeSyncStrategy::RebaseAutostash
+    } else {
+        WorktreeSyncStrategy::Merge
+    };
+
+    Ok(WorktreeSyncPlan {
+        worktree_path: strip_verbatim_prefix(worktree_path),
+        worktree_branch,
+        main_branch,
+        remote_main_ref,
+        ahead_of_main,
+        behind_main,
+        remote_main_ahead_of_local_main,
+        dirty_count,
+        recommended,
+    })
+}
+
+/// Executes a synchronization strictly inside `worktree_path` against `target_ref` (either the
+/// local main branch or its remote tracking branch), never mutating the main worktree.
+pub fn execute_sync_with_main_worktree(
+    worktree_path: &Path,
+    target_ref: &str,
+    strategy: WorktreeSyncStrategy,
+) -> CoreResult<WorktreeSyncOutcome> {
+    let target = target_ref.trim();
+    if target.is_empty() {
+        return Err(CoreError::invalid_input("sync target ref cannot be empty"));
+    }
+
+    let (behind, _) = rev_list_left_right(worktree_path, target, "HEAD").unwrap_or((1, 0));
+    if behind == 0 {
+        return Ok(WorktreeSyncOutcome::UpToDate);
+    }
+
+    let args: Vec<&str> = match strategy {
+        WorktreeSyncStrategy::FastForward => vec!["merge", "--ff-only", target],
+        WorktreeSyncStrategy::RebaseAutostash => vec!["rebase", "--autostash", target],
+        WorktreeSyncStrategy::Merge => vec!["merge", "--no-edit", target],
+    };
+
+    let out = GitCommand::in_repo(worktree_path)
+        .env("GIT_EDITOR", "true")
+        .args(&args)
+        .output()?;
+
+    if out.success() {
+        return Ok(WorktreeSyncOutcome::Synced {
+            strategy,
+            target_ref: target.to_string(),
+        });
+    }
+
+    if let Ok(Some(op)) = detect_in_progress_op(worktree_path)
+        && !op.conflicted_files.is_empty()
+    {
+        return Ok(WorktreeSyncOutcome::Conflicts {
+            target_ref: target.to_string(),
+            conflicted_files: op.conflicted_files,
+        });
+    }
+
+    Err(CoreError::GitCommandFailed {
+        command: format!("git {}", args.join(" ")),
+        exit_code: out.exit_code,
+        stderr: out.stderr_lossy().trim().to_string(),
+    })
+}
+
+fn rev_list_left_right(repo_root: &Path, left: &str, right: &str) -> CoreResult<(u32, u32)> {
+    let range = format!("{left}...{right}");
+    let out = GitCommand::in_repo(repo_root)
+        .args(["rev-list", "--left-right", "--count", &range])
+        .run_stdout_string()?;
+    let mut parts = out.split_whitespace();
+    let left_cnt = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let right_cnt = parts
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    Ok((left_cnt, right_cnt))
+}

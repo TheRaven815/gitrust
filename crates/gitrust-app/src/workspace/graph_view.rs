@@ -1,0 +1,635 @@
+//! Virtualized Commit History & High-DPI Vector Commit Graph with structured search
+//! (`author:`, `branch:`, `after:`, `before:`, `path:`, SHA, keyword), 200-commit pagination,
+//! cubic-bezier lane curves, double-ring `HEAD` node, and dimmed Conventional Commit prefixes.
+
+#[cfg(feature = "gui")]
+use gpui::{
+    Context, InteractiveElement, IntoElement, MouseButton, ParentElement, PathBuilder,
+    StatefulInteractiveElement, Styled, Window, canvas, div, point, prelude::FluentBuilder, px,
+};
+
+#[cfg(feature = "gui")]
+use gitrust_core::{Locale, active_locale, split_conventional_prefix};
+
+#[cfg(feature = "gui")]
+use crate::components::ui_icons::{UiIcon, render_ui_icon};
+#[cfg(feature = "gui")]
+use crate::components::virtual_list::build_virtual_list;
+#[cfg(feature = "gui")]
+use crate::theme::{active_palette, author_avatar_color, author_initials};
+#[cfg(feature = "gui")]
+use crate::workspace::CockpitWorkspace;
+#[cfg(feature = "gui")]
+use crate::workspace::model::RefKind;
+
+#[cfg(feature = "gui")]
+const LANE_SPACING_PX: f32 = 12.0;
+#[cfg(feature = "gui")]
+const GRAPH_LEFT_PAD_PX: f32 = 8.0;
+
+#[cfg(feature = "gui")]
+impl CockpitWorkspace {
+    /// Renders the structured history search bar + virtualized 200-commit paginated log with
+    /// vector cubic-bezier lane graph.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn render_history_log_view(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let palette = active_palette();
+        let locale = active_locale();
+        let has_more = self.history_has_more;
+        let count = self.commits.len();
+        let active_filter = !self.history_search_input.read(cx).text().trim().is_empty();
+
+        let search_bar = div()
+            .w_full()
+            .h(px(28.0))
+            .px(px(8.0))
+            .bg(palette.card.gpui())
+            .border_b_1()
+            .border_color(palette.border.gpui())
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(render_ui_icon(UiIcon::Search, 12.0, palette.subtle.gpui()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.history_search_input.clone()),
+            )
+            .when(active_filter, |el| {
+                el.child(
+                    div()
+                        .id("history-search-clear")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(palette.panel.gpui())
+                        .border_1()
+                        .border_color(palette.border.gpui())
+                        .text_xs()
+                        .text_color(palette.muted.gpui())
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.history_search_input
+                                    .update(cx, crate::text_field::TextField::clear);
+                                this.reload_commit_history(false, cx);
+                            }),
+                        )
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(render_ui_icon(UiIcon::Close, 10.0, palette.muted.gpui())),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .flex_shrink_0()
+                    .when(self.selected_commit_indices.len() >= 2, |el| {
+                        el.child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(palette.select_soft.gpui())
+                                .border_1()
+                                .border_color(palette.active_border.gpui())
+                                .text_size(px(10.5))
+                                .font_family("JetBrains Mono")
+                                .text_color(palette.primary.gpui())
+                                .child(format!("{} sel", self.selected_commit_indices.len())),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("log-select-all-btn")
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(palette.panel.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .text_size(px(10.5))
+                            .text_color(palette.muted.gpui())
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.execute_command(
+                                        crate::components::overlays::CommandId::SelectAllCommits,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child("All"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family("JetBrains Mono")
+                            .text_color(palette.subtle.gpui())
+                            .child(format!("{count}{}", if has_more { "+" } else { "" })),
+                    ),
+            );
+
+        let list = build_virtual_list(
+            "virtual-commit-log",
+            count,
+            &self.log_list_state,
+            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                let palette = active_palette();
+                let mut rows = Vec::with_capacity(range.len());
+
+                for idx in range {
+                    let Some(commit) = this.commits.get(idx) else {
+                        continue;
+                    };
+                    let selected = this.log_list_state.selected_index == Some(idx)
+                        || this.selected_commit_indices.contains(&idx);
+                    let avatar_bg = author_avatar_color(palette, &commit.author);
+                    let initials = author_initials(&commit.author);
+                    let status_bar_hover = this.status_bar.clone();
+                    let hover_text = format!(
+                        "{} — {} · {} ({})",
+                        commit.short_sha, commit.summary, commit.author, commit.iso_date
+                    );
+
+                    // Vector commit graph lane + cubic-bezier curve canvas (pixel-aligned)
+                    let graph_opt = commit.graph.clone();
+                    let fallback_lane = commit.lane;
+                    let is_head_row = commit.refs.iter().any(|(k, _)| *k == RefKind::Head);
+                    let lane_count = graph_opt
+                        .as_ref()
+                        .map_or(fallback_lane + 1, |g| g.active_lane_count)
+                        .clamp(1, 8);
+                    let graph_w = GRAPH_LEFT_PAD_PX * 2.0 + (lane_count as f32) * LANE_SPACING_PX;
+                    let lane_palette = palette.graph_lanes;
+                    let panel_bg = if selected {
+                        palette.select_soft.gpui()
+                    } else {
+                        palette.panel.gpui()
+                    };
+
+                    let graph_canvas = canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            let x_for = |lane: usize| -> gpui::Pixels {
+                                let raw = f32::from(bounds.origin.x)
+                                    + GRAPH_LEFT_PAD_PX
+                                    + (lane as f32) * LANE_SPACING_PX;
+                                px(raw.round())
+                            };
+                            let top_y = bounds.origin.y;
+                            let mid_y = px((f32::from(bounds.origin.y)
+                                + f32::from(bounds.size.height) * 0.5)
+                                .round());
+                            let bot_y = bounds.origin.y + bounds.size.height;
+
+                            if let Some(ref g) = graph_opt {
+                                // 1. Pass-through rails
+                                for &(lane_idx, color_idx) in &g.pass_through_lanes {
+                                    let x = x_for(lane_idx);
+                                    let mut pb = PathBuilder::stroke(px(1.75));
+                                    pb.move_to(point(x, top_y));
+                                    pb.line_to(point(x, bot_y));
+                                    if let Ok(path) = pb.build() {
+                                        window.paint_path(
+                                            path,
+                                            lane_palette[color_idx % lane_palette.len()].gpui(),
+                                        );
+                                    }
+                                }
+
+                                // 2. Outgoing edges (straight or smooth cubic-bezier curves)
+                                for edge in &g.outgoing_edges {
+                                    let x0 = x_for(edge.from_lane);
+                                    let x1 = x_for(edge.to_lane);
+                                    let mut pb = PathBuilder::stroke(px(1.75));
+                                    pb.move_to(point(x0, mid_y));
+                                    if edge.from_lane == edge.to_lane {
+                                        pb.line_to(point(x1, bot_y));
+                                    } else {
+                                        let ctrl_y =
+                                            px(f32::midpoint(f32::from(mid_y), f32::from(bot_y)));
+                                        pb.cubic_bezier_to(
+                                            point(x1, bot_y),
+                                            point(x0, ctrl_y),
+                                            point(x1, ctrl_y),
+                                        );
+                                    }
+                                    if let Ok(path) = pb.build() {
+                                        window.paint_path(
+                                            path,
+                                            lane_palette[edge.color_idx % lane_palette.len()]
+                                                .gpui(),
+                                        );
+                                    }
+                                }
+
+                                // Incoming top stub into commit node (unless HEAD root)
+                                if !g.is_head {
+                                    let nx = x_for(g.lane);
+                                    let mut pb = PathBuilder::stroke(px(1.75));
+                                    pb.move_to(point(nx, top_y));
+                                    pb.line_to(point(nx, mid_y));
+                                    if let Ok(path) = pb.build() {
+                                        window.paint_path(
+                                            path,
+                                            lane_palette[g.color_idx % lane_palette.len()].gpui(),
+                                        );
+                                    }
+                                }
+
+                                // 3. Commit node circle (+ double-ring halo for HEAD)
+                                let node_x = x_for(g.lane);
+                                let node_color =
+                                    lane_palette[g.color_idx % lane_palette.len()].gpui();
+                                if g.is_head || is_head_row {
+                                    paint_circle(window, node_x, mid_y, px(5.5), node_color);
+                                    paint_circle(window, node_x, mid_y, px(3.6), panel_bg);
+                                    paint_circle(window, node_x, mid_y, px(2.2), node_color);
+                                } else {
+                                    paint_circle(window, node_x, mid_y, px(3.4), node_color);
+                                }
+                            } else {
+                                let node_x = x_for(fallback_lane);
+                                let node_color =
+                                    lane_palette[fallback_lane % lane_palette.len()].gpui();
+                                if is_head_row {
+                                    paint_circle(window, node_x, mid_y, px(5.5), node_color);
+                                    paint_circle(window, node_x, mid_y, px(3.6), panel_bg);
+                                    paint_circle(window, node_x, mid_y, px(2.2), node_color);
+                                } else {
+                                    paint_circle(window, node_x, mid_y, px(3.4), node_color);
+                                }
+                            }
+                        },
+                    )
+                    .w(px(graph_w))
+                    .h_full()
+                    .flex_shrink_0();
+
+                    // Ref badges
+                    let mut ref_badges = div().flex().items_center().gap(px(3.0)).flex_shrink_0();
+                    for (kind, name) in &commit.refs {
+                        let (bg, fg) = match kind {
+                            RefKind::Head => (palette.select_soft.gpui(), palette.primary.gpui()),
+                            RefKind::Local => (palette.card.gpui(), palette.text.gpui()),
+                            RefKind::Remote => {
+                                (palette.diff.mod_line_bg.gpui(), palette.remote.gpui())
+                            }
+                            RefKind::Tag => (palette.card.gpui(), palette.warning.gpui()),
+                        };
+                        ref_badges = ref_badges.child(
+                            div()
+                                .px(px(4.0))
+                                .py(px(0.5))
+                                .rounded(px(3.0))
+                                .bg(bg)
+                                .border_1()
+                                .border_color(palette.border.gpui())
+                                .text_size(px(10.5))
+                                .font_family("JetBrains Mono")
+                                .text_color(fg)
+                                .child(name.clone()),
+                        );
+                    }
+
+                    // Dimmed Conventional Commit prefix + primary message body
+                    let (conv_prefix, msg_rest) = split_conventional_prefix(&commit.summary);
+                    let summary_el = div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
+                        .when_some(conv_prefix, |el, pfx| {
+                            el.child(
+                                div()
+                                    .font_family("JetBrains Mono")
+                                    .text_xs()
+                                    .text_color(palette.subtle.gpui())
+                                    .flex_shrink_0()
+                                    .child(pfx.to_string()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text.gpui())
+                                .truncate()
+                                .child(msg_rest.to_string()),
+                        );
+
+                    let sha_for_click = commit.sha.clone();
+                    let sha_for_ctx = commit.sha.clone();
+                    let ci_badge = this.render_ci_badge_pill(("commit-ci", idx), &commit.sha, cx);
+                    rows.push(
+                        div()
+                            .id(("commit-row", idx))
+                            .w_full()
+                            .h(px(26.0))
+                            .px(px(6.0))
+                            .bg(panel_bg)
+                            .border_b_1()
+                            .border_color(palette.border.gpui())
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .on_hover(move |hovered, _, cx| {
+                                let hint = hovered.then(|| hover_text.clone());
+                                status_bar_hover.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    if ev.modifiers.shift {
+                                        let anchor = this.log_list_state.selected_index.unwrap_or(idx);
+                                        let (lo, hi) = if anchor <= idx { (anchor, idx) } else { (idx, anchor) };
+                                        this.selected_commit_indices.clear();
+                                        for i in lo..=hi {
+                                            this.selected_commit_indices.insert(i);
+                                        }
+                                        this.log_list_state.selected_index = Some(idx);
+                                        this.refresh_multi_commit_summary(cx);
+                                    } else if ev.modifiers.control || ev.modifiers.platform {
+                                        if let Some(prev) = this.log_list_state.selected_index
+                                            && this.selected_commit_indices.is_empty()
+                                        {
+                                            this.selected_commit_indices.insert(prev);
+                                        }
+                                        if !this.selected_commit_indices.remove(&idx) {
+                                            this.selected_commit_indices.insert(idx);
+                                        }
+                                        this.log_list_state.selected_index = Some(idx);
+                                        this.refresh_multi_commit_summary(cx);
+                                    } else {
+                                        this.selected_commit_indices.clear();
+                                        this.multi_commit_summary = None;
+                                        this.select_commit_row(idx, &sha_for_click, cx);
+                                    }
+                                }),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                    let x: f32 = ev.position.x.into();
+                                    let y: f32 = ev.position.y.into();
+                                    let loc = gitrust_core::active_locale();
+                                    let is_tr = loc == gitrust_core::Locale::Tr;
+                                    let shas: Vec<String> = if this.selected_commit_indices.len() >= 2
+                                        && this.selected_commit_indices.contains(&idx)
+                                    {
+                                        this.selected_commit_indices
+                                            .iter()
+                                            .filter_map(|&i| this.commits.get(i).map(|c| c.sha.clone()))
+                                            .collect()
+                                    } else {
+                                        vec![sha_for_ctx.clone()]
+                                    };
+                                    this.open_context_menu(
+                                        x,
+                                        y,
+                                        vec![
+                                            crate::components::overlays::ContextMenuItem::Action {
+                                                id: crate::components::overlays::CommandId::OpenCherryPickDialog(shas.clone()),
+                                                label: if is_tr {
+                                                    format!("Cherry-Pick Uygula ({} commit)...", shas.len())
+                                                } else {
+                                                    format!("Cherry-Pick ({} commit)...", shas.len())
+                                                },
+                                                shortcut: None,
+                                                danger: false,
+                                            },
+                                            crate::components::overlays::ContextMenuItem::Action {
+                                                id: crate::components::overlays::CommandId::OpenRevertDialog(shas),
+                                                label: if is_tr {
+                                                    "Revert (Geri Al)...".to_string()
+                                                } else {
+                                                    "Revert Commit(s)...".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: false,
+                                            },
+                                            crate::components::overlays::ContextMenuItem::Separator,
+                                            crate::components::overlays::ContextMenuItem::Action {
+                                                id: crate::components::overlays::CommandId::OpenInteractiveRebaseDialog(
+                                                    sha_for_ctx.clone(),
+                                                ),
+                                                label: if is_tr {
+                                                    "Bu Commit'ten İnteraktif Rebase...".to_string()
+                                                } else {
+                                                    "Interactive Rebase from Here...".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: false,
+                                            },
+                                            crate::components::overlays::ContextMenuItem::Action {
+                                                id: crate::components::overlays::CommandId::OpenCompareTab {
+                                                    left: sha_for_ctx.clone(),
+                                                    right: "HEAD".to_string(),
+                                                },
+                                                label: if is_tr {
+                                                    "HEAD ile Karşılaştır".to_string()
+                                                } else {
+                                                    "Compare with HEAD".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: false,
+                                            },
+                                            crate::components::overlays::ContextMenuItem::Separator,
+                                            crate::components::overlays::ContextMenuItem::Action {
+                                                id: crate::components::overlays::CommandId::OpenResetDialog(sha_for_ctx.clone()),
+                                                label: if is_tr {
+                                                    "Bu Commit'e Reset (Soft/Mixed/Hard)...".to_string()
+                                                } else {
+                                                    "Reset HEAD to Here (Soft/Mixed/Hard)...".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: true,
+                                            },
+                                        ],
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .min_w_0()
+                                    .flex_1()
+                                    .h_full()
+                                    .child(graph_canvas)
+                                    .child(ref_badges)
+                                    .child(summary_el),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .flex_shrink_0()
+                                    .when_some(ci_badge, ParentElement::child)
+                                    .child(
+                                        div()
+                                            .w(px(16.0))
+                                            .h(px(16.0))
+                                            .rounded(px(999.0))
+                                            .bg(avatar_bg.gpui())
+                                            .text_color(gpui::rgb(0xFF_FF_FF))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(9.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(initials),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(52.0))
+                                            .font_family("JetBrains Mono")
+                                            .text_size(px(11.0))
+                                            .text_color(palette.muted.gpui())
+                                            .child(commit.short_sha.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(74.0))
+                                            .text_right()
+                                            .text_size(px(11.0))
+                                            .text_color(palette.subtle.gpui())
+                                            .truncate()
+                                            .child(commit.relative_time.clone()),
+                                    ),
+                            ),
+                    );
+                }
+                rows
+            }),
+        );
+
+        let load_more_bar = has_more.then(|| {
+            div()
+                .id("history-load-more")
+                .w_full()
+                .h(px(26.0))
+                .bg(palette.card.gpui())
+                .border_t_1()
+                .border_color(palette.border.gpui())
+                .hover(|s| s.bg(palette.hover.gpui()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(palette.primary.gpui())
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.reload_commit_history(true, cx);
+                    }),
+                )
+                .child(if locale == Locale::Tr {
+                    "Daha fazla commit yükle (+200)"
+                } else {
+                    "Load more commits (+200)"
+                })
+        });
+
+        let body_el = if count == 0 {
+            let empty_msg = if active_filter {
+                if locale == Locale::Tr {
+                    "Arama kriterine uyan commit bulunamadı."
+                } else {
+                    "No commits match your search filter."
+                }
+            } else if locale == Locale::Tr {
+                "Bu depoda henüz commit yok — Değişiklikler sekmesinden ilk commit'inizi oluşturabilirsiniz."
+            } else {
+                "No commits in this repository yet — open the Changes tab to create your initial commit."
+            };
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .text_xs()
+                .text_color(palette.subtle.gpui())
+                .child(empty_msg)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(list)
+                .into_any_element()
+        };
+
+        div()
+            .flex_1()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(search_bar)
+            .child(body_el)
+            .when_some(load_more_bar, ParentElement::child)
+    }
+}
+
+#[cfg(feature = "gui")]
+fn paint_circle(
+    window: &mut Window,
+    cx: gpui::Pixels,
+    cy: gpui::Pixels,
+    r: gpui::Pixels,
+    color: gpui::Rgba,
+) {
+    // 4-segment cubic Bezier circle approximation (`k = 0.55228475`)
+    let k = r * 0.552_284_8;
+    let mut pb = PathBuilder::fill();
+    pb.move_to(point(cx, cy - r));
+    pb.cubic_bezier_to(
+        point(cx + r, cy),
+        point(cx + k, cy - r),
+        point(cx + r, cy - k),
+    );
+    pb.cubic_bezier_to(
+        point(cx, cy + r),
+        point(cx + r, cy + k),
+        point(cx + k, cy + r),
+    );
+    pb.cubic_bezier_to(
+        point(cx - r, cy),
+        point(cx - k, cy + r),
+        point(cx - r, cy + k),
+    );
+    pb.cubic_bezier_to(
+        point(cx, cy - r),
+        point(cx - r, cy - k),
+        point(cx - k, cy - r),
+    );
+    pb.close();
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
+}

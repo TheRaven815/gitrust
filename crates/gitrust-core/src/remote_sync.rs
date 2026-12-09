@@ -1,0 +1,881 @@
+//! Branch & Tag lifecycle, `git fetch --prune --porcelain`, Pull Strategy (`--ff-only` / `Merge`
+//! / `Rebase --autostash`), and Smart Push planning & execution with fork `pushRemote` detection
+//! and OID-locked `--force-with-lease`.
+
+use std::path::Path;
+
+use crate::error::{CoreError, CoreResult};
+use crate::git_cli::{CancellationToken, GitCommand, GitProgress};
+use crate::runtime::repo_write_lock;
+use crate::status::read_working_tree_status;
+use crate::worktree::resolve_git_dirs;
+
+/// Local or remote branch reference metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchRef {
+    pub name: String,
+    pub is_head: bool,
+    pub is_remote: bool,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub tip_oid: String,
+}
+
+/// Lightweight or annotated tag metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagRef {
+    pub name: String,
+    pub target_oid: String,
+    pub is_annotated: bool,
+    pub subject: String,
+}
+
+/// Complete branch & tag snapshot for the Branches & Tags drawer and Branch Picker.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RefsSnapshot {
+    pub local_branches: Vec<BranchRef>,
+    pub remote_branches: Vec<BranchRef>,
+    pub tags: Vec<TagRef>,
+}
+
+/// Strategy when switching branches while the working tree has uncommitted changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckoutDirtyStrategy {
+    /// Abort and report dirty working tree so the UI can prompt the user.
+    FailIfDirty,
+    /// Carry local modifications across to the target branch (`git checkout <branch>`).
+    CarryChanges,
+    /// Stash working tree changes (including untracked) before switching branches.
+    StashAndSwitch,
+}
+
+/// Outcome of a branch checkout operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckoutOutcome {
+    pub branch: String,
+    pub stashed: bool,
+}
+
+/// Parsed summary of `git fetch --prune --porcelain`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FetchSummary {
+    pub new_branches: usize,
+    pub updated_branches: usize,
+    pub pruned_branches: usize,
+    pub new_tags: usize,
+    pub updated_tags: usize,
+    pub pruned_tags: usize,
+    pub changed_refs: Vec<String>,
+}
+
+/// Pull reconciliation strategy offered in the Pull Strategy Dialog.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PullStrategy {
+    /// Safe default: fail rather than create an unintended merge commit.
+    #[default]
+    FastForwardOnly,
+    /// Standard 3-way merge pull (`git pull --no-rebase`).
+    Merge,
+    /// Rebase local commits onto upstream while safely auto-stashing dirty edits.
+    RebaseAutostash,
+}
+
+/// Outcome of executing a pull.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullOutcome {
+    UpToDate,
+    Updated { summary: String },
+    Conflicts { conflicted_files: Vec<String> },
+}
+
+/// Preview line for an outgoing commit inside the Smart Push Confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushCommitPreview {
+    pub short_sha: String,
+    pub summary: String,
+}
+
+/// Pre-flight Smart Push plan revealing the true `pushRemote` target vs pull upstream,
+/// outgoing commits, and exact tracking OID for safe `--force-with-lease`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushPlan {
+    pub local_branch: String,
+    pub push_remote: String,
+    pub target_branch: String,
+    pub pull_upstream: Option<String>,
+    pub push_remote_differs_from_pull: bool,
+    pub expected_remote_oid: Option<String>,
+    pub outgoing_commits: Vec<PushCommitPreview>,
+    pub is_new_remote_branch: bool,
+    pub behind_remote: u32,
+}
+
+/// Lists all local branches (with ahead/behind counts), remote tracking branches, and tags.
+pub fn list_branches_and_tags(repo_root: &Path) -> CoreResult<RefsSnapshot> {
+    let dirs = resolve_git_dirs(repo_root)?;
+    let mut snapshot = RefsSnapshot::default();
+
+    let branch_out = GitCommand::in_repo(&dirs.worktree_root)
+        .args([
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(objectname:short)",
+            "refs/heads",
+            "refs/remotes",
+        ])
+        .run_stdout_string()?;
+
+    for line in branch_out.lines() {
+        let mut cols = line.split('\0');
+        let full_ref = cols.next().unwrap_or("");
+        let short_name = cols.next().unwrap_or("").trim();
+        let head_mark = cols.next().unwrap_or("").trim();
+        let upstream = cols
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let track = cols.next().unwrap_or("");
+        let tip_oid = cols.next().unwrap_or("").trim().to_string();
+
+        if short_name.is_empty() || short_name.ends_with("/HEAD") {
+            continue;
+        }
+        let (ahead, behind) = parse_track_counts(track);
+        let is_remote = full_ref.starts_with("refs/remotes/");
+        let entry = BranchRef {
+            name: short_name.to_string(),
+            is_head: head_mark == "*",
+            is_remote,
+            upstream,
+            ahead,
+            behind,
+            tip_oid,
+        };
+        if is_remote {
+            snapshot.remote_branches.push(entry);
+        } else {
+            snapshot.local_branches.push(entry);
+        }
+    }
+
+    let tag_out = GitCommand::in_repo(&dirs.worktree_root)
+        .args([
+            "for-each-ref",
+            "--sort=-creatordate",
+            "--format=%(refname:short)%00%(objecttype)%00%(objectname:short)%00%(contents:subject)",
+            "refs/tags",
+        ])
+        .run_stdout_string()?;
+
+    for line in tag_out.lines() {
+        let mut cols = line.split('\0');
+        let name = cols.next().unwrap_or("").trim();
+        let obj_type = cols.next().unwrap_or("").trim();
+        let target_oid = cols.next().unwrap_or("").trim().to_string();
+        let subject = cols.next().unwrap_or("").trim().to_string();
+        if !name.is_empty() {
+            snapshot.tags.push(TagRef {
+                name: name.to_string(),
+                target_oid,
+                is_annotated: obj_type == "tag",
+                subject,
+            });
+        }
+    }
+
+    Ok(snapshot)
+}
+
+/// Creates a new branch from `HEAD` or an explicit commit/remote ref, optionally checking it out.
+pub fn create_branch(
+    repo_root: &Path,
+    name: &str,
+    start_point: Option<&str>,
+    checkout: bool,
+) -> CoreResult<()> {
+    let branch = name.trim();
+    if branch.is_empty() {
+        return Err(CoreError::invalid_input("branch name cannot be empty"));
+    }
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut cmd = if checkout {
+        GitCommand::in_repo(&dirs.worktree_root).args(["checkout", "-b", branch])
+    } else {
+        GitCommand::in_repo(&dirs.worktree_root).args(["branch", branch])
+    };
+    if let Some(start) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd = cmd.arg(start);
+    }
+    cmd.run_checked()?;
+    Ok(())
+}
+
+/// Switches to `branch_name` with explicit dirty-worktree handling (Fail, Carry, or Stash & Switch).
+pub fn checkout_branch(
+    repo_root: &Path,
+    branch_name: &str,
+    strategy: CheckoutDirtyStrategy,
+) -> CoreResult<CheckoutOutcome> {
+    let target = branch_name.trim();
+    if target.is_empty() {
+        return Err(CoreError::invalid_input("target branch name is empty"));
+    }
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let status = read_working_tree_status(&dirs.worktree_root)?;
+    let is_dirty = !status.entries.is_empty();
+    let mut stashed = false;
+
+    if is_dirty {
+        match strategy {
+            CheckoutDirtyStrategy::FailIfDirty => {
+                return Err(CoreError::invalid_input(format!(
+                    "working tree has {} uncommitted change(s); stash or carry changes before switching to `{target}`",
+                    status.entries.len()
+                )));
+            }
+            CheckoutDirtyStrategy::StashAndSwitch => {
+                GitCommand::in_repo(&dirs.worktree_root)
+                    .args([
+                        "stash",
+                        "push",
+                        "--include-untracked",
+                        "-m",
+                        &format!("GitRust auto-stash before switching to {target}"),
+                    ])
+                    .run_checked()?;
+                stashed = true;
+            }
+            CheckoutDirtyStrategy::CarryChanges => {}
+        }
+    }
+
+    GitCommand::in_repo(&dirs.worktree_root)
+        .args(["checkout", target])
+        .run_checked()?;
+
+    Ok(CheckoutOutcome {
+        branch: target.to_string(),
+        stashed,
+    })
+}
+
+/// Checks out a remote tracking branch (e.g., `origin/feature/x`) into a tracking local branch.
+pub fn checkout_remote_branch(
+    repo_root: &Path,
+    remote_ref: &str,
+    local_name: Option<&str>,
+) -> CoreResult<String> {
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let derived_local = local_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || {
+                remote_ref
+                    .split_once('/')
+                    .map_or(remote_ref, |(_, b)| b)
+                    .to_string()
+            },
+            str::to_string,
+        );
+
+    GitCommand::in_repo(&dirs.worktree_root)
+        .args(["checkout", "--track", "-b", &derived_local, remote_ref])
+        .run_checked()?;
+    Ok(derived_local)
+}
+
+/// Renames a local branch (`git branch -m <old> <new>`).
+pub fn rename_branch(repo_root: &Path, old_name: &str, new_name: &str) -> CoreResult<()> {
+    let new_trimmed = new_name.trim();
+    if new_trimmed.is_empty() {
+        return Err(CoreError::invalid_input("new branch name cannot be empty"));
+    }
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    GitCommand::in_repo(&dirs.worktree_root)
+        .args(["branch", "-m", old_name, new_trimmed])
+        .run_checked()?;
+    Ok(())
+}
+
+/// Deletes a local branch (`-d` or `-D`) and optionally deletes the matching branch on `remote`.
+pub fn delete_branch(
+    repo_root: &Path,
+    branch_name: &str,
+    force: bool,
+    delete_on_remote: Option<&str>,
+) -> CoreResult<()> {
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let flag = if force { "-D" } else { "-d" };
+    GitCommand::in_repo(&dirs.worktree_root)
+        .args(["branch", flag, branch_name])
+        .run_checked()?;
+
+    if let Some(remote) = delete_on_remote.map(str::trim).filter(|s| !s.is_empty()) {
+        GitCommand::in_repo(&dirs.worktree_root)
+            .args(["push", remote, "--delete", branch_name])
+            .run_checked()?;
+    }
+    Ok(())
+}
+
+/// Runs `git fetch --prune --porcelain --progress` and returns exact counts of new, updated, and
+/// pruned branches & tags.
+pub fn fetch_remote<F>(
+    repo_root: &Path,
+    remote: Option<&str>,
+    cancel: Option<&CancellationToken>,
+    on_progress: F,
+) -> CoreResult<FetchSummary>
+where
+    F: Fn(GitProgress) + Send + 'static,
+{
+    let dirs = resolve_git_dirs(repo_root)?;
+    let mut cmd = GitCommand::in_repo(&dirs.worktree_root).args([
+        "fetch",
+        "--prune",
+        "--porcelain",
+        "--progress",
+    ]);
+    if let Some(r) = remote.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd = cmd.arg(r);
+    } else {
+        cmd = cmd.arg("--all");
+    }
+
+    let out = cmd.run_with_progress(cancel, on_progress)?;
+    Ok(parse_fetch_porcelain(&out.stdout_lossy()))
+}
+
+/// Parses stdout emitted by `git fetch --prune --porcelain`.
+pub fn parse_fetch_porcelain(stdout: &str) -> FetchSummary {
+    let mut summary = FetchSummary::default();
+    for line in stdout.lines() {
+        if line.len() < 3 {
+            continue;
+        }
+        let flag = line.as_bytes()[0] as char;
+        // Format: `<flag> <old-oid> <new-oid> <local-ref>`
+        let parts: Vec<&str> = line[1..].split_whitespace().collect();
+        let Some(&local_ref) = parts.get(2) else {
+            continue;
+        };
+        let is_tag = local_ref.starts_with("refs/tags/");
+        match flag {
+            '*' => {
+                if is_tag {
+                    summary.new_tags += 1;
+                } else {
+                    summary.new_branches += 1;
+                }
+                summary.changed_refs.push(local_ref.to_string());
+            }
+            '-' => {
+                if is_tag {
+                    summary.pruned_tags += 1;
+                } else {
+                    summary.pruned_branches += 1;
+                }
+                summary.changed_refs.push(local_ref.to_string());
+            }
+            ' ' | '+' | 't' => {
+                if is_tag {
+                    summary.updated_tags += 1;
+                } else {
+                    summary.updated_branches += 1;
+                }
+                summary.changed_refs.push(local_ref.to_string());
+            }
+            _ => {}
+        }
+    }
+    summary
+}
+
+/// Executes `git pull` using the user's chosen [`PullStrategy`] (`--ff-only`, `Merge`, or
+/// `Rebase --autostash`), detecting merge/rebase conflicts cleanly for handoff to conflict UI.
+pub fn pull_with_strategy<F>(
+    repo_root: &Path,
+    strategy: PullStrategy,
+    cancel: Option<&CancellationToken>,
+    on_progress: F,
+) -> CoreResult<PullOutcome>
+where
+    F: Fn(GitProgress) + Send + 'static,
+{
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut cmd = GitCommand::in_repo(&dirs.worktree_root).args(["pull", "--progress"]);
+    cmd = match strategy {
+        PullStrategy::FastForwardOnly => cmd.arg("--ff-only"),
+        PullStrategy::Merge => cmd.arg("--no-rebase"),
+        PullStrategy::RebaseAutostash => cmd.args(["--rebase", "--autostash"]),
+    };
+
+    match cmd.run_with_progress(cancel, on_progress) {
+        Ok(out) => {
+            let text = out.stdout_lossy();
+            if text.contains("Already up to date") {
+                Ok(PullOutcome::UpToDate)
+            } else {
+                Ok(PullOutcome::Updated {
+                    summary: text.trim().to_string(),
+                })
+            }
+        }
+        Err(err) => {
+            // Check whether failure produced working-tree conflict markers so UI can jump
+            // straight to the conflict resolution screen.
+            if let Ok(st) = read_working_tree_status(&dirs.worktree_root)
+                && st.has_conflicts
+            {
+                let conflicted_files = st
+                    .entries
+                    .into_iter()
+                    .filter(|e| e.is_conflicted)
+                    .map(|e| e.path)
+                    .collect();
+                return Ok(PullOutcome::Conflicts { conflicted_files });
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Inspects Git config (`branch.<name>.pushRemote`, `remote.pushDefault`, `branch.<name>.remote`),
+/// pull upstream, outgoing commits, and remote tracking OID to build a Smart Push Confirmation plan.
+pub fn prepare_push_plan(repo_root: &Path, up_to_commit: Option<&str>) -> CoreResult<PushPlan> {
+    let dirs = resolve_git_dirs(repo_root)?;
+    let status = read_working_tree_status(&dirs.worktree_root)?;
+    let local_branch = status.branch.ok_or_else(|| {
+        CoreError::invalid_input("cannot push from detached HEAD; checkout a branch first")
+    })?;
+
+    // Resolve true push remote following Git's exact precedence:
+    // 1. branch.<name>.pushRemote
+    // 2. remote.pushDefault
+    // 3. branch.<name>.remote
+    // 4. first configured remote (preferring `origin`)
+    let push_remote = git_config_get(
+        &dirs.worktree_root,
+        &format!("branch.{local_branch}.pushRemote"),
+    )
+    .or_else(|| git_config_get(&dirs.worktree_root, "remote.pushDefault"))
+    .or_else(|| {
+        git_config_get(
+            &dirs.worktree_root,
+            &format!("branch.{local_branch}.remote"),
+        )
+    })
+    .or_else(|| first_configured_remote(&dirs.worktree_root))
+    .ok_or_else(|| CoreError::invalid_input("no Git remote is configured for this repository"))?;
+
+    let pull_upstream = status.upstream.clone();
+    let pull_remote = pull_upstream
+        .as_deref()
+        .and_then(|u| u.split_once('/').map(|(r, _)| r.to_string()));
+    let push_remote_differs_from_pull = pull_remote
+        .as_deref()
+        .is_some_and(|pr| pr != push_remote.as_str());
+
+    // Target branch name on push_remote
+    let target_branch = if !push_remote_differs_from_pull
+        && let Some(merge_ref) =
+            git_config_get(&dirs.worktree_root, &format!("branch.{local_branch}.merge"))
+    {
+        merge_ref
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&merge_ref)
+            .to_string()
+    } else {
+        local_branch.clone()
+    };
+
+    let tracking_ref = format!("refs/remotes/{push_remote}/{target_branch}");
+    let oid_out = GitCommand::in_repo(&dirs.worktree_root)
+        .args(["rev-parse", "--verify", &tracking_ref])
+        .output()?;
+    let expected_remote_oid = if oid_out.success() {
+        let s = oid_out.stdout_lossy().trim().to_string();
+        (!s.is_empty()).then_some(s)
+    } else {
+        None
+    };
+
+    let push_tip = up_to_commit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("HEAD");
+
+    let range = expected_remote_oid
+        .as_deref()
+        .map_or_else(|| push_tip.to_string(), |oid| format!("{oid}..{push_tip}"));
+
+    let log_out = GitCommand::in_repo(&dirs.worktree_root)
+        .args(["log", "-n50", "--format=%h%x00%s", &range])
+        .output()?;
+    let outgoing_commits = if log_out.success() {
+        log_out
+            .stdout_lossy()
+            .lines()
+            .filter_map(|l| {
+                let (sha, msg) = l.split_once('\0')?;
+                Some(PushCommitPreview {
+                    short_sha: sha.trim().to_string(),
+                    summary: msg.trim().to_string(),
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let behind_remote = if let Some(ref oid) = expected_remote_oid {
+        GitCommand::in_repo(&dirs.worktree_root)
+            .args(["rev-list", "--count", &format!("{push_tip}..{oid}")])
+            .run_stdout_string()
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+    } else {
+        0
+    };
+
+    let is_new_remote_branch = expected_remote_oid.is_none();
+
+    Ok(PushPlan {
+        local_branch,
+        push_remote,
+        target_branch,
+        pull_upstream,
+        push_remote_differs_from_pull,
+        expected_remote_oid,
+        outgoing_commits,
+        is_new_remote_branch,
+        behind_remote,
+    })
+}
+
+/// Executes a push based on [`PushPlan`], supporting:
+/// - OID-locked `--force-with-lease=refs/heads/<target>:<expected_oid>`
+/// - Push up to a specific commit (`<commit>:refs/heads/<target>`)
+/// - Automatic `-u` upstream tracking for newly published branches
+/// - Real-time progress streaming & cancellation
+pub fn execute_push<F>(
+    repo_root: &Path,
+    plan: &PushPlan,
+    force_with_lease: bool,
+    up_to_commit: Option<&str>,
+    cancel: Option<&CancellationToken>,
+    on_progress: F,
+) -> CoreResult<()>
+where
+    F: Fn(GitProgress) + Send + 'static,
+{
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut cmd = GitCommand::in_repo(&dirs.worktree_root).args(["push", "--progress"]);
+
+    if plan.is_new_remote_branch && !plan.push_remote_differs_from_pull && up_to_commit.is_none() {
+        cmd = cmd.arg("--set-upstream");
+    }
+
+    if force_with_lease {
+        let lease_arg = if let Some(oid) = &plan.expected_remote_oid {
+            format!("--force-with-lease=refs/heads/{}:{oid}", plan.target_branch)
+        } else {
+            // Protect against racing with someone else creating the branch simultaneously
+            format!("--force-with-lease=refs/heads/{}:", plan.target_branch)
+        };
+        cmd = cmd.arg(lease_arg);
+    }
+
+    let source_spec = up_to_commit
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&plan.local_branch);
+    let refspec = format!("{source_spec}:refs/heads/{}", plan.target_branch);
+
+    cmd.args([&plan.push_remote, &refspec])
+        .run_with_progress(cancel, on_progress)?;
+    Ok(())
+}
+
+/// Creates either a lightweight tag (`message: None`) or an annotated tag (`message: Some(...)`).
+pub fn create_tag(
+    repo_root: &Path,
+    tag_name: &str,
+    target_commit: Option<&str>,
+    annotation_message: Option<&str>,
+) -> CoreResult<()> {
+    let name = tag_name.trim();
+    if name.is_empty() {
+        return Err(CoreError::invalid_input("tag name cannot be empty"));
+    }
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut cmd = GitCommand::in_repo(&dirs.worktree_root).arg("tag");
+    if let Some(msg) = annotation_message.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd = cmd.args(["-a", name, "-m", msg]);
+    } else {
+        cmd = cmd.arg(name);
+    }
+    if let Some(target) = target_commit.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd = cmd.arg(target);
+    }
+    cmd.run_checked()?;
+    Ok(())
+}
+
+/// Pushes a tag to `remote` (`git push <remote> refs/tags/<tag_name>`).
+pub fn push_tag(repo_root: &Path, remote: &str, tag_name: &str) -> CoreResult<()> {
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    GitCommand::in_repo(&dirs.worktree_root)
+        .args(["push", remote, &format!("refs/tags/{tag_name}")])
+        .run_checked()?;
+    Ok(())
+}
+
+/// Deletes a tag locally and optionally on `remote`.
+pub fn delete_tag(
+    repo_root: &Path,
+    tag_name: &str,
+    delete_on_remote: Option<&str>,
+) -> CoreResult<()> {
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    GitCommand::in_repo(&dirs.worktree_root)
+        .args(["tag", "-d", tag_name])
+        .run_checked()?;
+
+    if let Some(remote) = delete_on_remote.map(str::trim).filter(|s| !s.is_empty()) {
+        GitCommand::in_repo(&dirs.worktree_root)
+            .args(["push", remote, "--delete", &format!("refs/tags/{tag_name}")])
+            .run_checked()?;
+    }
+    Ok(())
+}
+
+fn git_config_get(repo_root: &Path, key: &str) -> Option<String> {
+    let out = GitCommand::in_repo(repo_root)
+        .args(["config", "--get", key])
+        .output()
+        .ok()?;
+    if out.success() {
+        let val = out.stdout_lossy().trim().to_string();
+        (!val.is_empty()).then_some(val)
+    } else {
+        None
+    }
+}
+
+fn first_configured_remote(repo_root: &Path) -> Option<String> {
+    let out = GitCommand::in_repo(repo_root)
+        .arg("remote")
+        .run_stdout_string()
+        .ok()?;
+    let remotes: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if remotes.contains(&"origin") {
+        Some("origin".to_string())
+    } else {
+        remotes.first().map(|s| (*s).to_string())
+    }
+}
+
+fn parse_track_counts(track: &str) -> (u32, u32) {
+    let inner = track.trim().trim_start_matches('[').trim_end_matches(']');
+    let mut ahead = 0u32;
+    let mut behind = 0u32;
+    for part in inner.split(',').map(str::trim) {
+        if let Some(n) = part.strip_prefix("ahead ") {
+            ahead = n.trim().parse().unwrap_or(0);
+        } else if let Some(n) = part.strip_prefix("behind ") {
+            behind = n.trim().parse().unwrap_or(0);
+        }
+    }
+    (ahead, behind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("gitrust_sync_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
+
+    fn setup_repo_with_bare_remote(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+        let root = temp_root(tag);
+        let bare = root.join("origin.git");
+        let work = root.join("work");
+        std::fs::create_dir_all(&bare).expect("bare");
+        std::fs::create_dir_all(&work).expect("work");
+
+        GitCommand::in_repo(&bare)
+            .args(["init", "--bare", "-b", "main"])
+            .run_checked()
+            .expect("init bare");
+
+        GitCommand::in_repo(&work)
+            .args(["init", "-b", "main"])
+            .run_checked()
+            .expect("init work");
+        GitCommand::in_repo(&work)
+            .args(["config", "user.email", "test@gitrust.dev"])
+            .run_checked()
+            .expect("email");
+        GitCommand::in_repo(&work)
+            .args(["config", "user.name", "GitRust Test"])
+            .run_checked()
+            .expect("name");
+        GitCommand::in_repo(&work)
+            .args(["remote", "add", "origin"])
+            .arg(&bare)
+            .run_checked()
+            .expect("add remote");
+
+        std::fs::write(work.join("README.md"), "v1\n").expect("write");
+        GitCommand::in_repo(&work)
+            .args(["add", "."])
+            .run_checked()
+            .expect("add");
+        GitCommand::in_repo(&work)
+            .args(["commit", "-m", "initial"])
+            .run_checked()
+            .expect("commit");
+        GitCommand::in_repo(&work)
+            .args(["push", "-u", "origin", "main"])
+            .run_checked()
+            .expect("initial push");
+
+        (root, bare, work)
+    }
+
+    #[test]
+    fn tests_branches_tags_fetch_pull_and_smart_push_with_lease_and_push_up_to() {
+        let (root, bare, work) = setup_repo_with_bare_remote("full");
+
+        // Create, rename, checkout with dirty stash, and delete branch
+        create_branch(&work, "feat/temp", None, true).expect("create branch");
+        rename_branch(&work, "feat/temp", "feat/renamed").expect("rename");
+
+        // Dirty file blocks FailIfDirty, succeeds with StashAndSwitch
+        std::fs::write(work.join("wip.txt"), "dirty\n").expect("wip");
+        assert!(checkout_branch(&work, "main", CheckoutDirtyStrategy::FailIfDirty).is_err());
+        let co = checkout_branch(&work, "main", CheckoutDirtyStrategy::StashAndSwitch)
+            .expect("stash and switch");
+        assert!(co.stashed);
+        delete_branch(&work, "feat/renamed", false, None).expect("delete local branch");
+
+        // Make 2 commits on main and push ONLY up to commit 1!
+        std::fs::write(work.join("README.md"), "v2\n").expect("v2");
+        GitCommand::in_repo(&work)
+            .args(["commit", "-am", "feat: commit two"])
+            .run_checked()
+            .expect("c2");
+        let c2_oid = GitCommand::in_repo(&work)
+            .args(["rev-parse", "HEAD"])
+            .run_stdout_string()
+            .expect("c2 oid")
+            .trim()
+            .to_string();
+
+        std::fs::write(work.join("README.md"), "v3\n").expect("v3");
+        GitCommand::in_repo(&work)
+            .args(["commit", "-am", "feat: commit three"])
+            .run_checked()
+            .expect("c3");
+
+        // Plan push up to c2 -> should list exactly 1 outgoing commit
+        let plan = prepare_push_plan(&work, Some(&c2_oid)).expect("prepare push plan");
+        assert_eq!(plan.push_remote, "origin");
+        assert_eq!(plan.outgoing_commits.len(), 1);
+        assert!(plan.expected_remote_oid.is_some());
+
+        execute_push(&work, &plan, true, Some(&c2_oid), None, |_| {}).expect("push up to c2");
+
+        // Verify remote main is now at c2_oid (not c3!)
+        let remote_main = GitCommand::in_repo(&bare)
+            .args(["rev-parse", "refs/heads/main"])
+            .run_stdout_string()
+            .expect("remote main")
+            .trim()
+            .to_string();
+        assert_eq!(remote_main, c2_oid);
+
+        // Create, push, list, and delete annotated tag
+        create_tag(&work, "v0.2.0", None, Some("Release 0.2.0")).expect("create tag");
+        push_tag(&work, "origin", "v0.2.0").expect("push tag");
+        let refs = list_branches_and_tags(&work).expect("list refs");
+        assert!(
+            refs.tags
+                .iter()
+                .any(|t| t.name == "v0.2.0" && t.is_annotated)
+        );
+        delete_tag(&work, "v0.2.0", Some("origin")).expect("delete tag");
+
+        // Fetch & pull ff-only cleanly
+        let _fetch = fetch_remote(&work, Some("origin"), None, |_| {}).expect("fetch");
+        let pull = pull_with_strategy(&work, PullStrategy::FastForwardOnly, None, |_| {})
+            .expect("pull ff-only");
+        assert_eq!(pull, PullOutcome::UpToDate);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

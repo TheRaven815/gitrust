@@ -1,0 +1,174 @@
+//! `gitrust-app` binary entrypoint.
+//!
+//! Launches the native GPUI 3-column desktop cockpit under the default `gui` feature, or runs
+//! headless core diagnostics with `--no-default-features`.
+
+use std::process::ExitCode;
+
+use gitrust_app::workspace::model::RepoSummary;
+use gitrust_core::platform::default_app_data_dir;
+use gitrust_core::{
+    PreferencesStore, RegistryHandle, active_locale, probe_git_executable, resolve_git_executable,
+};
+
+fn main() -> ExitCode {
+    #[cfg(feature = "gui")]
+    {
+        match launch_gui() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                let locale = active_locale();
+                eprintln!("[GitRust] {}", err.user_message(locale));
+                eprintln!("[GitRust detail] {}", err.technical_detail());
+                ExitCode::FAILURE
+            }
+        }
+    }
+
+    #[cfg(not(feature = "gui"))]
+    {
+        match bootstrap_headless() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                let locale = active_locale();
+                eprintln!("[GitRust] {}", err.user_message(locale));
+                eprintln!("[GitRust detail] {}", err.technical_detail());
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
+#[cfg(feature = "gui")]
+fn launch_gui() -> gitrust_core::CoreResult<()> {
+    use gpui::{
+        AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    };
+
+    let data_dir = default_app_data_dir();
+    let prefs_path = data_dir.join("preferences.toml");
+    let db_path = data_dir.join("registry.db");
+
+    let prefs_store = PreferencesStore::open(&prefs_path)?;
+    let git_bin = resolve_git_executable(None);
+    let _ = probe_git_executable(&git_bin);
+    let registry = RegistryHandle::open(&db_path)?;
+    let mut worktrees = registry.list_worktrees().unwrap_or_default();
+    if worktrees.is_empty()
+        && let Ok(cwd) = std::env::current_dir()
+        && gitrust_core::add_local_repo(&registry, &cwd).is_ok()
+    {
+        worktrees = registry.list_worktrees().unwrap_or_default();
+    }
+    let initial_repos: Vec<RepoSummary> = worktrees
+        .iter()
+        .map(RepoSummary::from_worktree_record)
+        .collect();
+
+    let mut prefs_slot = Some(prefs_store);
+    let mut registry_slot = Some(registry);
+    let mut repos_slot = Some(initial_repos);
+
+    Application::new()
+        .with_assets(gitrust_app::components::ui_icons::EmbeddedSvgAssets)
+        .run(move |cx| {
+            gitrust_app::keymap::gpui_actions::register_keybindings(cx);
+
+            let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("GitRust".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                window_min_size: Some(size(px(720.0), px(500.0))),
+                ..WindowOptions::default()
+            };
+
+            let prefs_for_win = prefs_slot.take();
+            let registry_for_win = registry_slot.take();
+            let repos_for_win = repos_slot.take().unwrap_or_default();
+
+            let _ = cx.open_window(options, move |window, cx| {
+                let store = prefs_for_win.unwrap_or_else(|| {
+                    PreferencesStore::open(default_app_data_dir().join("preferences.toml"))
+                        .expect("reopen preferences")
+                });
+                let reg = registry_for_win.unwrap_or_else(|| {
+                    RegistryHandle::open(default_app_data_dir().join("registry.db"))
+                        .expect("reopen registry")
+                });
+                cx.new(|cx| {
+                    gitrust_app::workspace::CockpitWorkspace::new(
+                        store,
+                        reg,
+                        repos_for_win,
+                        window,
+                        cx,
+                    )
+                })
+            });
+
+            cx.activate(true);
+        });
+
+    Ok(())
+}
+
+#[cfg(not(feature = "gui"))]
+fn bootstrap_headless() -> gitrust_core::CoreResult<()> {
+    use gitrust_core::{CoreRuntime, Locale};
+
+    let data_dir = default_app_data_dir();
+    let prefs_path = data_dir.join("preferences.toml");
+    let db_path = data_dir.join("registry.db");
+
+    let prefs_store = PreferencesStore::open(&prefs_path)?;
+    let locale = active_locale();
+
+    let git_bin = resolve_git_executable(None);
+    let probe = probe_git_executable(&git_bin)?;
+    let registry = RegistryHandle::open(&db_path)?;
+    let worktrees = registry.list_worktrees()?;
+    let repos: Vec<RepoSummary> = worktrees
+        .iter()
+        .map(RepoSummary::from_worktree_record)
+        .collect();
+    let mut runtime = CoreRuntime::with_defaults();
+
+    match locale {
+        Locale::Tr => {
+            println!("GitRust (headless) başlatıldı.");
+            println!(
+                "  Dil        : {} ({})",
+                locale.native_name(),
+                locale.code()
+            );
+            println!(
+                "  Git        : {} ({})",
+                probe.version.tuple,
+                probe.executable.display()
+            );
+            println!("  Kayıtlar   : {} çalışma ağacı", repos.len());
+        }
+        Locale::En => {
+            println!("GitRust (headless) initialized.");
+            println!(
+                "  Locale     : {} ({})",
+                locale.native_name(),
+                locale.code()
+            );
+            println!(
+                "  Git        : {} ({})",
+                probe.version.tuple,
+                probe.executable.display()
+            );
+            println!("  Registry   : {} worktrees", repos.len());
+        }
+    }
+
+    prefs_store.flush()?;
+    runtime.shutdown();
+    Ok(())
+}
