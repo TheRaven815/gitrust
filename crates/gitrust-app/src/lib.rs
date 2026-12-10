@@ -5,6 +5,7 @@
 //! platform keymap, and the 3-column cockpit workspace.
 
 pub mod a11y;
+pub mod app_menu;
 pub mod components;
 pub mod fuzzy;
 pub mod icons;

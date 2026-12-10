@@ -1,7 +1,7 @@
 //! Lock-free atomic theme manager, 5-level semantic color tokens, 3-tone Diff palette,
 //! 8-color commit graph palette, deterministic author avatars, and UI scale/typography settings.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use gitrust_core::{AppPreferences, PreferencesStore, ThemeMode};
@@ -528,6 +528,100 @@ static ACTIVE_CODE_FONT: OnceLock<RwLock<gpui::SharedString>> = OnceLock::new();
 #[cfg(not(feature = "gui"))]
 static ACTIVE_CODE_FONT_NAME: OnceLock<RwLock<String>> = OnceLock::new();
 
+/// Process-global monotonic revision counter bumped whenever code typography metrics change
+/// (font family, code font size, line height, tab width, or UI scale) so wrap-height and shaping
+/// caches invalidate without resetting on unrelated color/theme changes.
+static ACTIVE_STYLE_REV: AtomicU64 = AtomicU64::new(1);
+
+/// Reads the current code-typography style revision.
+pub fn active_style_rev() -> u64 {
+    ACTIVE_STYLE_REV.load(Ordering::Acquire)
+}
+
+/// Increments and returns the new code-typography style revision.
+pub fn bump_style_rev() -> u64 {
+    ACTIVE_STYLE_REV.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Keywords that reliably identify monospace / coding font families in OS font catalogs.
+const MONOSPACE_NAME_HINTS: &[&str] = &[
+    "mono",
+    "code",
+    "consolas",
+    "courier",
+    "menlo",
+    "hack",
+    "inconsolata",
+    "iosevka",
+    "meslo",
+    "monaco",
+    "anonymous pro",
+    "fixedsys",
+    "terminal",
+    "lucida console",
+    "source code",
+    "ubuntu mono",
+    "dejavu sans mono",
+    "liberation mono",
+    "jetbrains",
+    "cascadia",
+    "fira code",
+    "victor mono",
+    "monaspace",
+    "geist mono",
+    "commit mono",
+    "berkeley mono",
+    "maple mono",
+    "fantasque",
+    "agave",
+    "hermit",
+    "hack nerd",
+    "camingo",
+    "pragmata",
+    "input mono",
+];
+
+/// Filters an OS font catalog down to deduplicated monospace / coding font families,
+/// placing known curated fonts from [`CODE_FONT_FALLBACK_CHAIN`] first in priority order
+/// followed by remaining matched families sorted alphabetically.
+pub fn filter_monospace_fonts(available_fonts: &[String]) -> Vec<String> {
+    let mut result: Vec<String> = Vec::new();
+    let mut seen_lower: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1. Prioritize curated fallback fonts if installed.
+    for preferred in CODE_FONT_FALLBACK_CHAIN {
+        if let Some(found) = available_fonts
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(preferred))
+        {
+            let key = found.to_ascii_lowercase();
+            if seen_lower.insert(key) {
+                result.push(found.clone());
+            }
+        }
+    }
+
+    // 2. Append remaining system monospace fonts in deterministic alphabetical order.
+    let mut extras: Vec<String> = Vec::new();
+    for raw in available_fonts {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.starts_with('.') || trimmed.starts_with('@') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if seen_lower.contains(&lower) {
+            continue;
+        }
+        let looks_mono = MONOSPACE_NAME_HINTS.iter().any(|hint| lower.contains(hint));
+        if looks_mono && seen_lower.insert(lower) {
+            extras.push(trimmed.to_string());
+        }
+    }
+    extras.sort_by_key(|name| name.to_ascii_lowercase());
+    result.extend(extras);
+    result
+}
+
 /// Selects the best installed monospace font from `available_fonts`, honoring `preferred` first.
 pub fn resolve_available_code_font(preferred: &str, available_fonts: &[String]) -> String {
     let find_match = |candidate: &str| -> Option<String> {
@@ -818,5 +912,76 @@ mod tests {
             resolve_available_code_font("JetBrains Mono", &with_jb),
             "JetBrains Mono"
         );
+    }
+
+    #[test]
+    fn filters_system_monospace_fonts_and_bumps_style_rev() {
+        let catalog = vec![
+            "Segoe UI".to_string(),
+            "Arial".to_string(),
+            "Consolas".to_string(),
+            "Iosevka Term".to_string(),
+            "JetBrains Mono".to_string(),
+            "jetbrains mono".to_string(),
+            "Hack".to_string(),
+            ".SF NS".to_string(),
+            "Times New Roman".to_string(),
+        ];
+        let mono = filter_monospace_fonts(&catalog);
+        assert_eq!(
+            mono,
+            vec![
+                "JetBrains Mono".to_string(),
+                "Consolas".to_string(),
+                "Hack".to_string(),
+                "Iosevka Term".to_string(),
+            ]
+        );
+
+        let rev_before = active_style_rev();
+        let rev_after = bump_style_rev();
+        assert!(rev_after > rev_before);
+        assert_eq!(active_style_rev(), rev_after);
+    }
+
+    #[test]
+    fn line_height_density_tiers_and_typography_clamping_work_cleanly() {
+        use gitrust_core::LineHeightDensity;
+
+        assert_eq!(
+            LineHeightDensity::from_line_height(LineHeightDensity::Compact.as_multiplier()),
+            LineHeightDensity::Compact
+        );
+        assert_eq!(
+            LineHeightDensity::from_line_height(LineHeightDensity::Default.as_multiplier()),
+            LineHeightDensity::Default
+        );
+        assert_eq!(
+            LineHeightDensity::from_line_height(LineHeightDensity::Relaxed.as_multiplier()),
+            LineHeightDensity::Relaxed
+        );
+
+        let extreme = AppPreferences {
+            ui_scale: 9.0,
+            font_size: 99.0,
+            line_height: 0.2,
+            tab_width: 99,
+            font_family: "   ".to_string(),
+            ..AppPreferences::default()
+        };
+        let m = TypographyMetrics::from_preferences(&extreme);
+        assert_eq!(m.zoom_percent(), 130);
+        assert_eq!(m.tab_width, 8);
+        assert_eq!(m.code_font_family, "JetBrains Mono");
+        assert!((m.code_font_size_px - 24.0 * 1.3).abs() < 0.01);
+    }
+
+    #[test]
+    fn color_token_components_and_contrast_symmetry() {
+        let a = ColorToken::rgb(0xFF_88_00);
+        let b = ColorToken::rgb(0x11_22_33);
+        assert_eq!(a.components(), (0xFF, 0x88, 0x00, 0xFF));
+        assert!((a.contrast_ratio(b) - b.contrast_ratio(a)).abs() < 0.0001);
+        assert!((a.contrast_ratio(a) - 1.0).abs() < 0.0001);
     }
 }

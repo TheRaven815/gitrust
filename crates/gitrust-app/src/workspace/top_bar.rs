@@ -54,7 +54,8 @@ impl CockpitWorkspace {
             .as_ref()
             .map_or_else(|| "—".to_string(), |r| r.active_branch.clone());
         let linked_wt = self
-            .active_worktree_override
+            .worktrees
+            .active_override
             .as_ref()
             .map(|(name, _)| name.clone())
             .or_else(|| repo.as_ref().and_then(|r| r.linked_worktree.clone()));
@@ -168,7 +169,7 @@ impl CockpitWorkspace {
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.rail_tab = crate::workspace::model::ActivityRailTab::Git;
-                                this.sidebar_tab = crate::workspace::model::SidebarTab::Worktrees;
+                                this.sidebar.tab = crate::workspace::model::SidebarTab::Worktrees;
                                 this.layout.sidebar_visible = true;
                                 cx.notify();
                             }))
@@ -488,8 +489,7 @@ impl CockpitWorkspace {
                                         id: CommandId::OpenCommandPalette,
                                         label: strings.command_palette_title.to_string(),
                                         shortcut: Some("Ctrl+Shift+P".to_string()),
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Separator,
                                     ContextMenuItem::Header(if is_tr {
                                         "GİT İŞLEMLERİ".to_string()
@@ -504,8 +504,7 @@ impl CockpitWorkspace {
                                             "Merge Branch...".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenCompareTab {
                                             left: "HEAD~1".to_string(),
@@ -517,8 +516,7 @@ impl CockpitWorkspace {
                                             "Compare Revisions".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenSaveStashDialog,
                                         label: if is_tr {
@@ -527,8 +525,7 @@ impl CockpitWorkspace {
                                             "Save Stash...".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenShelveFilesDialog,
                                         label: if is_tr {
@@ -537,8 +534,7 @@ impl CockpitWorkspace {
                                             "Shelve Selected Files...".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenRepoManageTab,
                                         label: if is_tr {
@@ -547,8 +543,7 @@ impl CockpitWorkspace {
                                             "Remotes, Git LFS & Submodules".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Separator,
                                     ContextMenuItem::Header(if is_tr {
                                         "GÖRÜNÜM".to_string()
@@ -563,8 +558,7 @@ impl CockpitWorkspace {
                                             "Toggle Left Sidebar".to_string()
                                         },
                                         shortcut: Some("Ctrl+\\".to_string()),
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::ToggleDetachedBranches,
                                         label: if is_tr {
@@ -573,8 +567,7 @@ impl CockpitWorkspace {
                                             "Toggle Detached Branches Column".to_string()
                                         },
                                         shortcut: Some("Ctrl+B".to_string()),
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::CycleTheme,
                                         label: if is_tr {
@@ -583,8 +576,7 @@ impl CockpitWorkspace {
                                             "Cycle Theme".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::ToggleLocale,
                                         label: if is_tr {
@@ -593,8 +585,7 @@ impl CockpitWorkspace {
                                             "Switch Language (EN / TR)".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Separator,
                                     ContextMenuItem::Header(if is_tr {
                                         "DEPO".to_string()
@@ -609,8 +600,7 @@ impl CockpitWorkspace {
                                             "Add Local Repository...".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenCloneRepoDialog,
                                         label: if is_tr {
@@ -619,8 +609,7 @@ impl CockpitWorkspace {
                                             "Clone from URL...".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenInitRepoDialog,
                                         label: if is_tr {
@@ -629,8 +618,7 @@ impl CockpitWorkspace {
                                             "Initialize New Repo (git init)...".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::RevealRepoInExplorer,
                                         label: if is_tr {
@@ -639,8 +627,7 @@ impl CockpitWorkspace {
                                             "Reveal in File Manager".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenRepoInTerminal,
                                         label: if is_tr {
@@ -649,8 +636,7 @@ impl CockpitWorkspace {
                                             "Open in Terminal".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenRepoInEditor,
                                         label: if is_tr {
@@ -659,8 +645,7 @@ impl CockpitWorkspace {
                                             "Open in External Editor".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::CopyRepoPath,
                                         label: if is_tr {
@@ -669,8 +654,7 @@ impl CockpitWorkspace {
                                             "Copy Repository Path".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Separator,
                                     ContextMenuItem::Header("GITHUB".to_string()),
                                     ContextMenuItem::Action {
@@ -681,8 +665,7 @@ impl CockpitWorkspace {
                                             "GitHub Sign In / Accounts...".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenCloneFromGitHubDialog,
                                         label: if is_tr {
@@ -691,8 +674,7 @@ impl CockpitWorkspace {
                                             "Clone from GitHub...".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenPublishGitHubDialog,
                                         label: if is_tr {
@@ -701,8 +683,7 @@ impl CockpitWorkspace {
                                             "Publish to GitHub...".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenCreatePrDialog,
                                         label: if is_tr {
@@ -711,8 +692,7 @@ impl CockpitWorkspace {
                                             "Create Pull Request...".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Action {
                                         id: CommandId::ViewRepoOnGitHub,
                                         label: if is_tr {
@@ -721,18 +701,16 @@ impl CockpitWorkspace {
                                             "View on GitHub ↗".to_string()
                                         },
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Separator,
                                     ContextMenuItem::Action {
                                         id: CommandId::CheckForUpdates,
                                         label: crate::workspace::updater_ui::update_menu_label(
-                                            &this.app_update,
+                                            &this.updater.state,
                                             locale,
                                         ),
                                         shortcut: None,
-                                        danger: false,
-                                    },
+                                        danger: false, enabled: true, subtitle: None, checked: None, },
                                     ContextMenuItem::Separator,
                                     ContextMenuItem::Action {
                                         id: CommandId::DiscardChangesConfirm,
@@ -742,8 +720,7 @@ impl CockpitWorkspace {
                                             "Discard Local Changes...".to_string()
                                         },
                                         shortcut: None,
-                                        danger: true,
-                                    },
+                                        danger: true, enabled: true, subtitle: None, checked: None, },
                                 ],
                                 cx,
                             );

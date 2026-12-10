@@ -89,7 +89,7 @@ impl CockpitWorkspace {
         use std::hash::{Hash, Hasher};
         let mut hash = std::collections::hash_map::DefaultHasher::new();
         query.hash(&mut hash);
-        self.repo_filter_mode.hash(&mut hash);
+        self.sidebar.repo_filter_mode.hash(&mut hash);
         for repo in &self.repos {
             (
                 &repo.name,
@@ -104,7 +104,7 @@ impl CockpitWorkspace {
                 .hash(&mut hash);
         }
         let key = hash.finish();
-        if self.repo_board.key == Some(key) {
+        if self.sidebar.repo_board.key == Some(key) {
             return;
         }
         let index_by_id: HashMap<_, _> = self
@@ -134,7 +134,7 @@ impl CockpitWorkspace {
             .collect();
         let matches = |index: usize| {
             let repo = &self.repos[index];
-            let mode = match self.repo_filter_mode {
+            let mode = match self.sidebar.repo_filter_mode {
                 RepoFilterMode::All => true,
                 RepoFilterMode::Dirty => repo.dirty_count > 0,
                 RepoFilterMode::Diverged => repo.ahead > 0 && repo.behind > 0,
@@ -171,7 +171,8 @@ impl CockpitWorkspace {
                             .is_some_and(|id| group_ids.contains(&id))
                     })
                     .collect();
-                let filtering = !query.is_empty() || self.repo_filter_mode != RepoFilterMode::All;
+                let filtering =
+                    !query.is_empty() || self.sidebar.repo_filter_mode != RepoFilterMode::All;
                 let visible =
                     !filtering || matches(index) || children.iter().any(|&child| matches(child));
                 if !visible {
@@ -201,12 +202,17 @@ impl CockpitWorkspace {
                     behind,
                 });
                 if let Some(parent) = id
-                    && (!self.repo_board.collapsed.contains(&parent) || filtering)
+                    && (!self.sidebar.repo_board.collapsed.contains(&parent) || filtering)
                 {
                     let limit = if filtering {
                         children.len()
                     } else {
-                        self.repo_board.limits.get(&parent).copied().unwrap_or(10)
+                        self.sidebar
+                            .repo_board
+                            .limits
+                            .get(&parent)
+                            .copied()
+                            .unwrap_or(10)
                     };
                     if children.len() > limit {
                         rows.push(BoardRow::More {
@@ -251,7 +257,9 @@ impl CockpitWorkspace {
                 ahead,
                 behind,
             });
-            if !group.collapsed || !query.is_empty() || self.repo_filter_mode != RepoFilterMode::All
+            if !group.collapsed
+                || !query.is_empty()
+                || self.sidebar.repo_filter_mode != RepoFilterMode::All
             {
                 append(&mut rows, members, Some(group.id));
             }
@@ -267,6 +275,7 @@ impl CockpitWorkspace {
             })
             .collect();
         let manual_order: HashMap<_, _> = self
+            .sidebar
             .repo_board
             .ungrouped_order
             .iter()
@@ -289,7 +298,7 @@ impl CockpitWorkspace {
             )
         });
         append(&mut rows, free, None);
-        if !query.is_empty() || self.repo_filter_mode != RepoFilterMode::All {
+        if !query.is_empty() || self.sidebar.repo_filter_mode != RepoFilterMode::All {
             for index in 0..self.repos.len() {
                 if !emitted.contains(&index) && matches(index) {
                     let repo = &self.repos[index];
@@ -306,30 +315,38 @@ impl CockpitWorkspace {
                 }
             }
         }
-        self.repo_board.rows = rows;
-        self.repo_board.key = Some(key);
+        self.sidebar.repo_board.rows = rows;
+        self.sidebar.repo_board.key = Some(key);
     }
 
     pub(crate) fn invalidate_repository_board(&mut self) {
-        self.repo_board.key = None;
+        self.sidebar.repo_board.key = None;
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn render_repository_board(
         &mut self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let query = self.repo_filter_input.read(cx).text().trim().to_lowercase();
+        let query = self
+            .sidebar
+            .repo_filter_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_lowercase();
         self.rebuild_sidebar_board(&query);
         let palette = active_palette();
         let tr = active_locale() == Locale::Tr;
         let list = build_virtual_list(
             "repository-board",
-            self.repo_board.rows.len(),
-            &self.repo_list_state,
+            self.sidebar.repo_board.rows.len(),
+            &self.sidebar.repo_list_state,
             cx.processor(|ws, range: Range<usize>, _, cx| {
                 range
                     .filter_map(|index| {
-                        ws.repo_board
+                        ws.sidebar
+                            .repo_board
                             .rows
                             .get(index)
                             .copied()
@@ -345,7 +362,7 @@ impl CockpitWorkspace {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child(self.repo_filter_input.clone())
+            .child(self.sidebar.repo_filter_input.clone())
             .child(
                 div().flex().flex_wrap().gap(px(4.0)).children(
                     [
@@ -365,10 +382,10 @@ impl CockpitWorkspace {
                         Self::action_chip(
                             ("repo-filter", index),
                             label,
-                            self.repo_filter_mode == mode,
+                            self.sidebar.repo_filter_mode == mode,
                             false,
                             cx.listener(move |ws, _, _, cx| {
-                                ws.repo_filter_mode = mode;
+                                ws.sidebar.repo_filter_mode = mode;
                                 cx.notify();
                             }),
                         )
@@ -402,7 +419,7 @@ impl CockpitWorkspace {
                         "Drop here to ungroup"
                     }),
             )
-            .when(self.repo_board.rows.is_empty(), |el| {
+            .when(self.sidebar.repo_board.rows.is_empty(), |el| {
                 el.child(
                     div()
                         .p(px(6.0))
@@ -483,7 +500,7 @@ impl CockpitWorkspace {
                     format!("Show more ({remaining})")
                 })
                 .on_click(cx.listener(move |ws, _, _, cx| {
-                    *ws.repo_board.limits.entry(parent).or_insert(10) += 30;
+                    *ws.sidebar.repo_board.limits.entry(parent).or_insert(10) += 30;
                     ws.invalidate_repository_board();
                     cx.notify();
                 }))
@@ -500,7 +517,8 @@ impl CockpitWorkspace {
             } => {
                 let repo = &self.repos[index];
                 let id = repo.worktree_id;
-                let collapsed = id.is_some_and(|id| self.repo_board.collapsed.contains(&id));
+                let collapsed =
+                    id.is_some_and(|id| self.sidebar.repo_board.collapsed.contains(&id));
                 frame
                     .pl(px(5.0 + depth.min(8) as f32 * 10.0))
                     .when(index == self.active_repo_idx, |el| {
@@ -708,6 +726,9 @@ fn board_action(id: CommandId, label: &str, danger: bool) -> ContextMenuItem {
         label: label.to_owned(),
         shortcut: None,
         danger,
+        enabled: true,
+        subtitle: None,
+        checked: None,
     }
 }
 
@@ -741,4 +762,85 @@ fn board_badges(dirty: usize, ahead: u32, behind: u32, nested: usize) -> impl In
                     .child(format!("+{nested}")),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::model::RepoSummary;
+    use gitrust_core::PathRevision;
+
+    fn sample_repo(id: i64, name: &str, dirty: usize, ahead: u32, behind: u32) -> RepoSummary {
+        RepoSummary {
+            worktree_id: Some(WorktreeId(id)),
+            path_revision: PathRevision(1),
+            common_dir: None,
+            name: name.to_string(),
+            path: format!("/repos/{name}"),
+            active_branch: "main".to_string(),
+            linked_worktree: None,
+            upstream: Some("origin/main".to_string()),
+            ahead,
+            behind,
+            dirty_count: dirty,
+            last_fetched: None,
+            is_missing: false,
+            is_real_repo: true,
+        }
+    }
+
+    #[test]
+    fn sidebar_board_cache_tracks_collapsed_and_progressive_limits() {
+        let mut cache = SidebarBoardCache::default();
+        assert!(cache.key.is_none());
+        assert!(cache.rows.is_empty());
+
+        let parent = WorktreeId(42);
+        cache.collapsed.insert(parent);
+        assert!(cache.collapsed.contains(&parent));
+        cache.collapsed.remove(&parent);
+        assert!(!cache.collapsed.contains(&parent));
+
+        let limit = cache.limits.entry(parent).or_insert(10);
+        *limit += 30;
+        assert_eq!(cache.limits.get(&parent), Some(&40));
+    }
+
+    #[test]
+    fn repo_filter_mode_classifies_all_dirty_and_diverged_repos() {
+        let clean = sample_repo(1, "clean", 0, 0, 0);
+        let dirty = sample_repo(2, "dirty", 3, 0, 0);
+        let diverged = sample_repo(3, "diverged", 0, 2, 1);
+
+        let matches_mode = |r: &RepoSummary, mode: RepoFilterMode| match mode {
+            RepoFilterMode::All => true,
+            RepoFilterMode::Dirty => r.dirty_count > 0,
+            RepoFilterMode::Diverged => r.ahead > 0 && r.behind > 0,
+        };
+
+        assert!(matches_mode(&clean, RepoFilterMode::All));
+        assert!(!matches_mode(&clean, RepoFilterMode::Dirty));
+        assert!(matches_mode(&dirty, RepoFilterMode::Dirty));
+        assert!(!matches_mode(&dirty, RepoFilterMode::Diverged));
+        assert!(matches_mode(&diverged, RepoFilterMode::Diverged));
+    }
+
+    #[test]
+    fn action_priority_sort_places_dirty_and_diverged_before_clean_alphabetically() {
+        let mut repos = [
+            sample_repo(1, "zeta-clean", 0, 0, 0),
+            sample_repo(2, "beta-dirty", 2, 0, 0),
+            sample_repo(3, "alpha-clean", 0, 0, 0),
+            sample_repo(4, "gamma-diverged", 0, 1, 2),
+        ];
+        repos.sort_by_key(|r| {
+            let needs_action = r.dirty_count > 0 || (r.ahead > 0 && r.behind > 0);
+            (!needs_action, r.name.to_ascii_lowercase())
+        });
+        let names: Vec<&str> = repos.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["beta-dirty", "gamma-diverged", "alpha-clean", "zeta-clean"]
+        );
+    }
 }

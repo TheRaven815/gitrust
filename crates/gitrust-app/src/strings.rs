@@ -237,3 +237,20 @@ impl UiStrings {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bilingual_ui_strings_are_populated_for_en_and_tr() {
+        let en = UiStrings::for_locale(Locale::En);
+        let tr = UiStrings::for_locale(Locale::Tr);
+        assert!(!en.tab_repos.is_empty());
+        assert!(!tr.tab_repos.is_empty());
+        assert_ne!(en.tab_changes, tr.tab_changes);
+        assert_ne!(en.settings_title, tr.settings_title);
+        assert_eq!(t(Locale::En, "Save", "Kaydet"), "Save");
+        assert_eq!(t(Locale::Tr, "Save", "Kaydet"), "Kaydet");
+    }
+}

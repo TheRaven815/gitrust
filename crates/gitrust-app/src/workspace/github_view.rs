@@ -96,7 +96,13 @@ impl CockpitWorkspace {
         let active_branch = self
             .active_repo()
             .map_or_else(|| "main".to_string(), |r| r.active_branch.clone());
-        let top_shas: Vec<String> = self.commits.iter().take(5).map(|c| c.sha.clone()).collect();
+        let top_shas: Vec<String> = self
+            .history
+            .commits
+            .iter()
+            .take(5)
+            .map(|c| c.sha.clone())
+            .collect();
         let owner = remote.owner.clone();
         let repo_name = remote.repo.clone();
         self.github_loading = true;
@@ -216,37 +222,44 @@ impl CockpitWorkspace {
                     .active_github_remote
                     .as_ref()
                     .map_or_else(|| DEFAULT_GITHUB_HOST.to_string(), |r| r.host.clone());
-                self.dialog_primary_input.update(cx, |f, cx| {
-                    f.set_placeholder("github.com (veya GHES: git.corp.internal)", cx);
-                    f.set_text(default_host, cx);
-                });
-                self.dialog_secondary_input.update(cx, |f, cx| {
-                    f.set_placeholder(
-                        if locale == Locale::Tr {
-                            "Hesap etiketi (örn. Kişisel / İş)"
-                        } else {
-                            "Account label (e.g. Personal / Work)"
-                        },
-                        cx,
-                    );
-                    f.set_text(
-                        if locale == Locale::Tr {
-                            "Kişisel"
-                        } else {
-                            "Personal"
-                        },
-                        cx,
-                    );
-                });
-                self.dialog_tertiary_input.update(cx, |f, cx| {
-                    f.set_placeholder("ghp_... / github_pat_...", cx);
-                    f.clear(cx);
-                });
+                let host_input = Self::new_modal_input(
+                    "github.com (veya GHES: git.corp.internal)",
+                    default_host,
+                    false,
+                    cx,
+                );
+                let label_input = Self::new_modal_input(
+                    if locale == Locale::Tr {
+                        "Hesap etiketi (örn. Kişisel / İş)"
+                    } else {
+                        "Account label (e.g. Personal / Work)"
+                    },
+                    if locale == Locale::Tr {
+                        "Kişisel"
+                    } else {
+                        "Personal"
+                    },
+                    false,
+                    cx,
+                );
+                let token_input = Self::new_modal_input("ghp_... / github_pat_...", "", false, cx);
+                self.modal_subscriptions.clear();
+                self.modal_subscriptions
+                    .push(cx.subscribe(&token_input, |this, _, event, cx| {
+                        if matches!(event, crate::text_field::TextFieldEvent::Submitted(_))
+                            && matches!(this.overlay, Some(ActiveOverlay::GitHubAuthDialog { .. }))
+                        {
+                            this.submit_active_github_auth_dialog(cx);
+                        }
+                    }));
                 self.overlay = Some(ActiveOverlay::GitHubAuthDialog {
                     tab: GitHubAuthTab::QuickSignIn,
                     device_flow: None,
                     busy: false,
                     error: None,
+                    host_input,
+                    label_input,
+                    token_input,
                 });
             }
             CommandId::OpenCloneFromGitHubDialog => {
@@ -266,20 +279,20 @@ impl CockpitWorkspace {
                     .ok()
                     .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
                     .unwrap_or_else(std::env::temp_dir);
-                self.dialog_secondary_input.update(cx, |f, cx| {
-                    f.set_placeholder(
-                        if locale == Locale::Tr {
-                            "Hedef üst klasör (örn. C:\\Projects)"
-                        } else {
-                            "Destination parent folder (e.g. C:\\Projects)"
-                        },
-                        cx,
-                    );
-                    f.set_text(default_dir.to_string_lossy().into_owned(), cx);
-                });
+                let destination_input = Self::new_modal_input(
+                    if locale == Locale::Tr {
+                        "Hedef üst klasör (örn. C:\\Projects)"
+                    } else {
+                        "Destination parent folder (e.g. C:\\Projects)"
+                    },
+                    default_dir.to_string_lossy().into_owned(),
+                    false,
+                    cx,
+                );
                 self.overlay = Some(ActiveOverlay::CloneFromGitHubDialog {
                     category: None,
                     use_ssh: false,
+                    destination_input,
                 });
                 self.load_cloneable_github_repos(cx);
             }
@@ -287,44 +300,47 @@ impl CockpitWorkspace {
                 let default_name = self
                     .active_repo()
                     .map_or_else(|| "my-repo".to_string(), |r| r.name.clone());
-                self.dialog_primary_input.update(cx, |f, cx| {
-                    f.set_placeholder(
-                        if locale == Locale::Tr {
-                            "GitHub depo adı"
-                        } else {
-                            "GitHub repository name"
-                        },
-                        cx,
-                    );
-                    f.set_text(default_name, cx);
+                let name_input = Self::new_modal_input(
+                    if locale == Locale::Tr {
+                        "GitHub depo adı"
+                    } else {
+                        "GitHub repository name"
+                    },
+                    default_name,
+                    false,
+                    cx,
+                );
+                name_input.update(cx, |f, cx| {
                     f.focus(window);
+                    cx.notify();
                 });
-                self.dialog_secondary_input.update(cx, |f, cx| {
-                    f.set_placeholder(
-                        if locale == Locale::Tr {
-                            "Açıklama (isteğe bağlı)"
-                        } else {
-                            "Description (optional)"
-                        },
-                        cx,
-                    );
-                    f.clear(cx);
-                });
-                self.dialog_tertiary_input.update(cx, |f, cx| {
-                    f.set_placeholder(
-                        if locale == Locale::Tr {
-                            "Organizasyon (boş bırakılırsa kişisel hesap)"
-                        } else {
-                            "Organization (leave blank for personal account)"
-                        },
-                        cx,
-                    );
-                    f.clear(cx);
-                });
+                let description_input = Self::new_modal_input(
+                    if locale == Locale::Tr {
+                        "Açıklama (isteğe bağlı)"
+                    } else {
+                        "Description (optional)"
+                    },
+                    "",
+                    false,
+                    cx,
+                );
+                let remote_input = Self::new_modal_input(
+                    if locale == Locale::Tr {
+                        "Organizasyon (boş bırakılırsa kişisel hesap)"
+                    } else {
+                        "Organization (leave blank for personal account)"
+                    },
+                    "",
+                    false,
+                    cx,
+                );
                 self.overlay = Some(ActiveOverlay::PublishGitHubDialog {
                     private: true,
                     use_ssh: false,
                     busy: false,
+                    name_input,
+                    description_input,
+                    remote_input,
                 });
             }
             CommandId::OpenCreatePrDialog => {
@@ -336,6 +352,7 @@ impl CockpitWorkspace {
                     .as_ref()
                     .map_or_else(|| "main".to_string(), |r| r.default_branch.clone());
                 let default_title = self
+                    .history
                     .commits
                     .first()
                     .map_or_else(|| head_branch.clone(), |c| c.summary.clone());
@@ -344,40 +361,39 @@ impl CockpitWorkspace {
                     .and_then(|p| load_pull_request_template(&p))
                     .unwrap_or_default();
 
-                self.dialog_primary_input.update(cx, |f, cx| {
-                    f.set_placeholder(
-                        if locale == Locale::Tr {
-                            "Pull Request başlığı"
-                        } else {
-                            "Pull Request title"
-                        },
-                        cx,
-                    );
-                    f.set_text(default_title, cx);
+                let title_input = Self::new_modal_input(
+                    if locale == Locale::Tr {
+                        "Pull Request başlığı"
+                    } else {
+                        "Pull Request title"
+                    },
+                    default_title,
+                    false,
+                    cx,
+                );
+                title_input.update(cx, |f, cx| {
                     f.focus(window);
+                    cx.notify();
                 });
-                self.dialog_secondary_input.update(cx, |f, cx| {
-                    f.set_placeholder("head branch", cx);
-                    f.set_text(head_branch, cx);
-                });
-                self.dialog_tertiary_input.update(cx, |f, cx| {
-                    f.set_placeholder("base branch", cx);
-                    f.set_text(base_branch, cx);
-                });
-                self.dialog_body_input.update(cx, |f, cx| {
-                    f.set_placeholder(
-                        if locale == Locale::Tr {
-                            "PR açıklaması (Markdown — .github/PULL_REQUEST_TEMPLATE.md otomatik yüklenir)"
-                        } else {
-                            "PR description (Markdown — auto-loads .github/PULL_REQUEST_TEMPLATE.md)"
-                        },
-                        cx,
-                    );
-                    f.set_text(template, cx);
-                });
+                let head_input = Self::new_modal_input("head branch", head_branch, false, cx);
+                let base_input = Self::new_modal_input("base branch", base_branch, false, cx);
+                let body_input = Self::new_modal_input(
+                    if locale == Locale::Tr {
+                        "PR açıklaması (Markdown — .github/PULL_REQUEST_TEMPLATE.md otomatik yüklenir)"
+                    } else {
+                        "PR description (Markdown — auto-loads .github/PULL_REQUEST_TEMPLATE.md)"
+                    },
+                    template,
+                    true,
+                    cx,
+                );
                 self.overlay = Some(ActiveOverlay::CreatePrDialog {
                     draft: false,
                     busy: false,
+                    title_input,
+                    base_input,
+                    head_input,
+                    body_input,
                 });
             }
             CommandId::RefreshGitHubData => {
@@ -510,26 +526,47 @@ impl CockpitWorkspace {
         }
     }
 
+    fn update_github_auth_dialog(
+        &mut self,
+        next_tab: GitHubAuthTab,
+        next_flow: Option<ActiveDeviceFlow>,
+        next_busy: bool,
+        next_error: Option<String>,
+    ) {
+        if let Some(ActiveOverlay::GitHubAuthDialog {
+            tab,
+            device_flow,
+            busy,
+            error,
+            ..
+        }) = &mut self.overlay
+        {
+            *tab = next_tab;
+            *device_flow = next_flow;
+            *busy = next_busy;
+            *error = next_error;
+        }
+    }
+
     fn start_quick_github_login(&mut self, allow_interactive: bool, cx: &mut Context<Self>) {
-        let host = self.dialog_primary_input.read(cx).text().trim().to_string();
-        let label = self
-            .dialog_secondary_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
+        let (host, label) = match self.overlay.as_ref() {
+            Some(ActiveOverlay::GitHubAuthDialog {
+                host_input,
+                label_input,
+                ..
+            }) => (
+                host_input.read(cx).text().trim().to_string(),
+                label_input.read(cx).text().trim().to_string(),
+            ),
+            _ => return,
+        };
         let host_eff = if host.is_empty() {
             DEFAULT_GITHUB_HOST.to_string()
         } else {
             host
         };
 
-        self.overlay = Some(ActiveOverlay::GitHubAuthDialog {
-            tab: GitHubAuthTab::QuickSignIn,
-            device_flow: None,
-            busy: true,
-            error: None,
-        });
+        self.update_github_auth_dialog(GitHubAuthTab::QuickSignIn, None, true, None);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -565,12 +602,12 @@ impl CockpitWorkspace {
                     cx.notify();
                 }
                 Err(e) => {
-                    ws.overlay = Some(ActiveOverlay::GitHubAuthDialog {
-                        tab: GitHubAuthTab::QuickSignIn,
-                        device_flow: None,
-                        busy: false,
-                        error: Some(e.user_message_active()),
-                    });
+                    ws.update_github_auth_dialog(
+                        GitHubAuthTab::QuickSignIn,
+                        None,
+                        false,
+                        Some(e.user_message_active()),
+                    );
                     cx.notify();
                 }
             });
@@ -580,19 +617,19 @@ impl CockpitWorkspace {
 
     #[allow(clippy::too_many_lines)]
     fn start_device_flow_login(&mut self, cx: &mut Context<Self>) {
-        let host = self.dialog_primary_input.read(cx).text().trim().to_string();
-        let label = self
-            .dialog_secondary_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
-        let client_id = self
-            .dialog_tertiary_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
+        let (host, label, client_id) = match self.overlay.as_ref() {
+            Some(ActiveOverlay::GitHubAuthDialog {
+                host_input,
+                label_input,
+                token_input,
+                ..
+            }) => (
+                host_input.read(cx).text().trim().to_string(),
+                label_input.read(cx).text().trim().to_string(),
+                token_input.read(cx).text().trim().to_string(),
+            ),
+            _ => return,
+        };
         let host_eff = if host.is_empty() {
             DEFAULT_GITHUB_HOST.to_string()
         } else {
@@ -600,16 +637,16 @@ impl CockpitWorkspace {
         };
         let cid_eff = resolve_oauth_client_id(Some(&client_id));
         if is_placeholder_oauth_client_id(&cid_eff) {
-            self.overlay = Some(ActiveOverlay::GitHubAuthDialog {
-                tab: GitHubAuthTab::DeviceFlow,
-                device_flow: None,
-                busy: false,
-                error: Some(if active_locale() == Locale::Tr {
+            self.update_github_auth_dialog(
+                GitHubAuthTab::DeviceFlow,
+                None,
+                false,
+                Some(if active_locale() == Locale::Tr {
                     "OAuth Device Flow için geçerli bir GitHub OAuth App Client ID girin (Device Flow etkin olmalı) ya da 'Hızlı Giriş (Git / gh)' / 'Personal Access Token (PAT)' sekmesini kullanın.".to_string()
                 } else {
                     "Enter a valid GitHub OAuth App Client ID (with Device Flow enabled), or use the 'Quick Sign-In (Git / gh)' or 'Personal Access Token (PAT)' tab.".to_string()
                 }),
-            });
+            );
             cx.notify();
             return;
         }
@@ -619,12 +656,7 @@ impl CockpitWorkspace {
             }
         });
 
-        self.overlay = Some(ActiveOverlay::GitHubAuthDialog {
-            tab: GitHubAuthTab::DeviceFlow,
-            device_flow: None,
-            busy: true,
-            error: None,
-        });
+        self.update_github_auth_dialog(GitHubAuthTab::DeviceFlow, None, true, None);
         cx.notify();
 
         let host_bg = host_eff.clone();
@@ -657,21 +689,21 @@ impl CockpitWorkspace {
                         },
                     };
                     poll_state = Some(flow.clone());
-                    ws.overlay = Some(ActiveOverlay::GitHubAuthDialog {
-                        tab: GitHubAuthTab::DeviceFlow,
-                        device_flow: Some(flow),
-                        busy: false,
-                        error: None,
-                    });
+                    ws.update_github_auth_dialog(
+                        GitHubAuthTab::DeviceFlow,
+                        Some(flow),
+                        false,
+                        None,
+                    );
                     cx.notify();
                 }
                 Err(e) => {
-                    ws.overlay = Some(ActiveOverlay::GitHubAuthDialog {
-                        tab: GitHubAuthTab::DeviceFlow,
-                        device_flow: None,
-                        busy: false,
-                        error: Some(e.user_message_active()),
-                    });
+                    ws.update_github_auth_dialog(
+                        GitHubAuthTab::DeviceFlow,
+                        None,
+                        false,
+                        Some(e.user_message_active()),
+                    );
                     cx.notify();
                 }
             });
@@ -755,12 +787,12 @@ impl CockpitWorkspace {
                                 cx.notify();
                             }
                             Err(e) => {
-                                ws.overlay = Some(ActiveOverlay::GitHubAuthDialog {
-                                    tab: GitHubAuthTab::DeviceFlow,
-                                    device_flow: Some(flow.clone()),
-                                    busy: false,
-                                    error: Some(e.user_message_active()),
-                                });
+                                ws.update_github_auth_dialog(
+                                    GitHubAuthTab::DeviceFlow,
+                                    Some(flow.clone()),
+                                    false,
+                                    Some(e.user_message_active()),
+                                );
                                 cx.notify();
                             }
                         });
@@ -768,17 +800,17 @@ impl CockpitWorkspace {
                     }
                     Ok(DevicePollOutcome::Expired | DevicePollOutcome::AccessDenied) => {
                         let _ = this.update(cx, |ws, cx| {
-                            ws.overlay = Some(ActiveOverlay::GitHubAuthDialog {
-                                tab: GitHubAuthTab::DeviceFlow,
-                                device_flow: None,
-                                busy: false,
-                                error: Some(if active_locale() == Locale::Tr {
+                            ws.update_github_auth_dialog(
+                                GitHubAuthTab::DeviceFlow,
+                                None,
+                                false,
+                                Some(if active_locale() == Locale::Tr {
                                     "OAuth yetkilendirmesi iptal edildi veya süresi doldu."
                                         .to_string()
                                 } else {
                                     "OAuth authorization expired or was denied.".to_string()
                                 }),
-                            });
+                            );
                             cx.notify();
                         });
                         break;
@@ -789,12 +821,12 @@ impl CockpitWorkspace {
                             continue;
                         }
                         let _ = this.update(cx, |ws, cx| {
-                            ws.overlay = Some(ActiveOverlay::GitHubAuthDialog {
-                                tab: GitHubAuthTab::DeviceFlow,
-                                device_flow: Some(flow.clone()),
-                                busy: false,
-                                error: Some(e.user_message_active()),
-                            });
+                            ws.update_github_auth_dialog(
+                                GitHubAuthTab::DeviceFlow,
+                                Some(flow.clone()),
+                                false,
+                                Some(e.user_message_active()),
+                            );
                             cx.notify();
                         });
                         break;
@@ -806,32 +838,32 @@ impl CockpitWorkspace {
     }
 
     fn submit_pat_login(&mut self, cx: &mut Context<Self>) {
-        let host = self.dialog_primary_input.read(cx).text().trim().to_string();
-        let label = self
-            .dialog_secondary_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
-        let token = self
-            .dialog_tertiary_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
+        let (host, label, token) = match self.overlay.as_ref() {
+            Some(ActiveOverlay::GitHubAuthDialog {
+                host_input,
+                label_input,
+                token_input,
+                ..
+            }) => (
+                host_input.read(cx).text().trim().to_string(),
+                label_input.read(cx).text().trim().to_string(),
+                token_input.read(cx).text().trim().to_string(),
+            ),
+            _ => return,
+        };
         if token.is_empty() {
-            self.overlay = Some(ActiveOverlay::GitHubAuthDialog {
-                tab: GitHubAuthTab::PersonalAccessToken,
-                device_flow: None,
-                busy: false,
-                error: Some(if active_locale() == Locale::Tr {
+            self.update_github_auth_dialog(
+                GitHubAuthTab::PersonalAccessToken,
+                None,
+                false,
+                Some(if active_locale() == Locale::Tr {
                     "Lütfen GitHub Personal Access Token (ghp_... veya github_pat_...) girin."
                         .to_string()
                 } else {
                     "Please enter a GitHub Personal Access Token (ghp_... or github_pat_...)."
                         .to_string()
                 }),
-            });
+            );
             cx.notify();
             return;
         }
@@ -841,12 +873,7 @@ impl CockpitWorkspace {
             host
         };
 
-        self.overlay = Some(ActiveOverlay::GitHubAuthDialog {
-            tab: GitHubAuthTab::PersonalAccessToken,
-            device_flow: None,
-            busy: true,
-            error: None,
-        });
+        self.update_github_auth_dialog(GitHubAuthTab::PersonalAccessToken, None, true, None);
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -863,10 +890,9 @@ impl CockpitWorkspace {
                     let _ = ws.prefs_store.update(|p| {
                         upsert_github_account(&mut p.github_accounts, account);
                     });
-                    ws.dialog_tertiary_input
-                        .update(cx, crate::text_field::TextField::clear);
                     ws.github_error = None;
                     ws.overlay = None;
+                    ws.modal_subscriptions.clear();
                     ws.status_bar.update(cx, |bar, cx| {
                         bar.push_notice(
                             NoticeLevel::Success,
@@ -878,12 +904,12 @@ impl CockpitWorkspace {
                     cx.notify();
                 }
                 Err(e) => {
-                    ws.overlay = Some(ActiveOverlay::GitHubAuthDialog {
-                        tab: GitHubAuthTab::PersonalAccessToken,
-                        device_flow: None,
-                        busy: false,
-                        error: Some(e.user_message_active()),
-                    });
+                    ws.update_github_auth_dialog(
+                        GitHubAuthTab::PersonalAccessToken,
+                        None,
+                        false,
+                        Some(e.user_message_active()),
+                    );
                     cx.notify();
                 }
             });
@@ -938,12 +964,12 @@ impl CockpitWorkspace {
         use_ssh: bool,
         cx: &mut Context<Self>,
     ) {
-        let parent_dir = self
-            .dialog_secondary_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
+        let parent_dir = match self.overlay.as_ref() {
+            Some(ActiveOverlay::CloneFromGitHubDialog {
+                destination_input, ..
+            }) => destination_input.read(cx).text().trim().to_string(),
+            _ => String::new(),
+        };
         let base = if parent_dir.is_empty() {
             std::env::temp_dir()
         } else {
@@ -963,19 +989,19 @@ impl CockpitWorkspace {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
-        let name = self.dialog_primary_input.read(cx).text().trim().to_string();
-        let desc = self
-            .dialog_secondary_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
-        let org = self
-            .dialog_tertiary_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
+        let (name, desc, org) = match self.overlay.as_ref() {
+            Some(ActiveOverlay::PublishGitHubDialog {
+                name_input,
+                description_input,
+                remote_input,
+                ..
+            }) => (
+                name_input.read(cx).text().trim().to_string(),
+                description_input.read(cx).text().trim().to_string(),
+                remote_input.read(cx).text().trim().to_string(),
+            ),
+            _ => return,
+        };
         let host = self
             .active_github_remote
             .as_ref()
@@ -996,11 +1022,17 @@ impl CockpitWorkspace {
             return;
         };
 
-        self.overlay = Some(ActiveOverlay::PublishGitHubDialog {
-            private,
-            use_ssh,
-            busy: true,
-        });
+        if let Some(ActiveOverlay::PublishGitHubDialog {
+            private: ref mut p,
+            use_ssh: ref mut s,
+            busy: ref mut b,
+            ..
+        }) = self.overlay
+        {
+            *p = private;
+            *s = use_ssh;
+            *b = true;
+        }
         cx.notify();
 
         let req = CreateGitHubRepoRequest {
@@ -1135,20 +1167,21 @@ impl CockpitWorkspace {
             self.push_no_github_remote_notice(cx);
             return;
         };
-        let title = self.dialog_primary_input.read(cx).text().trim().to_string();
-        let head = self
-            .dialog_secondary_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
-        let base = self
-            .dialog_tertiary_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
-        let body = self.dialog_body_input.read(cx).text().to_string();
+        let (title, head, base, body) = match self.overlay.as_ref() {
+            Some(ActiveOverlay::CreatePrDialog {
+                title_input,
+                head_input,
+                base_input,
+                body_input,
+                ..
+            }) => (
+                title_input.read(cx).text().trim().to_string(),
+                head_input.read(cx).text().trim().to_string(),
+                base_input.read(cx).text().trim().to_string(),
+                body_input.read(cx).text().to_string(),
+            ),
+            _ => return,
+        };
 
         if open_in_browser_only {
             let url = github_compare_pr_url(&remote, &base, &head, Some(&title), Some(&body));
@@ -1174,7 +1207,15 @@ impl CockpitWorkspace {
             return;
         };
 
-        self.overlay = Some(ActiveOverlay::CreatePrDialog { draft, busy: true });
+        if let Some(ActiveOverlay::CreatePrDialog {
+            draft: ref mut d,
+            busy: ref mut b,
+            ..
+        }) = self.overlay
+        {
+            *d = draft;
+            *b = true;
+        }
         cx.notify();
 
         let req = CreatePullRequestRequest {
@@ -2466,10 +2507,13 @@ impl CockpitWorkspace {
                 device_flow,
                 busy,
                 error,
+                host_input,
+                label_input,
+                token_input,
             } => {
                 let prefs = self.prefs_store.snapshot();
                 let current_host = {
-                    let raw = self.dialog_primary_input.read(cx).text().trim().to_string();
+                    let raw = host_input.read(cx).text().trim().to_string();
                     if raw.is_empty() {
                         DEFAULT_GITHUB_HOST.to_string()
                     } else {
@@ -2600,11 +2644,13 @@ impl CockpitWorkspace {
                     Some(list)
                 };
 
+                let token_for_tabs = token_input.clone();
                 let tab_btn = |id: &'static str,
                                target: GitHubAuthTab,
                                title: &'static str,
                                cx: &mut Context<Self>| {
                     let active = tab == target;
+                    let token_btn = token_for_tabs.clone();
                     div()
                         .id(id)
                         .px(px(9.0))
@@ -2635,11 +2681,10 @@ impl CockpitWorkspace {
                             cx.listener(move |this, _, window, cx| {
                                 match target {
                                     GitHubAuthTab::QuickSignIn => {
-                                        this.dialog_tertiary_input
-                                            .update(cx, crate::text_field::TextField::clear);
+                                        token_btn.update(cx, crate::text_field::TextField::clear);
                                     }
                                     GitHubAuthTab::PersonalAccessToken => {
-                                        this.dialog_tertiary_input.update(cx, |f, cx| {
+                                        token_btn.update(cx, |f, cx| {
                                             f.set_placeholder("ghp_... / github_pat_...", cx);
                                             f.clear(cx);
                                             f.focus(window);
@@ -2652,7 +2697,7 @@ impl CockpitWorkspace {
                                                 .github_oauth_client_id
                                                 .as_deref(),
                                         );
-                                        this.dialog_tertiary_input.update(cx, |f, cx| {
+                                        token_btn.update(cx, |f, cx| {
                                             f.set_placeholder(
                                                 "Ov23li... (GitHub OAuth App Client ID)",
                                                 cx,
@@ -2662,12 +2707,7 @@ impl CockpitWorkspace {
                                         });
                                     }
                                 }
-                                this.overlay = Some(ActiveOverlay::GitHubAuthDialog {
-                                    tab: target,
-                                    device_flow: None,
-                                    busy: false,
-                                    error: None,
-                                });
+                                this.update_github_auth_dialog(target, None, false, None);
                                 cx.notify();
                             }),
                         )
@@ -2744,7 +2784,7 @@ impl CockpitWorkspace {
                                                             "GitHub Host"
                                                         }),
                                                 )
-                                                .child(self.dialog_primary_input.clone()),
+                                                .child(host_input),
                                         )
                                         .child(
                                             div()
@@ -2762,7 +2802,7 @@ impl CockpitWorkspace {
                                                             "Account Label"
                                                         }),
                                                 )
-                                                .child(self.dialog_secondary_input.clone()),
+                                                .child(label_input),
                                         ),
                                 )
                                 // Tab-specific section
@@ -2802,6 +2842,8 @@ impl CockpitWorkspace {
                                 })
                                 .when(tab == GitHubAuthTab::PersonalAccessToken, |el| {
                                     let pat_url_open = pat_url.clone();
+                                    let token_pat_render = token_input.clone();
+                                    let token_pat_paste = token_input.clone();
                                     el.child(
                                         div()
                                             .flex()
@@ -2859,9 +2901,7 @@ impl CockpitWorkspace {
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
-                                                            .child(
-                                                                self.dialog_tertiary_input.clone(),
-                                                            ),
+                                                            .child(token_pat_render),
                                                     )
                                                     .child(
                                                         div()
@@ -2880,7 +2920,7 @@ impl CockpitWorkspace {
                                                             .cursor_pointer()
                                                             .on_mouse_down(
                                                                 MouseButton::Left,
-                                                                cx.listener(|this, _, window, cx| {
+                                                                cx.listener(move |_this, _, window, cx| {
                                                                     if let Some(item) =
                                                                         cx.read_from_clipboard()
                                                                         && let Some(text) =
@@ -2888,7 +2928,7 @@ impl CockpitWorkspace {
                                                                     {
                                                                         let clean =
                                                                             text.trim().to_string();
-                                                                        this.dialog_tertiary_input
+                                                                        token_pat_paste
                                                                             .update(cx, |f, cx| {
                                                                                 f.set_text(
                                                                                     clean, cx,
@@ -2967,7 +3007,7 @@ impl CockpitWorkspace {
                                                             }),
                                                     ),
                                             )
-                                            .child(self.dialog_tertiary_input.clone())
+                                            .child(token_input.clone())
                                             .child(
                                                 div()
                                                     .text_size(px(11.0))
@@ -3171,7 +3211,11 @@ impl CockpitWorkspace {
                         .into_any_element(),
                 )
             }
-            ActiveOverlay::CloneFromGitHubDialog { category, use_ssh } => {
+            ActiveOverlay::CloneFromGitHubDialog {
+                category,
+                use_ssh,
+                destination_input,
+            } => {
                 let query = self.github_repo_search_input.read(cx).text().to_string();
                 let matching: Vec<GitHubRepoInfo> = self
                     .cloneable_github_repos
@@ -3366,12 +3410,15 @@ impl CockpitWorkspace {
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(move |this, _, _, cx| {
-                                                            this.overlay = Some(
+                                                            if let Some(
                                                                 ActiveOverlay::CloneFromGitHubDialog {
-                                                                    category: cat,
-                                                                    use_ssh,
+                                                                    category: ref mut c,
+                                                                    ..
                                                                 },
-                                                            );
+                                                            ) = this.overlay
+                                                            {
+                                                                *c = cat;
+                                                            }
                                                             cx.notify();
                                                         }),
                                                     )
@@ -3394,12 +3441,15 @@ impl CockpitWorkspace {
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _, _, cx| {
-                                                        this.overlay = Some(
+                                                        if let Some(
                                                             ActiveOverlay::CloneFromGitHubDialog {
-                                                                category,
-                                                                use_ssh: !use_ssh,
+                                                                use_ssh: ref mut s,
+                                                                ..
                                                             },
-                                                        );
+                                                        ) = this.overlay
+                                                        {
+                                                            *s = !*s;
+                                                        }
                                                         cx.notify();
                                                     }),
                                                 )
@@ -3407,7 +3457,45 @@ impl CockpitWorkspace {
                                         ),
                                 )
                                 .child(self.github_repo_search_input.clone())
-                                .child(self.dialog_secondary_input.clone())
+                                .child({
+                                    let dest_browse = destination_input.clone();
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(div().flex_1().min_w_0().child(destination_input))
+                                        .child(
+                                            div()
+                                                .id("clone-gh-browse-dest")
+                                                .flex_shrink_0()
+                                                .px(px(9.0))
+                                                .py(px(5.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.card.gpui())
+                                                .border_1()
+                                                .border_color(palette.border.gpui())
+                                                .hover(|s| s.bg(palette.hover.gpui()))
+                                                .text_xs()
+                                                .text_color(palette.text.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |_this, _, _, cx| {
+                                                        Self::pick_native_directory_into(
+                                                            "Select Clone Parent Folder",
+                                                            dest_browse.clone(),
+                                                            None,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(if locale == Locale::Tr {
+                                                    "Gözat…"
+                                                } else {
+                                                    "Browse…"
+                                                }),
+                                        )
+                                })
                                 .child(rows)
                                 .child(div().flex().justify_end().child(cancel_btn(cx))),
                         )
@@ -3418,6 +3506,9 @@ impl CockpitWorkspace {
                 private,
                 use_ssh,
                 busy,
+                name_input,
+                description_input,
+                remote_input,
             } => Some(
                 backdrop(cx)
                     .child(
@@ -3433,9 +3524,9 @@ impl CockpitWorkspace {
                                         "Publish Local Repository to GitHub"
                                     }),
                             )
-                            .child(self.dialog_primary_input.clone())
-                            .child(self.dialog_secondary_input.clone())
-                            .child(self.dialog_tertiary_input.clone())
+                            .child(name_input)
+                            .child(description_input)
+                            .child(remote_input)
                             .child(
                                 div()
                                     .flex()
@@ -3455,12 +3546,15 @@ impl CockpitWorkspace {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
-                                                    this.overlay =
-                                                        Some(ActiveOverlay::PublishGitHubDialog {
-                                                            private: !private,
-                                                            use_ssh,
-                                                            busy,
-                                                        });
+                                                    if let Some(
+                                                        ActiveOverlay::PublishGitHubDialog {
+                                                            private: ref mut p,
+                                                            ..
+                                                        },
+                                                    ) = this.overlay
+                                                    {
+                                                        *p = !*p;
+                                                    }
                                                     cx.notify();
                                                 }),
                                             )
@@ -3486,12 +3580,15 @@ impl CockpitWorkspace {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
-                                                    this.overlay =
-                                                        Some(ActiveOverlay::PublishGitHubDialog {
-                                                            private,
-                                                            use_ssh: !use_ssh,
-                                                            busy,
-                                                        });
+                                                    if let Some(
+                                                        ActiveOverlay::PublishGitHubDialog {
+                                                            use_ssh: ref mut s,
+                                                            ..
+                                                        },
+                                                    ) = this.overlay
+                                                    {
+                                                        *s = !*s;
+                                                    }
                                                     cx.notify();
                                                 }),
                                             )
@@ -3537,7 +3634,14 @@ impl CockpitWorkspace {
                     )
                     .into_any_element(),
             ),
-            ActiveOverlay::CreatePrDialog { draft, busy } => Some(
+            ActiveOverlay::CreatePrDialog {
+                draft,
+                busy,
+                title_input,
+                base_input,
+                head_input,
+                body_input,
+            } => Some(
                 backdrop(cx)
                     .child(
                         card(540.0)
@@ -3552,23 +3656,19 @@ impl CockpitWorkspace {
                                         "Create Pull Request"
                                     }),
                             )
-                            .child(self.dialog_primary_input.clone())
+                            .child(title_input)
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .child(
-                                        div().flex_1().child(self.dialog_secondary_input.clone()),
-                                    )
+                                    .child(div().flex_1().child(head_input))
                                     .child(
                                         div().text_xs().text_color(palette.muted.gpui()).child("→"),
                                     )
-                                    .child(
-                                        div().flex_1().child(self.dialog_tertiary_input.clone()),
-                                    ),
+                                    .child(div().flex_1().child(base_input)),
                             )
-                            .child(self.dialog_body_input.clone())
+                            .child(body_input)
                             .child(
                                 div()
                                     .id("create-pr-draft-toggle")
@@ -3588,10 +3688,13 @@ impl CockpitWorkspace {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
-                                            this.overlay = Some(ActiveOverlay::CreatePrDialog {
-                                                draft: !draft,
-                                                busy,
-                                            });
+                                            if let Some(ActiveOverlay::CreatePrDialog {
+                                                draft: ref mut d,
+                                                ..
+                                            }) = this.overlay
+                                            {
+                                                *d = !*d;
+                                            }
                                             cx.notify();
                                         }),
                                     )

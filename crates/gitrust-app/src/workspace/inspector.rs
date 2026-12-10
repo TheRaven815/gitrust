@@ -113,62 +113,64 @@ impl CockpitWorkspace {
                     ),
             );
 
-        let body = if self.selected_commit_indices.len() >= 2 {
+        let body = if self.history.selected_commit_indices.len() >= 2 {
             let sel_shas: Vec<String> = self
+                .history
                 .selected_commit_indices
                 .iter()
-                .filter_map(|&i| self.commits.get(i).map(|c| c.sha.clone()))
+                .filter_map(|&i| self.history.commits.get(i).map(|c| c.sha.clone()))
                 .collect();
             let count = sel_shas.len();
             let is_tr = active_locale() == gitrust_core::Locale::Tr;
             let mut m_files = div().flex().flex_col().gap(px(2.0)).w_full();
-            let (adds, dels, file_cnt) = if let Some(ref summary) = self.multi_commit_summary {
-                for (i, f) in summary.files.iter().enumerate() {
-                    let fp = f.path.clone();
-                    m_files = m_files.child(
-                        div()
-                            .id(("multi-insp-file", i))
-                            .px(px(5.0))
-                            .py(px(2.5))
-                            .rounded(px(4.0))
-                            .hover(|s| s.bg(palette.hover.gpui()))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(5.0))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.open_multi_commit_file_diff(&fp, cx);
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_family(crate::theme::active_code_font())
-                                    .text_color(palette.text.gpui())
-                                    .truncate()
-                                    .child(f.path.clone()),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(10.5))
-                                    .font_family(crate::theme::active_code_font())
-                                    .text_color(palette.subtle.gpui())
-                                    .child(format!("+{} -{}", f.additions, f.deletions)),
-                            ),
-                    );
-                }
-                (
-                    summary.total_additions,
-                    summary.total_deletions,
-                    summary.files.len(),
-                )
-            } else {
-                (0, 0, 0)
-            };
+            let (adds, dels, file_cnt) =
+                if let Some(ref summary) = self.history.multi_commit_summary {
+                    for (i, f) in summary.files.iter().enumerate() {
+                        let fp = f.path.clone();
+                        m_files = m_files.child(
+                            div()
+                                .id(("multi-insp-file", i))
+                                .px(px(5.0))
+                                .py(px(2.5))
+                                .rounded(px(4.0))
+                                .hover(|s| s.bg(palette.hover.gpui()))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(5.0))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.open_multi_commit_file_diff(&fp, cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(crate::theme::active_code_font())
+                                        .text_color(palette.text.gpui())
+                                        .truncate()
+                                        .child(f.path.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.5))
+                                        .font_family(crate::theme::active_code_font())
+                                        .text_color(palette.subtle.gpui())
+                                        .child(format!("+{} -{}", f.additions, f.deletions)),
+                                ),
+                        );
+                    }
+                    (
+                        summary.total_additions,
+                        summary.total_deletions,
+                        summary.files.len(),
+                    )
+                } else {
+                    (0, 0, 0)
+                };
 
             // Batch cherry-pick replays oldest -> newest; batch revert stays newest -> oldest.
             let sel_shas_for_cmp = sel_shas.clone();
@@ -302,6 +304,7 @@ impl CockpitWorkspace {
             }
 
             let active_parent_idx = self
+                .history
                 .selected_commit_parent_idx
                 .filter(|&i| i < commit.parent_diffs.len());
             let active_parent_sha =
@@ -333,7 +336,7 @@ impl CockpitWorkspace {
                     | FileChangeStatus::TypeChanged => palette.remote.gpui(),
                 };
                 let is_active_file = self.center_tab == CenterTab::CommitDiff
-                    && idx == self.selected_commit_file_idx;
+                    && idx == self.history.selected_commit_file_idx;
                 let file_path = file.path.clone();
                 let file_path_ctx = file.path.clone();
                 let sha_ctx = commit.sha.clone();
@@ -400,6 +403,9 @@ impl CockpitWorkspace {
                                         },
                                         shortcut: None,
                                         danger: false,
+                                        enabled: true,
+                                        subtitle: None,
+                                        checked: None,
                                     },
                                     ContextMenuItem::Action {
                                         id: CommandId::RevertCommitFile {
@@ -414,6 +420,9 @@ impl CockpitWorkspace {
                                         },
                                         shortcut: None,
                                         danger: false,
+                                        enabled: true,
+                                        subtitle: None,
+                                        checked: None,
                                     },
                                     ContextMenuItem::Action {
                                         id: CommandId::GetFileFromRevision {
@@ -428,6 +437,9 @@ impl CockpitWorkspace {
                                         },
                                         shortcut: None,
                                         danger: false,
+                                        enabled: true,
+                                        subtitle: None,
+                                        checked: None,
                                     },
                                     ContextMenuItem::Separator,
                                     ContextMenuItem::Action {
@@ -443,6 +455,9 @@ impl CockpitWorkspace {
                                         },
                                         shortcut: None,
                                         danger: false,
+                                        enabled: true,
+                                        subtitle: None,
+                                        checked: None,
                                     },
                                     ContextMenuItem::Action {
                                         id: CommandId::CompareRevisionFileWithLocal {
@@ -458,6 +473,9 @@ impl CockpitWorkspace {
                                         },
                                         shortcut: None,
                                         danger: false,
+                                        enabled: true,
+                                        subtitle: None,
+                                        checked: None,
                                     },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenRepositoryFileVersion {
@@ -471,6 +489,9 @@ impl CockpitWorkspace {
                                         },
                                         shortcut: None,
                                         danger: false,
+                                        enabled: true,
+                                        subtitle: None,
+                                        checked: None,
                                     },
                                     ContextMenuItem::Action {
                                         id: CommandId::CopyPatchFromCommitFile {
@@ -485,6 +506,9 @@ impl CockpitWorkspace {
                                         },
                                         shortcut: None,
                                         danger: false,
+                                        enabled: true,
+                                        subtitle: None,
+                                        checked: None,
                                     },
                                 ];
                                 if !is_merge_commit {
@@ -502,6 +526,9 @@ impl CockpitWorkspace {
                                         },
                                         shortcut: None,
                                         danger: false,
+                                        enabled: true,
+                                        subtitle: None,
+                                        checked: None,
                                     });
                                     items.push(ContextMenuItem::Action {
                                         id: CommandId::DropCommitFile {
@@ -516,6 +543,9 @@ impl CockpitWorkspace {
                                         },
                                         shortcut: None,
                                         danger: true,
+                                        enabled: true,
+                                        subtitle: None,
+                                        checked: None,
                                     });
                                 }
                                 this.open_context_menu(x, y, items, cx);
@@ -692,8 +722,8 @@ impl CockpitWorkspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.selected_commit_parent_idx = None;
-                                this.selected_commit_file_idx = 0;
+                                this.history.selected_commit_parent_idx = None;
+                                this.history.selected_commit_file_idx = 0;
                                 cx.notify();
                             }),
                         )
@@ -730,8 +760,8 @@ impl CockpitWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.selected_commit_parent_idx = Some(p_idx);
-                                    this.selected_commit_file_idx = 0;
+                                    this.history.selected_commit_parent_idx = Some(p_idx);
+                                    this.history.selected_commit_file_idx = 0;
                                     if this.center_tab == CenterTab::CommitDiff {
                                         this.reload_active_diff(true, cx);
                                     } else {
@@ -1043,8 +1073,7 @@ impl CockpitWorkspace {
                                                     "Push Up to Here...".to_string()
                                                 },
                                                 shortcut: None,
-                                                danger: false,
-                                            },
+                                                danger: false, enabled: true, subtitle: None, checked: None, },
                                             ContextMenuItem::Action {
                                                 id: CommandId::OpenCherryPickDialog(vec![
                                                     sha.clone(),
@@ -1055,8 +1084,7 @@ impl CockpitWorkspace {
                                                     "Cherry-pick Commit...".to_string()
                                                 },
                                                 shortcut: None,
-                                                danger: false,
-                                            },
+                                                danger: false, enabled: true, subtitle: None, checked: None, },
                                             ContextMenuItem::Action {
                                                 id: CommandId::OpenRevertDialog(vec![sha.clone()]),
                                                 label: if is_tr {
@@ -1065,8 +1093,7 @@ impl CockpitWorkspace {
                                                     "Revert Commit...".to_string()
                                                 },
                                                 shortcut: None,
-                                                danger: false,
-                                            },
+                                                danger: false, enabled: true, subtitle: None, checked: None, },
                                             ContextMenuItem::Separator,
                                             ContextMenuItem::Header(if is_tr {
                                                 "GEÇMİŞİ DÜZENLE".to_string()
@@ -1083,8 +1110,7 @@ impl CockpitWorkspace {
                                                     "Interactive Rebase (Rebase -i)...".to_string()
                                                 },
                                                 shortcut: None,
-                                                danger: false,
-                                            },
+                                                danger: false, enabled: true, subtitle: None, checked: None, },
                                             ContextMenuItem::Action {
                                                 id: CommandId::OpenResetDialog(sha),
                                                 label: if is_tr {
@@ -1093,8 +1119,7 @@ impl CockpitWorkspace {
                                                     "Reset Branch to Here...".to_string()
                                                 },
                                                 shortcut: None,
-                                                danger: true,
-                                            },
+                                                danger: true, enabled: true, subtitle: None, checked: None, },
                                         ];
                                         let x: f32 = ev.position.x.into();
                                         let y: f32 = ev.position.y.into();

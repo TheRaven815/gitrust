@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use gitrust_core::GitCommand;
+use gitrust_core::{GitCommand, init_repository};
 
 /// Embedded deterministic offline Git bundle (`main`, `feature/demo`, `v0.1.0`).
 pub(crate) const OFFLINE_DEMO_BUNDLE: &[u8] = include_bytes!("../fixtures/offline_demo.bundle");
@@ -35,6 +35,30 @@ impl Drop for TempTestDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }
+}
+
+/// Initializes a fresh Git repository with deterministic identity on `main`.
+pub(crate) fn init_fresh_repo(dir: &Path) {
+    init_repository(dir, Some("main"), false).expect("init repo");
+    configure_deterministic_identity(dir);
+}
+
+/// Writes `content` to `rel`, stages it, commits with `msg`, and returns the new `HEAD` SHA.
+pub(crate) fn commit_file(dir: &Path, rel: &str, content: &str, msg: &str) -> String {
+    let full = dir.join(rel);
+    if let Some(parent) = full.parent() {
+        std::fs::create_dir_all(parent).expect("parent dir");
+    }
+    std::fs::write(&full, content).expect("write file");
+    GitCommand::in_repo(dir)
+        .args(["add", "--", rel])
+        .run_checked()
+        .expect("git add");
+    GitCommand::in_repo(dir)
+        .args(["commit", "-m", msg])
+        .run_checked()
+        .expect("git commit");
+    git_ok(dir, &["rev-parse", "HEAD"]).trim().to_string()
 }
 
 /// Writes the embedded offline bundle into `root` and clones a working repository from it
@@ -112,7 +136,7 @@ pub(crate) fn configure_deterministic_identity(repo: &Path) {
         .expect("disable gpgsign");
 }
 
-/// Runs a git command inside `repo` and returns trimmed stdout.
+/// Runs a git command inside `repo` and returns stdout.
 pub(crate) fn git_ok(repo: &Path, args: &[&str]) -> String {
     GitCommand::in_repo(repo)
         .args(args)

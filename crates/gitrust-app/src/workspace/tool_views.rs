@@ -1669,7 +1669,7 @@ impl CockpitWorkspace {
 
     pub(crate) fn jump_to_commit_sha(&mut self, sha: &str, cx: &mut Context<Self>) {
         self.center_tab = CenterTab::Log;
-        if let Some(pos) = self.commits.iter().position(|c| c.sha == sha) {
+        if let Some(pos) = self.history.commits.iter().position(|c| c.sha == sha) {
             self.select_commit_row(pos, sha, cx);
         } else {
             self.push_ok_notice(format!("Commit {}", &sha[..sha.len().min(7)]), cx);

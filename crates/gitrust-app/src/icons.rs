@@ -318,4 +318,18 @@ mod tests {
         assert_eq!(folder_icon(false).shape, IconShape::FolderClosed);
         assert_eq!(folder_icon(true).shape, IconShape::FolderOpen);
     }
+
+    #[test]
+    fn theme_colors_and_fallback_generic_file_spec_work() {
+        let rs = icon_for_path("lib.rs");
+        assert_eq!(rs.hex_for_theme(true), rs.color_hex);
+        assert_eq!(rs.hex_for_theme(false), rs.light_color_hex);
+
+        let unknown = icon_for_path("mystery.zzzz");
+        assert_eq!(unknown.badge, "FL");
+        assert_eq!(unknown.shape, IconShape::Document);
+
+        let bin = icon_for_path("module.wasm");
+        assert_eq!(bin.shape, IconShape::Binary);
+    }
 }

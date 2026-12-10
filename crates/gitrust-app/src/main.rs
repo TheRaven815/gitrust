@@ -94,6 +94,7 @@ fn launch_gui() -> gitrust_core::CoreResult<()> {
         .with_assets(gitrust_app::components::ui_icons::EmbeddedSvgAssets)
         .run(move |cx| {
             gitrust_app::keymap::gpui_actions::register_keybindings(cx);
+            gitrust_app::app_menu::install_app_menus(cx, active_locale());
             cx.on_action(|_: &gitrust_app::keymap::gpui_actions::Quit, cx| {
                 cx.quit();
             });

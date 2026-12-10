@@ -261,6 +261,24 @@ pub const COCKPIT_SHORTCUTS: &[ShortcutSpec] = &[
         category_tr: "Erişilebilirlik",
         context: None,
     },
+    ShortcutSpec {
+        id: "open_settings",
+        keystroke: "secondary-,",
+        label_en: "Open Settings",
+        label_tr: "Ayarları Aç",
+        category_en: "Navigation",
+        category_tr: "Gezinme",
+        context: None,
+    },
+    ShortcutSpec {
+        id: "open_shortcuts",
+        keystroke: "secondary-/",
+        label_en: "Keyboard Shortcuts Guide",
+        label_tr: "Klavye Kısayolları Kılavuzu",
+        category_en: "Help",
+        category_tr: "Yardım",
+        context: None,
+    },
 ];
 
 /// Formats a GPUI keystroke specification into a compact platform-appropriate shortcut label.
@@ -349,6 +367,15 @@ pub mod gpui_actions {
             FocusNextZone,
             FocusPrevZone,
             ActivateFocusedZone,
+            OpenAddRepo,
+            OpenInitRepo,
+            OpenCloneRepo,
+            OpenSettings,
+            FetchActive,
+            PullActive,
+            OpenShortcutsDialog,
+            OpenAboutDialog,
+            CheckForUpdates,
             Quit,
         ]
     );
@@ -383,6 +410,8 @@ pub mod gpui_actions {
             KeyBinding::new("shift-tab", FocusPrevZone, Some("CockpitWorkspace")),
             KeyBinding::new("enter", ActivateFocusedZone, Some("CockpitWorkspace")),
             KeyBinding::new("alt-shift-h", ToggleHighContrast, None),
+            KeyBinding::new("secondary-,", OpenSettings, None),
+            KeyBinding::new("secondary-/", OpenShortcutsDialog, None),
             KeyBinding::new("secondary-q", Quit, None),
         ]);
         crate::text_field::register_text_field_keybindings(cx);
@@ -428,12 +457,26 @@ mod tests {
             "f2",
             "left",
             "right",
+            "secondary-,",
+            "secondary-/",
         ];
         for key in required {
             assert!(
                 COCKPIT_SHORTCUTS.iter().any(|s| s.keystroke == key),
                 "missing required shortcut {key}"
             );
+        }
+    }
+
+    #[test]
+    fn all_shortcut_specs_have_non_empty_bilingual_labels_and_categories() {
+        for spec in COCKPIT_SHORTCUTS {
+            assert!(!spec.id.is_empty());
+            assert!(!spec.label(Locale::En).is_empty());
+            assert!(!spec.label(Locale::Tr).is_empty());
+            assert!(!spec.category(Locale::En).is_empty());
+            assert!(!spec.category(Locale::Tr).is_empty());
+            assert!(!spec.display_badge().is_empty());
         }
     }
 }

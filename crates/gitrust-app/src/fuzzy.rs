@@ -199,4 +199,26 @@ mod tests {
     fn rejects_non_subsequence() {
         assert!(fuzzy_match("xyz", "gitrust").is_none());
     }
+
+    #[test]
+    fn exact_match_outscores_prefix_and_shorter_candidate_wins_ties() {
+        let exact = fuzzy_match("main", "main").expect("exact");
+        let prefix = fuzzy_match("main", "main-branch").expect("prefix");
+        let mid = fuzzy_match("main", "feature/main-fix").expect("mid");
+        assert!(exact.score > prefix.score);
+        assert!(prefix.score > mid.score);
+
+        let ranked = rank_fuzzy("app", &["app-service-long", "app"], |s| s);
+        assert_eq!(ranked[0].0, 1);
+    }
+
+    #[test]
+    fn handles_unicode_and_whitespace_only_queries() {
+        let ws = fuzzy_match("   ", "anything").expect("whitespace query matches");
+        assert_eq!(ws.score, 0);
+        assert!(ws.matched_indices.is_empty());
+
+        let tr = fuzzy_match("çğöü", "ÇĞÖÜ-proje").expect("turkish unicode match");
+        assert_eq!(tr.matched_indices.len(), 4);
+    }
 }

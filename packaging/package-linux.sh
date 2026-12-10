@@ -22,8 +22,16 @@ fi
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "[GitRust] Building Linux release binary for ${TARGET}..."
-cargo build --release --target "${TARGET}" -p gitrust-app
+if [[ "${SKIP_VERSION_CHECK:-0}" != "1" ]]; then
+  CARGO_VER="$(awk '/^\[workspace\.package\]/{in_sec=1; next} /^\[/{in_sec=0} in_sec && /^version[[:space:]]*=/{gsub(/.*=[[:space:]]*"|".*/, ""); print; exit}' Cargo.toml)"
+  if [[ -n "${CARGO_VER}" && "${CLEAN_VERSION}" != "${CARGO_VER}" ]]; then
+    echo "[GitRust] Error: Version (${CLEAN_VERSION}) does not match Cargo.toml (${CARGO_VER}). Set SKIP_VERSION_CHECK=1 to override." >&2
+    exit 1
+  fi
+fi
+
+echo "[GitRust] Building Linux release binary for ${TARGET} (--locked)..."
+cargo build --locked --release --target "${TARGET}" -p gitrust-app
 
 BIN_PATH="${ROOT_DIR}/target/${TARGET}/release/gitrust-app"
 mkdir -p "${OUT_DIR}"

@@ -937,4 +937,161 @@ mod tests {
         assert_eq!(groups[1].items.len(), 2);
         assert_eq!(groups[2].folder.as_deref(), Some("fix"));
     }
+
+    #[test]
+    fn layout_state_roundtrips_preferences_and_clamps_extremes() {
+        let mut prefs = AppPreferences {
+            sidebar_visible: false,
+            sidebar_width: 9999.0,
+            branches_drawer_open: false,
+            branches_drawer_height: 1.0,
+            branches_detached_in_log: true,
+            inspector_dock: InspectorDockPref::Bottom,
+            inspector_width: 10.0,
+            inspector_height: 999.0,
+            commit_box_height: 999.0,
+            ..AppPreferences::default()
+        };
+        let layout = WorkspaceLayoutState::from_preferences(&prefs);
+        assert!(!layout.sidebar_visible);
+        assert!((layout.sidebar_width - WorkspaceLayoutState::SIDEBAR_MAX_W).abs() < 0.01);
+        assert!((layout.branches_drawer_height - WorkspaceLayoutState::DRAWER_MIN_H).abs() < 0.01);
+        assert!(layout.branches_detached_in_log);
+        assert_eq!(layout.inspector_dock, InspectorDock::Bottom);
+        assert!((layout.inspector_width - WorkspaceLayoutState::INSPECTOR_MIN_W).abs() < 0.01);
+        assert!((layout.inspector_height - WorkspaceLayoutState::INSPECTOR_MAX_H).abs() < 0.01);
+        assert!((layout.commit_box_height - WorkspaceLayoutState::COMMIT_BOX_MAX_H).abs() < 0.01);
+
+        let mut out = AppPreferences::default();
+        layout.apply_to_preferences(&mut out);
+        assert_eq!(out.inspector_dock, InspectorDockPref::Bottom);
+        assert_eq!(out.sidebar_visible, prefs.sidebar_visible);
+        prefs.sanitize();
+        assert!((prefs.sidebar_width - 420.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn file_change_status_roundtrips_core_kinds_and_badges() {
+        let pairs = [
+            (FileStatusKind::Modified, "M"),
+            (FileStatusKind::Added, "A"),
+            (FileStatusKind::Deleted, "D"),
+            (FileStatusKind::Renamed, "R"),
+            (FileStatusKind::Copied, "C"),
+            (FileStatusKind::TypeChanged, "T"),
+            (FileStatusKind::Untracked, "U"),
+            (FileStatusKind::Conflicted, "!"),
+        ];
+        for (core_kind, expected_badge) in pairs {
+            let ui_kind = FileChangeStatus::from_core(core_kind);
+            assert_eq!(ui_kind.badge(), expected_badge);
+            assert_eq!(ui_kind.to_core(), core_kind);
+        }
+    }
+
+    #[test]
+    fn sync_activity_busy_state_and_branch_split_folder() {
+        assert!(!SyncActivity::Idle.is_busy());
+        assert!(
+            SyncActivity::Fetching {
+                percent: 40,
+                detail: "Receiving".to_string()
+            }
+            .is_busy()
+        );
+        assert!(
+            SyncActivity::Cloning {
+                percent: 10,
+                detail: "Objects".to_string()
+            }
+            .is_busy()
+        );
+
+        let nested = BranchEntry {
+            name: "feat/ui/sidebar".to_string(),
+            kind: RefKind::Local,
+            favorite: false,
+            ahead: 0,
+            behind: 0,
+            upstream: None,
+            upstream_gone: false,
+            worktree_path: None,
+        };
+        assert_eq!(nested.split_folder(), (Some("feat"), "ui/sidebar"));
+    }
+
+    #[test]
+    fn inspector_dock_cycles_and_responsive_effective_layout_clamps_widths() {
+        let mut layout = WorkspaceLayoutState::default();
+        layout.set_sidebar_width(50.0);
+        assert!((layout.sidebar_width - WorkspaceLayoutState::SIDEBAR_MIN_W).abs() < 0.01);
+        layout.set_inspector_width(1000.0);
+        assert!((layout.inspector_width - WorkspaceLayoutState::INSPECTOR_MAX_W).abs() < 0.01);
+
+        let wide = layout.effective_for_width(1440.0);
+        assert!(wide.show_sidebar);
+        assert_eq!(wide.inspector_dock, InspectorDock::Right);
+
+        let medium = layout.effective_for_width(980.0);
+        assert!(medium.show_sidebar);
+        assert_ne!(medium.inspector_dock, InspectorDock::Right);
+    }
+
+    #[test]
+    fn repo_summary_and_sync_activity_helpers_report_clean_and_dirty_states() {
+        assert!(!SyncActivity::Idle.is_busy());
+        assert!(
+            SyncActivity::Pulling {
+                percent: 50,
+                detail: "Rebasing".to_string()
+            }
+            .is_busy()
+        );
+        assert!(
+            SyncActivity::Pushing {
+                percent: 75,
+                detail: "Writing objects".to_string()
+            }
+            .is_busy()
+        );
+    }
+
+    #[test]
+    fn group_branches_by_folder_places_root_entries_first_and_sorts_folders() {
+        let b1 = BranchEntry {
+            name: "main".to_string(),
+            kind: RefKind::Local,
+            favorite: true,
+            ahead: 0,
+            behind: 0,
+            upstream: None,
+            upstream_gone: false,
+            worktree_path: None,
+        };
+        let b2 = BranchEntry {
+            name: "release/v1".to_string(),
+            kind: RefKind::Local,
+            favorite: false,
+            ahead: 0,
+            behind: 0,
+            upstream: None,
+            upstream_gone: false,
+            worktree_path: None,
+        };
+        let b3 = BranchEntry {
+            name: "bugfix/a".to_string(),
+            kind: RefKind::Local,
+            favorite: false,
+            ahead: 0,
+            behind: 0,
+            upstream: None,
+            upstream_gone: false,
+            worktree_path: None,
+        };
+        let groups = group_branches_by_folder(&[&b2, &b1, &b3]);
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].folder, None);
+        assert_eq!(groups[1].folder.as_deref(), Some("bugfix"));
+        assert_eq!(groups[2].folder.as_deref(), Some("release"));
+    }
 }

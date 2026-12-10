@@ -57,7 +57,7 @@ impl CockpitWorkspace {
     /// Returns the filesystem path of the active real Git repository (or active linked worktree
     /// context override when switched into a linked worktree via the Worktrees tab).
     pub(crate) fn active_real_repo_path(&self) -> Option<PathBuf> {
-        if let Some((_, ref wt_path)) = self.active_worktree_override {
+        if let Some((_, ref wt_path)) = self.worktrees.active_override {
             return (gitrust_core::wsl::is_wsl_repository_path(wt_path) || wt_path.exists())
                 .then(|| wt_path.clone());
         }
@@ -76,9 +76,9 @@ impl CockpitWorkspace {
             let draft = CommitDraft {
                 summary: self.commit_summary_input.read(cx).text().to_string(),
                 description: self.commit_body_input.read(cx).text().to_string(),
-                amend: self.commit_amend,
-                signoff: self.commit_signoff,
-                no_verify: self.commit_no_verify,
+                amend: self.changes.commit_amend,
+                signoff: self.changes.commit_signoff,
+                no_verify: self.changes.commit_no_verify,
             };
             self.draft_store.set(wt_id, draft);
         }
@@ -95,9 +95,9 @@ impl CockpitWorkspace {
             .update(cx, |f, cx| f.set_text(draft.summary, cx));
         self.commit_body_input
             .update(cx, |f, cx| f.set_text(draft.description, cx));
-        self.commit_amend = draft.amend;
-        self.commit_signoff = draft.signoff;
-        self.commit_no_verify = draft.no_verify;
+        self.changes.commit_amend = draft.amend;
+        self.changes.commit_signoff = draft.signoff;
+        self.changes.commit_no_verify = draft.no_verify;
     }
 
     /// Reloads the registered repository list from SQLite and audits on-disk path health.
@@ -114,15 +114,15 @@ impl CockpitWorkspace {
             if self.repos.is_empty() {
                 self.active_repo_idx = 0;
                 self.branches.clear();
-                self.commits.clear();
-                self.working_files.clear();
-                self.status_entries.clear();
-                self.real_worktrees.clear();
+                self.history.commits.clear();
+                self.changes.working_files.clear();
+                self.changes.status_entries.clear();
+                self.worktrees.items.clear();
                 self.real_stashes.clear();
                 self.active_working_diff = None;
                 self.active_commit_diff = None;
                 self.active_diff_highlight = None;
-                self.log_list_state.selected_index = None;
+                self.history.log_list_state.selected_index = None;
                 self.status_bar
                     .update(cx, |bar, cx| bar.set_worktree_path("", cx));
                 cx.notify();
@@ -175,14 +175,14 @@ impl CockpitWorkspace {
 
         self.ensure_file_watcher(&repo_path);
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
-        self.worktree_metrics_cancel.cancel();
-        self.worktree_metrics_cancel = CancellationToken::new();
-        let worktree_metrics_cancel = self.worktree_metrics_cancel.clone();
+        self.worktrees.metrics_cancel.cancel();
+        self.worktrees.metrics_cancel = CancellationToken::new();
+        let worktree_metrics_cancel = self.worktrees.metrics_cancel.clone();
         self.refresh_in_flight = true;
         self.refresh_pending = false;
         let generation = self.refresh_generation;
-        let search_raw = self.history_search_input.read(cx).text().to_string();
-        let history_scope = self.history_scope.clone();
+        let search_raw = self.history.search_input.read(cx).text().to_string();
+        let history_scope = self.history.scope.clone();
         let locale = active_locale();
         let persisted_favs: BTreeSet<String> = self
             .active_repo()
@@ -273,23 +273,32 @@ impl CockpitWorkspace {
 
                     match status_res {
                         Ok(status) => {
-                            let prev_paths: BTreeSet<String> =
-                                ws.status_entries.iter().map(|e| e.path.clone()).collect();
-                            if ws.status_entries.is_empty() && ws.unified_selection.is_empty() {
-                                ws.unified_selection =
+                            let prev_paths: BTreeSet<String> = ws
+                                .changes
+                                .status_entries
+                                .iter()
+                                .map(|e| e.path.clone())
+                                .collect();
+                            if ws.changes.status_entries.is_empty()
+                                && ws.changes.unified_selection.is_empty()
+                            {
+                                ws.changes.unified_selection =
                                     UnifiedSelection::select_all_from(&status.entries);
                             } else {
-                                ws.unified_selection.reconcile(&status.entries, &prev_paths);
+                                ws.changes
+                                    .unified_selection
+                                    .reconcile(&status.entries, &prev_paths);
                             }
 
-                            ws.working_files = status
+                            ws.changes.working_files = status
                                 .entries
                                 .iter()
                                 .map(ChangedFileEntry::from_status_entry)
                                 .collect();
-                            ws.status_entries = status.entries;
+                            ws.changes.status_entries = status.entries;
                             if !ws.project_dirs.is_empty() {
                                 ws.project_status = ws
+                                    .changes
                                     .status_entries
                                     .iter()
                                     .map(|entry| (entry.path.clone(), entry.primary_status()))
@@ -306,11 +315,11 @@ impl CockpitWorkspace {
                                 repo.upstream.clone_from(&status.upstream);
                                 repo.ahead = status.counts.ahead;
                                 repo.behind = status.counts.behind;
-                                repo.dirty_count = ws.working_files.len();
+                                repo.dirty_count = ws.changes.working_files.len();
                             }
 
-                            if ws.selected_change_idx >= ws.working_files.len() {
-                                ws.selected_change_idx = 0;
+                            if ws.changes.selected_change_idx >= ws.changes.working_files.len() {
+                                ws.changes.selected_change_idx = 0;
                             }
                         }
                         Err(err) => {
@@ -402,20 +411,24 @@ impl CockpitWorkspace {
                                     })
                                     .collect();
                             }
-                            ws.commits = mapped;
-                            ws.commit_records = page.commits;
-                            ws.log_list_state.selected_index =
-                                if ws.commits.is_empty() { None } else { Some(0) };
-                            ws.history_has_more = page.has_more;
-                            ws.history_next_skip = page.next_skip;
+                            ws.history.commits = mapped;
+                            ws.history.commit_records = page.commits;
+                            ws.history.log_list_state.selected_index =
+                                if ws.history.commits.is_empty() {
+                                    None
+                                } else {
+                                    Some(0)
+                                };
+                            ws.history.has_more = page.has_more;
+                            ws.history.next_skip = page.next_skip;
                         }
                         Err(err) => {
                             first_error.get_or_insert(err);
-                            ws.commits.clear();
-                            ws.commit_records.clear();
-                            ws.log_list_state.selected_index = None;
-                            ws.history_has_more = false;
-                            ws.history_next_skip = 0;
+                            ws.history.commits.clear();
+                            ws.history.commit_records.clear();
+                            ws.history.log_list_state.selected_index = None;
+                            ws.history.has_more = false;
+                            ws.history.next_skip = 0;
                         }
                     }
 
@@ -426,8 +439,8 @@ impl CockpitWorkspace {
                     if !ws.initial_repo_loaded {
                         ws.initial_repo_loaded = true;
                         let _ = ws.focus_guard.check_on_focus(&repo_path);
-                        if ws.commits.is_empty() && !ws.working_files.is_empty() {
-                            ws.sidebar_tab = crate::workspace::model::SidebarTab::Changes;
+                        if ws.history.commits.is_empty() && !ws.changes.working_files.is_empty() {
+                            ws.sidebar.tab = crate::workspace::model::SidebarTab::Changes;
                             ws.center_tab = CenterTab::Changes;
                         }
                     }
@@ -460,7 +473,7 @@ impl CockpitWorkspace {
                     return;
                 }
                 let (stashes, repo_snap) = extra_snapshot;
-                ws.real_worktrees = repo_snap
+                ws.worktrees.items = repo_snap
                     .detailed_worktrees
                     .iter()
                     .map(|worktree| WorktreeItem {
@@ -592,14 +605,14 @@ impl CockpitWorkspace {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
-        let search_raw = self.history_search_input.read(cx).text().to_string();
+        let search_raw = self.history.search_input.read(cx).text().to_string();
         let mut query = HistoryQuery::parse_search_bar(&search_raw);
-        query.scope = self.history_scope.clone();
+        query.scope = self.history.scope.clone();
         query.limit = DEFAULT_HISTORY_PAGE_SIZE;
-        query.skip = if append { self.history_next_skip } else { 0 };
+        query.skip = if append { self.history.next_skip } else { 0 };
 
-        self.history_load_seq = self.history_load_seq.wrapping_add(1);
-        let seq = self.history_load_seq;
+        self.history.load_seq = self.history.load_seq.wrapping_add(1);
+        let seq = self.history.load_seq;
         let repo_for_bg = repo_path.clone();
 
         cx.spawn(async move |this, cx| {
@@ -619,7 +632,7 @@ impl CockpitWorkspace {
                 .await;
 
             let _ = this.update(cx, |ws, cx| {
-                if ws.history_load_seq != seq
+                if ws.history.load_seq != seq
                     || ws.active_real_repo_path().as_deref() != Some(repo_path.as_path())
                 {
                     return;
@@ -661,11 +674,13 @@ impl CockpitWorkspace {
                         }
 
                         if append {
-                            let existing_len = ws.commits.len();
-                            ws.commit_records.extend(page.commits);
-                            let full_graph = gitrust_core::compute_commit_graph(&ws.commit_records);
+                            let existing_len = ws.history.commits.len();
+                            ws.history.commit_records.extend(page.commits);
+                            let full_graph =
+                                gitrust_core::compute_commit_graph(&ws.history.commit_records);
                             // Rebind existing commits to their continuous graph rows across the page seam.
                             for (commit, graph) in ws
+                                .history
                                 .commits
                                 .iter_mut()
                                 .zip(full_graph.iter().take(existing_len))
@@ -673,27 +688,28 @@ impl CockpitWorkspace {
                                 commit.lane = graph.lane;
                                 commit.graph = Some(graph.clone());
                             }
-                            let appended: Vec<CommitEntry> = ws.commit_records[existing_len..]
+                            let appended: Vec<CommitEntry> = ws.history.commit_records
+                                [existing_len..]
                                 .iter()
                                 .zip(full_graph.into_iter().skip(existing_len))
                                 .map(|(rec, graph)| CommitEntry::from_core(rec, graph, locale))
                                 .collect();
-                            ws.commits.extend(appended);
+                            ws.history.commits.extend(appended);
                         } else {
-                            ws.commit_records = page.commits;
-                            ws.commits = mapped;
-                            ws.log_list_state.selected_index =
-                                (!ws.commits.is_empty()).then_some(0);
+                            ws.history.commit_records = page.commits;
+                            ws.history.commits = mapped;
+                            ws.history.log_list_state.selected_index =
+                                (!ws.history.commits.is_empty()).then_some(0);
                         }
-                        ws.history_has_more = page.has_more;
-                        ws.history_next_skip = page.next_skip;
+                        ws.history.has_more = page.has_more;
+                        ws.history.next_skip = page.next_skip;
                     }
                     Err(_) if !append => {
-                        ws.commits.clear();
-                        ws.commit_records.clear();
-                        ws.log_list_state.selected_index = None;
-                        ws.history_has_more = false;
-                        ws.history_next_skip = 0;
+                        ws.history.commits.clear();
+                        ws.history.commit_records.clear();
+                        ws.history.log_list_state.selected_index = None;
+                        ws.history.has_more = false;
+                        ws.history.next_skip = 0;
                     }
                     Err(_) => {}
                 }
@@ -704,9 +720,11 @@ impl CockpitWorkspace {
     }
 
     pub(crate) fn select_commit_row(&mut self, idx: usize, sha: &str, cx: &mut Context<Self>) {
-        self.log_list_state.select(idx, self.commits.len());
-        self.selected_commit_file_idx = 0;
-        self.selected_commit_parent_idx = None;
+        self.history
+            .log_list_state
+            .select(idx, self.history.commits.len());
+        self.history.selected_commit_file_idx = 0;
+        self.history.selected_commit_parent_idx = None;
         self.load_commit_detail_into_slot(idx, sha, cx);
         cx.notify();
     }
@@ -715,8 +733,8 @@ impl CockpitWorkspace {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
-        self.commit_detail_seq = self.commit_detail_seq.wrapping_add(1);
-        let seq = self.commit_detail_seq;
+        self.history.detail_seq = self.history.detail_seq.wrapping_add(1);
+        let seq = self.history.detail_seq;
         let sha_owned = sha.to_string();
         let repo_for_bg = repo_path.clone();
 
@@ -726,13 +744,13 @@ impl CockpitWorkspace {
                 .spawn(async move { load_commit_detail(&repo_for_bg, &sha_owned).ok() })
                 .await;
             let _ = this.update(cx, |ws, cx| {
-                if ws.commit_detail_seq != seq
+                if ws.history.detail_seq != seq
                     || ws.active_real_repo_path().as_deref() != Some(repo_path.as_path())
                 {
                     return;
                 }
                 if let Some(detail) = detail_opt
-                    && let Some(commit) = ws.commits.get_mut(idx)
+                    && let Some(commit) = ws.history.commits.get_mut(idx)
                     && commit.sha == detail.sha
                 {
                     commit.body = detail.body;
@@ -769,7 +787,7 @@ impl CockpitWorkspace {
         _focus_full_tab: bool,
         cx: &mut Context<Self>,
     ) {
-        self.selected_commit_file_idx = file_idx;
+        self.history.selected_commit_file_idx = file_idx;
         self.center_tab = CenterTab::CommitDiff;
         self.reload_active_diff(true, cx);
     }
@@ -779,9 +797,9 @@ impl CockpitWorkspace {
         if len == 0 {
             return;
         }
-        let next =
-            (self.selected_commit_file_idx as isize + delta).clamp(0, (len - 1) as isize) as usize;
-        self.selected_commit_file_idx = next;
+        let next = (self.history.selected_commit_file_idx as isize + delta)
+            .clamp(0, (len - 1) as isize) as usize;
+        self.history.selected_commit_file_idx = next;
         self.reload_active_diff(true, cx);
     }
 
@@ -797,10 +815,10 @@ impl CockpitWorkspace {
         staged_override: Option<bool>,
         cx: &mut Context<Self>,
     ) {
-        self.selected_change_idx = idx;
-        self.selected_hunks.clear();
+        self.changes.selected_change_idx = idx;
+        self.changes.selected_hunks.clear();
         self.center_tab = CenterTab::Changes;
-        if let Some(file) = self.working_files.get(idx) {
+        if let Some(file) = self.changes.working_files.get(idx) {
             self.viewing_staged_diff = match staged_override {
                 Some(true) if file.staged => true,
                 Some(false) if file.unstaged => false,
@@ -827,7 +845,7 @@ impl CockpitWorkspace {
         ) else {
             return;
         };
-        let hunk_indices: Vec<usize> = self.selected_hunks.iter().copied().collect();
+        let hunk_indices: Vec<usize> = self.changes.selected_hunks.iter().copied().collect();
         if hunk_indices.is_empty() {
             return;
         }
@@ -853,7 +871,7 @@ impl CockpitWorkspace {
             },
             |ws, res, cx| {
                 if res.is_ok() {
-                    ws.selected_hunks.clear();
+                    ws.changes.selected_hunks.clear();
                 }
                 ws.report_core_result(res, None, cx);
                 ws.refresh_active_repo(cx);
@@ -878,6 +896,7 @@ impl CockpitWorkspace {
                 return;
             };
             let parent_idx = self
+                .history
                 .selected_commit_parent_idx
                 .filter(|&i| i < commit.parent_diffs.len());
             let (parent_sha, files_slice) = match parent_idx {
@@ -887,14 +906,19 @@ impl CockpitWorkspace {
                 ),
                 None => (None, commit.changed_files.as_slice()),
             };
-            let Some(file) = files_slice.get(self.selected_commit_file_idx) else {
+            let Some(file) = files_slice.get(self.history.selected_commit_file_idx) else {
                 return;
             };
             let sha = commit.sha;
             let path = file.path.clone();
             Ok((sha, parent_sha, path))
         } else {
-            let Some(file) = self.working_files.get(self.selected_change_idx).cloned() else {
+            let Some(file) = self
+                .changes
+                .working_files
+                .get(self.changes.selected_change_idx)
+                .cloned()
+            else {
                 self.active_working_diff = None;
                 self.active_diff_highlight = None;
                 cx.notify();
@@ -998,9 +1022,9 @@ impl CockpitWorkspace {
     /// Toggles a file checkbox in Unified View (pure UI state, never jumps!) or Classic View
     /// (stages/unstages directly in `.git/index`).
     pub(crate) fn toggle_file_check(&mut self, path: &str, cx: &mut Context<Self>) {
-        match self.staging_mode {
+        match self.changes.staging_mode {
             StagingMode::Unified => {
-                self.unified_selection.toggle_file(path);
+                self.changes.unified_selection.toggle_file(path);
                 cx.notify();
             }
             StagingMode::Classic => {
@@ -1008,6 +1032,7 @@ impl CockpitWorkspace {
                     return;
                 };
                 let is_fully_staged = self
+                    .changes
                     .working_files
                     .iter()
                     .find(|f| f.path == path)
@@ -1024,10 +1049,11 @@ impl CockpitWorkspace {
     }
 
     pub(crate) fn toggle_directory_check(&mut self, dir_prefix: &str, cx: &mut Context<Self>) {
-        match self.staging_mode {
+        match self.changes.staging_mode {
             StagingMode::Unified => {
-                self.unified_selection
-                    .toggle_directory(dir_prefix, &self.status_entries);
+                self.changes
+                    .unified_selection
+                    .toggle_directory(dir_prefix, &self.changes.status_entries);
                 cx.notify();
             }
             StagingMode::Classic => {
@@ -1036,6 +1062,7 @@ impl CockpitWorkspace {
                 };
                 let prefix = format!("{dir_prefix}/");
                 let matching: Vec<_> = self
+                    .changes
                     .status_entries
                     .iter()
                     .filter(|e| e.path.starts_with(&prefix))
@@ -1277,14 +1304,15 @@ impl CockpitWorkspace {
         } else {
             vec![co_author]
         };
-        let scope = scope_override.unwrap_or_else(|| match self.staging_mode {
+        let scope = scope_override.unwrap_or_else(|| match self.changes.staging_mode {
             StagingMode::Classic => CommitScope::AllStaged,
             StagingMode::Unified => {
-                let selected = self.unified_selection.selected_paths();
+                let selected = self.changes.unified_selection.selected_paths();
                 let mut include_full = Vec::new();
                 let mut include_staged_only = Vec::new();
                 for path in selected {
                     let is_partial = self
+                        .changes
                         .status_entries
                         .iter()
                         .find(|e| e.path == path)
@@ -1304,9 +1332,9 @@ impl CockpitWorkspace {
         CommitRequest {
             summary,
             description,
-            amend: self.commit_amend,
-            signoff: self.commit_signoff,
-            no_verify: self.commit_no_verify,
+            amend: self.changes.commit_amend,
+            signoff: self.changes.commit_signoff,
+            no_verify: self.changes.commit_no_verify,
             co_authors,
             unified_selected_paths: None,
             scope: Some(scope),
@@ -1355,7 +1383,7 @@ impl CockpitWorkspace {
             return;
         };
 
-        if self.confirm_before_commit {
+        if self.changes.confirm_before_commit {
             let req_for_bg = req.clone();
             cx.spawn(async move |this, cx| {
                 let res = cx
@@ -1405,8 +1433,8 @@ impl CockpitWorkspace {
                         .update(cx, crate::text_field::TextField::clear);
                     ws.commit_body_input
                         .update(cx, crate::text_field::TextField::clear);
-                    ws.commit_amend = false;
-                    ws.selected_hunks.clear();
+                    ws.changes.commit_amend = false;
+                    ws.changes.selected_hunks.clear();
                     if let Some(wt_id) = ws.active_repo().and_then(|r| r.worktree_id) {
                         ws.draft_store.clear(wt_id);
                     }
@@ -1863,7 +1891,7 @@ impl CockpitWorkspace {
 
         // Clicking a tag never detaches HEAD; jump to the tagged commit in History if visible.
         if entry_kind == Some(RefKind::Tag) {
-            if let Some((idx, sha)) = self.commits.iter().enumerate().find_map(|(i, c)| {
+            if let Some((idx, sha)) = self.history.commits.iter().enumerate().find_map(|(i, c)| {
                 let has_tag = c
                     .refs
                     .iter()
@@ -1973,12 +2001,17 @@ impl CockpitWorkspace {
             return;
         };
 
-        if strategy == CheckoutDirtyStrategy::FailIfDirty && !self.working_files.is_empty() {
+        if strategy == CheckoutDirtyStrategy::FailIfDirty && !self.changes.working_files.is_empty()
+        {
+            let primary_input = Self::new_modal_input("", "", false, cx);
+            let secondary_input = Self::new_modal_input("", "", false, cx);
             self.overlay = Some(ActiveOverlay::BranchDialog {
                 mode: BranchDialogMode::DirtyCheckout {
                     target_branch: target_local_branch,
-                    dirty_count: self.working_files.len(),
+                    dirty_count: self.changes.working_files.len(),
                 },
+                primary_input,
+                secondary_input,
             });
             cx.notify();
             return;
@@ -1989,6 +2022,7 @@ impl CockpitWorkspace {
         self.refresh_active_repo(cx);
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn open_repo_dialog(
         &mut self,
         mode: RepoDialogMode,
@@ -2034,32 +2068,158 @@ impl CockpitWorkspace {
                 "",
             ),
         };
-        self.dialog_primary_input.update(cx, |f, cx| {
-            f.set_placeholder(p1, cx);
-            f.clear(cx);
+        let primary_input = Self::new_modal_input(p1, "", false, cx);
+        let initial_dest = if matches!(mode, RepoDialogMode::CloneUrl) {
+            self.active_repo()
+                .and_then(|r| PathBuf::from(&r.path).parent().map(PathBuf::from))
+                .or_else(|| std::env::current_dir().ok())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let secondary_input = Self::new_modal_input(p2, initial_dest, false, cx);
+        primary_input.update(cx, |f, cx| {
             f.focus(window);
+            cx.notify();
         });
-        self.dialog_secondary_input.update(cx, |f, cx| {
-            f.set_placeholder(p2, cx);
-            f.clear(cx);
+
+        self.modal_subscriptions.clear();
+        if matches!(mode, RepoDialogMode::CloneUrl) {
+            let dest_for_url = secondary_input.clone();
+            let sub_url = cx.subscribe(&primary_input, move |this, _, event, cx| {
+                if let crate::text_field::TextFieldEvent::Changed(url) = event {
+                    let (prev_inferred, dest_edited) = match this.overlay.as_ref() {
+                        Some(ActiveOverlay::RepoDialog {
+                            mode: RepoDialogMode::CloneUrl,
+                            auto_inferred_dir,
+                            dest_edited,
+                            ..
+                        }) => (auto_inferred_dir.clone(), *dest_edited),
+                        _ => return,
+                    };
+                    if dest_edited {
+                        return;
+                    }
+                    let inferred = gitrust_core::infer_repo_dir_name(url);
+                    let current_dest = dest_for_url.read(cx).text().trim().to_string();
+                    let base_dir = if current_dest.is_empty() {
+                        this.active_repo()
+                            .and_then(|r| PathBuf::from(&r.path).parent().map(PathBuf::from))
+                            .or_else(|| std::env::current_dir().ok())
+                    } else {
+                        let p = PathBuf::from(&current_dest);
+                        if prev_inferred.as_deref().is_some_and(|prev| {
+                            p.file_name().is_some_and(|leaf| {
+                                leaf.to_string_lossy().eq_ignore_ascii_case(prev)
+                            })
+                        }) {
+                            p.parent().map(PathBuf::from)
+                        } else {
+                            Some(p)
+                        }
+                    };
+                    if let (Some(base), Some(name)) = (base_dir, inferred) {
+                        let next_path = base.join(&name).to_string_lossy().into_owned();
+                        if let Some(ActiveOverlay::RepoDialog {
+                            ref mut auto_inferred_dir,
+                            ..
+                        }) = this.overlay
+                        {
+                            *auto_inferred_dir = Some(name);
+                        }
+                        dest_for_url.update(cx, |f, cx| f.set_text(next_path, cx));
+                    }
+                }
+            });
+            let sub_dest = cx.subscribe(&secondary_input, |this, _, event, _| {
+                if matches!(event, crate::text_field::TextFieldEvent::Changed(_))
+                    && let Some(ActiveOverlay::RepoDialog {
+                        mode: RepoDialogMode::CloneUrl,
+                        ref mut dest_edited,
+                        ..
+                    }) = this.overlay
+                {
+                    *dest_edited = true;
+                }
+            });
+            self.modal_subscriptions.push(sub_url);
+            self.modal_subscriptions.push(sub_dest);
+        }
+
+        self.overlay = Some(ActiveOverlay::RepoDialog {
+            mode,
+            primary_input,
+            secondary_input,
+            auto_inferred_dir: None,
+            dest_edited: false,
         });
-        self.overlay = Some(ActiveOverlay::RepoDialog { mode });
         cx.notify();
+    }
+
+    /// Launches the native OS directory picker (`cx.prompt_for_paths`) and populates `target_input`.
+    /// When `clone_url_input` is provided, resolves the picked parent folder via
+    /// [`gitrust_core::resolve_picked_clone_destination`].
+    pub(crate) fn pick_native_directory_into(
+        prompt: &'static str,
+        target_input: gpui::Entity<crate::text_field::TextField>,
+        clone_url_input: Option<gpui::Entity<crate::text_field::TextField>>,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(picked) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |ws, cx| {
+                let final_path = if let Some(ref url_field) = clone_url_input {
+                    let url = url_field.read(cx).text().to_string();
+                    gitrust_core::resolve_picked_clone_destination(&picked, &url)
+                } else {
+                    picked
+                };
+                target_input.update(cx, |f, cx| {
+                    f.set_text(final_path.to_string_lossy().into_owned(), cx);
+                });
+                if let Some(ActiveOverlay::RepoDialog {
+                    ref mut dest_edited,
+                    ..
+                }) = ws.overlay
+                {
+                    *dest_edited = true;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     #[allow(clippy::too_many_lines)]
     pub(crate) fn submit_repo_dialog(&mut self, mode: RepoDialogMode, cx: &mut Context<Self>) {
-        let primary = self.dialog_primary_input.read(cx).text().trim().to_string();
-        let secondary = self
-            .dialog_secondary_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
+        let (primary, secondary) = match self.overlay.as_ref() {
+            Some(ActiveOverlay::RepoDialog {
+                primary_input,
+                secondary_input,
+                ..
+            }) => (
+                primary_input.read(cx).text().trim().to_string(),
+                secondary_input.read(cx).text().trim().to_string(),
+            ),
+            _ => return,
+        };
         if primary.is_empty() {
             return;
         }
         self.overlay = None;
+        self.modal_subscriptions.clear();
 
         match mode {
             RepoDialogMode::AddLocal => {
@@ -2233,18 +2393,20 @@ impl CockpitWorkspace {
             ),
             BranchDialogMode::DirtyCheckout { .. } => ("", "", String::new(), String::new()),
         };
-        self.dialog_primary_input.update(cx, |f, cx| {
-            f.set_placeholder(p1, cx);
-            f.set_text(prefill_1, cx);
-            if !p1.is_empty() {
+        let primary_input = Self::new_modal_input(p1, prefill_1, false, cx);
+        let secondary_input = Self::new_modal_input(p2, prefill_2, false, cx);
+        if !p1.is_empty() {
+            primary_input.update(cx, |f, cx| {
                 f.focus(window);
-            }
+                cx.notify();
+            });
+        }
+        self.modal_subscriptions.clear();
+        self.overlay = Some(ActiveOverlay::BranchDialog {
+            mode,
+            primary_input,
+            secondary_input,
         });
-        self.dialog_secondary_input.update(cx, |f, cx| {
-            f.set_placeholder(p2, cx);
-            f.set_text(prefill_2, cx);
-        });
-        self.overlay = Some(ActiveOverlay::BranchDialog { mode });
         cx.notify();
     }
 
@@ -2253,13 +2415,17 @@ impl CockpitWorkspace {
             self.overlay = None;
             return;
         };
-        let primary = self.dialog_primary_input.read(cx).text().trim().to_string();
-        let secondary = self
-            .dialog_secondary_input
-            .read(cx)
-            .text()
-            .trim()
-            .to_string();
+        let (primary, secondary) = match self.overlay.as_ref() {
+            Some(ActiveOverlay::BranchDialog {
+                primary_input,
+                secondary_input,
+                ..
+            }) => (
+                primary_input.read(cx).text().trim().to_string(),
+                secondary_input.read(cx).text().trim().to_string(),
+            ),
+            _ => return,
+        };
         self.overlay = None;
 
         match mode {
@@ -2382,6 +2548,7 @@ impl CockpitWorkspace {
             CommandId::StageAllUnstaged => {
                 if let Some(repo) = self.active_real_repo_path() {
                     let paths: Vec<String> = self
+                        .changes
                         .status_entries
                         .iter()
                         .filter(|e| e.has_unstaged() || e.is_untracked)
@@ -2403,6 +2570,7 @@ impl CockpitWorkspace {
             CommandId::UnstageAllStaged => {
                 if let Some(repo) = self.active_real_repo_path() {
                     let paths: Vec<String> = self
+                        .changes
                         .status_entries
                         .iter()
                         .filter(|e| e.has_staged())
@@ -2433,7 +2601,8 @@ impl CockpitWorkspace {
             }
             CommandId::CommitSelectedHunks => {
                 if let Some(diff) = self.active_working_diff.clone() {
-                    let hunk_indices: Vec<usize> = self.selected_hunks.iter().copied().collect();
+                    let hunk_indices: Vec<usize> =
+                        self.changes.selected_hunks.iter().copied().collect();
                     if !hunk_indices.is_empty() {
                         self.execute_commit_with_scope(
                             Some(CommitScope::SelectedHunks {
@@ -2482,8 +2651,12 @@ impl CockpitWorkspace {
             }
             CommandId::ExecuteDiscardFile(path) => {
                 if let Some(repo) = self.active_real_repo_path()
-                    && let Some(entry) =
-                        self.status_entries.iter().find(|e| e.path == path).cloned()
+                    && let Some(entry) = self
+                        .changes
+                        .status_entries
+                        .iter()
+                        .find(|e| e.path == path)
+                        .cloned()
                 {
                     let msg = format!("Discarded {path}");
                     self.spawn_repo_write(
@@ -2836,7 +3009,7 @@ impl CockpitWorkspace {
                 }
             }
             CommandId::SetHistoryScope(scope) => {
-                self.history_scope = scope;
+                self.history.scope = scope;
                 self.reload_commit_history(false, cx);
             }
             CommandId::OpenPullStrategyDialog => {
@@ -2918,7 +3091,12 @@ impl CockpitWorkspace {
         let locale = active_locale();
 
         match overlay {
-            ActiveOverlay::RepoDialog { mode } => {
+            ActiveOverlay::RepoDialog {
+                mode,
+                primary_input,
+                secondary_input,
+                ..
+            } => {
                 let (title, show_second, btn_label) = match mode {
                     RepoDialogMode::AddLocal => (
                         if locale == Locale::Tr {
@@ -2974,10 +3152,20 @@ impl CockpitWorkspace {
                     ),
                 };
 
+                let browse_label = if locale == Locale::Tr {
+                    "Gözat…"
+                } else {
+                    "Browse…"
+                };
+                let is_clone = matches!(mode, RepoDialogMode::CloneUrl);
+                let primary_for_browse = primary_input.clone();
+                let secondary_for_browse = secondary_input.clone();
+                let url_for_clone_browse = primary_input.clone();
+
                 Some(
                     modal_backdrop(cx)
                         .child(
-                            modal_card(460.0)
+                            modal_card(490.0)
                                 .child(
                                     div()
                                         .text_sm()
@@ -2985,9 +3173,83 @@ impl CockpitWorkspace {
                                         .text_color(palette.text.gpui())
                                         .child(title),
                                 )
-                                .child(self.dialog_primary_input.clone())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(div().flex_1().min_w_0().child(primary_input))
+                                        .when(!is_clone, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("repo-dlg-browse-primary")
+                                                    .flex_shrink_0()
+                                                    .px(px(9.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(palette.card.gpui())
+                                                    .border_1()
+                                                    .border_color(palette.border.gpui())
+                                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                                    .text_xs()
+                                                    .text_color(palette.text.gpui())
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |_this, _, _, cx| {
+                                                            Self::pick_native_directory_into(
+                                                                "Select Repository Folder",
+                                                                primary_for_browse.clone(),
+                                                                None,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(browse_label),
+                                            )
+                                        }),
+                                )
                                 .when(show_second, |el| {
-                                    el.child(self.dialog_secondary_input.clone())
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div().flex_1().min_w_0().child(secondary_input),
+                                            )
+                                            .when(is_clone, |row| {
+                                                row.child(
+                                                    div()
+                                                        .id("repo-dlg-browse-dest")
+                                                        .flex_shrink_0()
+                                                        .px(px(9.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(5.0))
+                                                        .bg(palette.card.gpui())
+                                                        .border_1()
+                                                        .border_color(palette.border.gpui())
+                                                        .hover(|s| s.bg(palette.hover.gpui()))
+                                                        .text_xs()
+                                                        .text_color(palette.text.gpui())
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |_this, _, _, cx| {
+                                                                Self::pick_native_directory_into(
+                                                                    "Select Clone Destination Folder",
+                                                                    secondary_for_browse.clone(),
+                                                                    Some(
+                                                                        url_for_clone_browse.clone(),
+                                                                    ),
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                        .child(browse_label),
+                                                )
+                                            }),
+                                    )
                                 })
                                 .child(
                                     div()
@@ -3338,7 +3600,11 @@ impl CockpitWorkspace {
                         .into_any_element(),
                 )
             }
-            ActiveOverlay::BranchDialog { mode } => {
+            ActiveOverlay::BranchDialog {
+                mode,
+                primary_input,
+                secondary_input,
+            } => {
                 if let BranchDialogMode::DirtyCheckout {
                     target_branch,
                     dirty_count,
@@ -3478,10 +3744,8 @@ impl CockpitWorkspace {
                                             .text_color(palette.text.gpui())
                                             .child(title),
                                     )
-                                    .child(self.dialog_primary_input.clone())
-                                    .when(show_second, |el| {
-                                        el.child(self.dialog_secondary_input.clone())
-                                    })
+                                    .child(primary_input)
+                                    .when(show_second, |el| el.child(secondary_input))
                                     .child(
                                         div()
                                             .flex()
@@ -3666,11 +3930,16 @@ impl CockpitWorkspace {
                         .into_any_element(),
                 )
             }
-            ActiveOverlay::ExtractCommitFileDialog { commit_sha, path } => {
+            ActiveOverlay::ExtractCommitFileDialog {
+                commit_sha,
+                path,
+                message_input,
+            } => {
                 let is_tr = locale == Locale::Tr;
                 let short_sha: String = commit_sha.chars().take(7).collect();
                 let sha_submit = commit_sha.clone();
                 let path_submit = path.clone();
+                let msg_input_submit = message_input.clone();
                 Some(
                     modal_backdrop(cx)
                         .child(
@@ -3693,7 +3962,7 @@ impl CockpitWorkspace {
                                         .text_color(palette.muted.gpui())
                                         .child(format!("{short_sha} · {path}")),
                                 )
-                                .child(self.dialog_primary_input.clone())
+                                .child(message_input)
                                 .child(
                                     div()
                                         .flex()
@@ -3715,8 +3984,7 @@ impl CockpitWorkspace {
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _, _, cx| {
-                                                        let msg = this
-                                                            .dialog_primary_input
+                                                        let msg = msg_input_submit
                                                             .read(cx)
                                                             .text()
                                                             .trim()

@@ -75,11 +75,15 @@ impl CockpitWorkspace {
         let full_ctx = self.diff_options.full_context;
         let ignore_ws = self.diff_options.ignore_whitespace;
         let active_working_file = (!is_commit_diff)
-            .then(|| self.working_files.get(self.selected_change_idx))
+            .then(|| {
+                self.changes
+                    .working_files
+                    .get(self.changes.selected_change_idx)
+            })
             .flatten();
         let has_both_sides = active_working_file.is_some_and(|f| f.staged && f.unstaged);
         let viewing_staged = self.viewing_staged_diff;
-        let selected_hunk_count = self.selected_hunks.len();
+        let selected_hunk_count = self.changes.selected_hunks.len();
         let undo_depth = if is_commit_diff {
             0
         } else {
@@ -125,7 +129,7 @@ impl CockpitWorkspace {
                             .child(diff.path.clone()),
                     )
                     .when(has_both_sides, |el| {
-                        let cur_idx = self.selected_change_idx;
+                        let cur_idx = self.changes.selected_change_idx;
                         el.child(
                             div()
                                 .flex()
@@ -1030,7 +1034,7 @@ impl CockpitWorkspace {
                                 row,
                                 row_selected,
                                 side_sel,
-                                this.selected_hunks.contains(&row.hunk_index),
+                                this.changes.selected_hunks.contains(&row.hunk_index),
                                 is_block_first,
                                 omitted,
                                 is_commit_diff,
@@ -1069,7 +1073,7 @@ impl CockpitWorkspace {
                                 row_idx,
                                 row,
                                 row_selected,
-                                this.selected_hunks.contains(&row.hunk_index),
+                                this.changes.selected_hunks.contains(&row.hunk_index),
                                 is_block_first,
                                 omitted,
                                 is_commit_diff,
@@ -1596,8 +1600,8 @@ fn render_split_row(
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
-                                        if !this.selected_hunks.remove(&hunk_idx) {
-                                            this.selected_hunks.insert(hunk_idx);
+                                        if !this.changes.selected_hunks.remove(&hunk_idx) {
+                                            this.changes.selected_hunks.insert(hunk_idx);
                                         }
                                         cx.notify();
                                     }),
@@ -2051,8 +2055,8 @@ fn render_unified_row(
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
-                                        if !this.selected_hunks.remove(&hunk_idx) {
-                                            this.selected_hunks.insert(hunk_idx);
+                                        if !this.changes.selected_hunks.remove(&hunk_idx) {
+                                            this.changes.selected_hunks.insert(hunk_idx);
                                         }
                                         cx.notify();
                                     }),

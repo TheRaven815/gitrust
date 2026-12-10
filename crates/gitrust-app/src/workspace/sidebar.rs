@@ -121,15 +121,16 @@ impl CockpitWorkspace {
                                     this.reload_project_files(cx);
                                 }
                                 ActivityRailTab::GitHub => {
-                                    this.sidebar_tab = SidebarTab::Prs;
+                                    this.sidebar.tab = SidebarTab::Prs;
                                     this.center_tab = CenterTab::PrDiff;
                                     if this.pull_requests.is_empty() && !this.github_loading {
                                         this.refresh_github_context(cx);
                                     }
                                 }
                                 ActivityRailTab::Git => {
-                                    if this.sidebar_tab == SidebarTab::Prs {
-                                        this.sidebar_tab = if this.working_files.is_empty() {
+                                    if this.sidebar.tab == SidebarTab::Prs {
+                                        this.sidebar.tab = if this.changes.working_files.is_empty()
+                                        {
                                             SidebarTab::Repos
                                         } else {
                                             SidebarTab::Changes
@@ -164,8 +165,12 @@ impl CockpitWorkspace {
         let palette = active_palette();
         let strings = UiStrings::for_locale(active_locale());
         let repo_count = self.repos.len();
-        let dirty_count = self.working_files.len();
-        let wt_count = self.detailed_worktrees.len().max(self.real_worktrees.len());
+        let dirty_count = self.changes.working_files.len();
+        let wt_count = self
+            .worktrees
+            .detailed
+            .len()
+            .max(self.worktrees.items.len());
         let stash_count =
             self.detailed_stashes.len().max(self.real_stashes.len()) + self.shelves.len();
 
@@ -202,7 +207,7 @@ impl CockpitWorkspace {
             ),
         ];
 
-        let active_tab_title = match self.sidebar_tab {
+        let active_tab_title = match self.sidebar.tab {
             SidebarTab::Repos => strings.tab_repos,
             SidebarTab::Changes => strings.tab_changes,
             SidebarTab::Worktrees => strings.tab_worktrees,
@@ -222,7 +227,7 @@ impl CockpitWorkspace {
             .flex_shrink_0();
 
         for (idx, (tab, full_label, icon, count)) in tabs.into_iter().enumerate() {
-            let active = self.sidebar_tab == tab;
+            let active = self.sidebar.tab == tab;
             let status_bar_hover = self.status_bar.clone();
             let icon_color = if active {
                 palette.primary.gpui()
@@ -339,7 +344,7 @@ impl CockpitWorkspace {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     this.refresh_active_repo(cx);
-                                    if this.sidebar_tab == SidebarTab::Prs {
+                                    if this.sidebar.tab == SidebarTab::Prs {
                                         this.refresh_github_context(cx);
                                     }
                                 }),
@@ -483,11 +488,11 @@ impl CockpitWorkspace {
             .flex_col()
             .gap(px(3.0))
             .when(
-                !matches!(self.sidebar_tab, SidebarTab::Repos | SidebarTab::Worktrees),
+                !matches!(self.sidebar.tab, SidebarTab::Repos | SidebarTab::Worktrees),
                 StatefulInteractiveElement::overflow_y_scroll,
             );
 
-        match self.sidebar_tab {
+        match self.sidebar.tab {
             SidebarTab::Repos => {
                 let locale = active_locale();
                 // Quick Repo Lifecycle actions strip (+ Add, Clone, Init)
@@ -866,16 +871,16 @@ impl CockpitWorkspace {
     ) -> impl IntoElement + use<> {
         let palette = active_palette();
         let strings = UiStrings::for_locale(active_locale());
-        let query = self.branch_filter_input.read(cx).text().to_string();
+        let query = self.sidebar.branch_filter_input.read(cx).text().to_string();
 
         let filtered: Vec<&BranchEntry> = self
             .branches
             .iter()
             .filter(|b| {
-                if self.branches_favorites_only && !b.favorite {
+                if self.sidebar.branches_favorites_only && !b.favorite {
                     return false;
                 }
-                if !self.branches_show_tags && b.kind == RefKind::Tag {
+                if !self.sidebar.branches_show_tags && b.kind == RefKind::Tag {
                     return false;
                 }
                 fuzzy_match(&query, &b.name).is_some()
@@ -1174,10 +1179,10 @@ impl CockpitWorkspace {
             }
 
             let is_tr = active_locale() == Locale::Tr;
-            let fav_only = self.branches_favorites_only;
-            let show_tags = self.branches_show_tags;
-            let group_slash = self.branches_group_by_slash;
-            let click_filters = self.branches_click_filters_log;
+            let fav_only = self.sidebar.branches_favorites_only;
+            let show_tags = self.sidebar.branches_show_tags;
+            let group_slash = self.sidebar.branches_group_by_slash;
+            let click_filters = self.sidebar.branches_click_filters_log;
             let filter_toggles = div()
                 .flex()
                 .items_center()
@@ -1213,7 +1218,8 @@ impl CockpitWorkspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.branches_favorites_only = !this.branches_favorites_only;
+                                this.sidebar.branches_favorites_only =
+                                    !this.sidebar.branches_favorites_only;
                                 this.persist_branch_view_preferences();
                                 cx.notify();
                             }),
@@ -1251,7 +1257,7 @@ impl CockpitWorkspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.branches_show_tags = !this.branches_show_tags;
+                                this.sidebar.branches_show_tags = !this.sidebar.branches_show_tags;
                                 this.persist_branch_view_preferences();
                                 cx.notify();
                             }),
@@ -1290,7 +1296,8 @@ impl CockpitWorkspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.branches_group_by_slash = !this.branches_group_by_slash;
+                                this.sidebar.branches_group_by_slash =
+                                    !this.sidebar.branches_group_by_slash;
                                 this.persist_branch_view_preferences();
                                 cx.notify();
                             }),
@@ -1328,7 +1335,8 @@ impl CockpitWorkspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.branches_click_filters_log = !this.branches_click_filters_log;
+                                this.sidebar.branches_click_filters_log =
+                                    !this.sidebar.branches_click_filters_log;
                                 this.persist_branch_view_preferences();
                                 cx.notify();
                             }),
@@ -1349,7 +1357,7 @@ impl CockpitWorkspace {
                 .flex_col()
                 .gap(px(4.0))
                 .overflow_hidden()
-                .child(self.branch_filter_input.clone())
+                .child(self.sidebar.branch_filter_input.clone())
                 .child(filter_toggles)
                 .child(scroll_list);
 
@@ -1376,7 +1384,7 @@ impl CockpitWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let palette = active_palette();
-        let groups = if self.branches_group_by_slash {
+        let groups = if self.sidebar.branches_group_by_slash {
             group_branches_by_folder(entries)
         } else {
             vec![crate::workspace::model::BranchFolderGroup {
@@ -1396,7 +1404,7 @@ impl CockpitWorkspace {
 
         for (g_idx, group) in groups.into_iter().enumerate() {
             if let Some(folder) = &group.folder {
-                let collapsed = self.collapsed_branch_folders.contains(folder);
+                let collapsed = self.sidebar.collapsed_branch_folders.contains(folder);
                 let folder_key = folder.clone();
                 section = section.child(
                     div()
@@ -1411,8 +1419,10 @@ impl CockpitWorkspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                if !this.collapsed_branch_folders.remove(&folder_key) {
-                                    this.collapsed_branch_folders.insert(folder_key.clone());
+                                if !this.sidebar.collapsed_branch_folders.remove(&folder_key) {
+                                    this.sidebar
+                                        .collapsed_branch_folders
+                                        .insert(folder_key.clone());
                                 }
                                 cx.notify();
                             }),
@@ -1572,7 +1582,7 @@ impl CockpitWorkspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
-                                if this.branches_click_filters_log {
+                                if this.sidebar.branches_click_filters_log {
                                     this.center_tab = CenterTab::Log;
                                     this.execute_command(
                                         CommandId::SetHistoryScope(
@@ -1604,6 +1614,9 @@ impl CockpitWorkspace {
                                         },
                                         shortcut: None,
                                         danger: false,
+                                        enabled: true,
+                                        subtitle: None,
+                                        checked: None,
                                     });
                                     items.push(ContextMenuItem::Action {
                                         id: CommandId::DeleteTagConfirm(bname.clone()),
@@ -1614,6 +1627,9 @@ impl CockpitWorkspace {
                                         },
                                         shortcut: None,
                                         danger: true,
+                                        enabled: true,
+                                        subtitle: None,
+                                        checked: None,
                                     });
                                 } else {
                                     if bkind == RefKind::Local {
@@ -1626,6 +1642,9 @@ impl CockpitWorkspace {
                                             },
                                             shortcut: None,
                                             danger: false,
+                                            enabled: true,
+                                            subtitle: None,
+                                            checked: None,
                                         });
                                         if b_behind > 0 && b_upstream.is_some() && !b_gone {
                                             items.push(ContextMenuItem::Action {
@@ -1639,6 +1658,9 @@ impl CockpitWorkspace {
                                                 },
                                                 shortcut: None,
                                                 danger: false,
+                                                enabled: true,
+                                                subtitle: None,
+                                                checked: None,
                                             });
                                         }
                                         if b_ahead > 0 || b_upstream.is_none() {
@@ -1651,6 +1673,9 @@ impl CockpitWorkspace {
                                                 },
                                                 shortcut: None,
                                                 danger: false,
+                                                enabled: true,
+                                                subtitle: None,
+                                                checked: None,
                                             });
                                         }
                                     } else if bkind == RefKind::Remote {
@@ -1665,6 +1690,9 @@ impl CockpitWorkspace {
                                                     },
                                                     shortcut: None,
                                                     danger: false,
+                                                    enabled: true,
+                                                    subtitle: None,
+                                                    checked: None,
                                                 });
                                             }
                                             Some((_, true)) => {}
@@ -1682,6 +1710,9 @@ impl CockpitWorkspace {
                                                     },
                                                     shortcut: None,
                                                     danger: false,
+                                                    enabled: true,
+                                                    subtitle: None,
+                                                    checked: None,
                                                 });
                                             }
                                         }
@@ -1700,6 +1731,9 @@ impl CockpitWorkspace {
                                                 },
                                                 shortcut: None,
                                                 danger: false,
+                                                enabled: true,
+                                                subtitle: None,
+                                                checked: None,
                                             });
                                         }
                                         // Offer matching remote tracking branch as upstream target.
@@ -1728,6 +1762,9 @@ impl CockpitWorkspace {
                                                 },
                                                 shortcut: None,
                                                 danger: false,
+                                                enabled: true,
+                                                subtitle: None,
+                                                checked: None,
                                             });
                                         }
                                     }
@@ -1741,6 +1778,9 @@ impl CockpitWorkspace {
                                             },
                                             shortcut: None,
                                             danger: false,
+                                            enabled: true,
+                                            subtitle: None,
+                                            checked: None,
                                         });
                                         items.push(ContextMenuItem::Action {
                                             id: CommandId::OpenStandardRebaseDialog(bname.clone()),
@@ -1752,6 +1792,9 @@ impl CockpitWorkspace {
                                             },
                                             shortcut: None,
                                             danger: false,
+                                            enabled: true,
+                                            subtitle: None,
+                                            checked: None,
                                         });
                                         if bkind == RefKind::Local {
                                             items.push(ContextMenuItem::Action {
@@ -1766,6 +1809,9 @@ impl CockpitWorkspace {
                                                 },
                                                 shortcut: None,
                                                 danger: false,
+                                                enabled: true,
+                                                subtitle: None,
+                                                checked: None,
                                             });
                                         }
                                         items.push(ContextMenuItem::Action {
@@ -1779,6 +1825,9 @@ impl CockpitWorkspace {
                                             },
                                             shortcut: None,
                                             danger: false,
+                                            enabled: true,
+                                            subtitle: None,
+                                            checked: None,
                                         });
                                         items.push(ContextMenuItem::Action {
                                             id: CommandId::OpenCompareTab {
@@ -1792,6 +1841,9 @@ impl CockpitWorkspace {
                                             },
                                             shortcut: None,
                                             danger: false,
+                                            enabled: true,
+                                            subtitle: None,
+                                            checked: None,
                                         });
                                     }
                                     if bkind == RefKind::Local || bkind == RefKind::Head {
@@ -1804,6 +1856,9 @@ impl CockpitWorkspace {
                                             },
                                             shortcut: Some("F2".to_string()),
                                             danger: false,
+                                            enabled: true,
+                                            subtitle: None,
+                                            checked: None,
                                         });
                                     }
                                     if bkind == RefKind::Local {
@@ -1817,6 +1872,9 @@ impl CockpitWorkspace {
                                             },
                                             shortcut: None,
                                             danger: true,
+                                            enabled: true,
+                                            subtitle: None,
+                                            checked: None,
                                         });
                                         items.push(ContextMenuItem::Action {
                                             id: CommandId::DeleteBranchForceConfirm(bname.clone()),
@@ -1827,6 +1885,9 @@ impl CockpitWorkspace {
                                             },
                                             shortcut: None,
                                             danger: true,
+                                            enabled: true,
+                                            subtitle: None,
+                                            checked: None,
                                         });
                                     } else if bkind == RefKind::Remote {
                                         items.push(ContextMenuItem::Separator);
@@ -1839,6 +1900,9 @@ impl CockpitWorkspace {
                                             },
                                             shortcut: None,
                                             danger: true,
+                                            enabled: true,
+                                            subtitle: None,
+                                            checked: None,
                                         });
                                     }
                                 }
@@ -1919,8 +1983,8 @@ impl CockpitWorkspace {
     ) -> impl IntoElement + use<> {
         let palette = active_palette();
         let locale = active_locale();
-        let staging_mode = self.staging_mode;
-        let list_layout = self.changes_layout;
+        let staging_mode = self.changes.staging_mode;
+        let list_layout = self.changes.changes_layout;
 
         let mode_bar = div()
             .flex()
@@ -1958,7 +2022,7 @@ impl CockpitWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.staging_mode = StagingMode::Unified;
+                                    this.changes.staging_mode = StagingMode::Unified;
                                     cx.notify();
                                 }),
                             )
@@ -1991,7 +2055,7 @@ impl CockpitWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.staging_mode = StagingMode::Classic;
+                                    this.changes.staging_mode = StagingMode::Classic;
                                     cx.notify();
                                 }),
                             )
@@ -2008,7 +2072,7 @@ impl CockpitWorkspace {
                     .items_center()
                     .gap(px(3.0))
                     .when(list_layout == ChangesListLayout::Tree, |el| {
-                        let any_collapsed = !self.collapsed_change_dirs.is_empty();
+                        let any_collapsed = !self.changes.collapsed_change_dirs.is_empty();
                         el.child(
                             div()
                                 .id("changes-expand-collapse-all")
@@ -2025,9 +2089,9 @@ impl CockpitWorkspace {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         if any_collapsed {
-                                            this.collapsed_change_dirs.clear();
+                                            this.changes.collapsed_change_dirs.clear();
                                         } else {
-                                            for entry in &this.status_entries {
+                                            for entry in &this.changes.status_entries {
                                                 let mut acc = String::new();
                                                 let parts: Vec<&str> =
                                                     entry.path.split('/').collect();
@@ -2038,7 +2102,9 @@ impl CockpitWorkspace {
                                                         acc.push('/');
                                                     }
                                                     acc.push_str(seg);
-                                                    this.collapsed_change_dirs.insert(acc.clone());
+                                                    this.changes
+                                                        .collapsed_change_dirs
+                                                        .insert(acc.clone());
                                                 }
                                             }
                                         }
@@ -2073,7 +2139,8 @@ impl CockpitWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.changes_layout = match this.changes_layout {
+                                    this.changes.changes_layout = match this.changes.changes_layout
+                                    {
                                         ChangesListLayout::Tree => ChangesListLayout::Flat,
                                         ChangesListLayout::Flat => ChangesListLayout::Tree,
                                     };
@@ -2108,7 +2175,7 @@ impl CockpitWorkspace {
             .gap(px(2.0))
             .overflow_y_scroll();
 
-        if self.working_files.is_empty() {
+        if self.changes.working_files.is_empty() {
             files_area = files_area.child(
                 div()
                     .p(px(10.0))
@@ -2123,12 +2190,14 @@ impl CockpitWorkspace {
         } else if staging_mode == StagingMode::Classic {
             // Classic Mode: dedicated collapsible Staged Changes and Unstaged Changes sections
             let staged_indices: Vec<(usize, &gitrust_core::StatusEntry)> = self
+                .changes
                 .status_entries
                 .iter()
                 .enumerate()
                 .filter(|(_, e)| e.has_staged())
                 .collect();
             let unstaged_indices: Vec<(usize, &gitrust_core::StatusEntry)> = self
+                .changes
                 .status_entries
                 .iter()
                 .enumerate()
@@ -2150,7 +2219,7 @@ impl CockpitWorkspace {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
-                        this.classic_staged_open = !this.classic_staged_open;
+                        this.changes.classic_staged_open = !this.changes.classic_staged_open;
                         cx.notify();
                     }),
                 )
@@ -2161,7 +2230,7 @@ impl CockpitWorkspace {
                         .text_color(palette.success.gpui())
                         .child(format!(
                             "{} {} ({})",
-                            if self.classic_staged_open {
+                            if self.changes.classic_staged_open {
                                 "▾"
                             } else {
                                 "▸"
@@ -2202,7 +2271,7 @@ impl CockpitWorkspace {
                     )
                 });
             files_area = files_area.child(staged_hdr);
-            if self.classic_staged_open {
+            if self.changes.classic_staged_open {
                 if list_layout == ChangesListLayout::Tree && !staged_indices.is_empty() {
                     let tree = build_filtered_compacted_status_tree(&staged_indices, |_| {
                         TriCheckState::Checked
@@ -2248,7 +2317,7 @@ impl CockpitWorkspace {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {
-                        this.classic_unstaged_open = !this.classic_unstaged_open;
+                        this.changes.classic_unstaged_open = !this.changes.classic_unstaged_open;
                         cx.notify();
                     }),
                 )
@@ -2259,7 +2328,7 @@ impl CockpitWorkspace {
                         .text_color(palette.warning.gpui())
                         .child(format!(
                             "{} {} ({})",
-                            if self.classic_unstaged_open {
+                            if self.changes.classic_unstaged_open {
                                 "▾"
                             } else {
                                 "▸"
@@ -2300,7 +2369,7 @@ impl CockpitWorkspace {
                     )
                 });
             files_area = files_area.child(unstaged_hdr);
-            if self.classic_unstaged_open {
+            if self.changes.classic_unstaged_open {
                 if list_layout == ChangesListLayout::Tree && !unstaged_indices.is_empty() {
                     let tree = build_filtered_compacted_status_tree(&unstaged_indices, |_| {
                         TriCheckState::Unchecked
@@ -2330,15 +2399,17 @@ impl CockpitWorkspace {
                     }
                 }
             }
-        } else if list_layout == ChangesListLayout::Tree && !self.status_entries.is_empty() {
-            let unified_sel = &self.unified_selection;
-            let tree = compact_status_tree(build_status_tree(&self.status_entries, |entry| {
-                if unified_sel.is_selected(&entry.path) {
-                    TriCheckState::Checked
-                } else {
-                    TriCheckState::Unchecked
-                }
-            }));
+        } else if list_layout == ChangesListLayout::Tree && !self.changes.status_entries.is_empty()
+        {
+            let unified_sel = &self.changes.unified_selection;
+            let tree =
+                compact_status_tree(build_status_tree(&self.changes.status_entries, |entry| {
+                    if unified_sel.is_selected(&entry.path) {
+                        TriCheckState::Checked
+                    } else {
+                        TriCheckState::Unchecked
+                    }
+                }));
             let mut row_counter = 0usize;
             for node in &tree {
                 files_area = files_area.child(self.render_status_tree_node(
@@ -2353,7 +2424,7 @@ impl CockpitWorkspace {
             }
         } else {
             let mut row_counter = 0usize;
-            for idx in 0..self.working_files.len() {
+            for idx in 0..self.changes.working_files.len() {
                 files_area = files_area.child(self.render_change_file_row_for_section(
                     idx,
                     0,
@@ -2449,7 +2520,7 @@ impl CockpitWorkspace {
 
         let recent_count = self.recent_commit_messages.len();
         let recent_recall_bar = (recent_count > 0).then(|| {
-            let show_menu = self.show_recent_messages_menu;
+            let show_menu = self.changes.show_recent_messages_menu;
             let mut dropdown = div().flex().flex_col().gap(px(2.0)).child(
                 div()
                     .id("commit-recall-recent-toggle")
@@ -2469,7 +2540,8 @@ impl CockpitWorkspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
-                            this.show_recent_messages_menu = !this.show_recent_messages_menu;
+                            this.changes.show_recent_messages_menu =
+                                !this.changes.show_recent_messages_menu;
                             cx.notify();
                         }),
                     )
@@ -2515,7 +2587,7 @@ impl CockpitWorkspace {
                                         .update(cx, |f, cx| f.set_text(sum.clone(), cx));
                                     this.commit_body_input
                                         .update(cx, |f, cx| f.set_text(desc.clone(), cx));
-                                    this.show_recent_messages_menu = false;
+                                    this.changes.show_recent_messages_menu = false;
                                     this.persist_active_commit_draft(cx);
                                     cx.notify();
                                 }),
@@ -2553,8 +2625,8 @@ impl CockpitWorkspace {
 
         let status_bar_undo = self.status_bar.clone();
         let status_bar_commit_push = self.status_bar.clone();
-        let amend_active = self.commit_amend;
-        let review_active = self.confirm_before_commit;
+        let amend_active = self.changes.commit_amend;
+        let review_active = self.changes.confirm_before_commit;
         let composer = div()
             .pt(px(3.0))
             .flex()
@@ -2607,7 +2679,7 @@ impl CockpitWorkspace {
                     ),
             )
             .child(self.commit_body_input.clone())
-            .when(self.show_co_author_input, |el| {
+            .when(self.changes.show_co_author_input, |el| {
                 el.child(self.co_author_input.clone())
             })
             .when_some(recent_recall_bar, ParentElement::child)
@@ -2643,8 +2715,8 @@ impl CockpitWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.commit_amend = !this.commit_amend;
-                                    if this.commit_amend
+                                    this.changes.commit_amend = !this.changes.commit_amend;
+                                    if this.changes.commit_amend
                                         && this
                                             .commit_summary_input
                                             .read(cx)
@@ -2669,23 +2741,28 @@ impl CockpitWorkspace {
                             )
                             .child(format!("{} Amend", if amend_active { "✓" } else { "○" })),
                     )
-                    .child(opt_pill("opt-signoff", "-s", self.commit_signoff, |s| {
-                        s.commit_signoff = !s.commit_signoff;
-                    }))
+                    .child(opt_pill(
+                        "opt-signoff",
+                        "-s",
+                        self.changes.commit_signoff,
+                        |s| {
+                            s.changes.commit_signoff = !s.changes.commit_signoff;
+                        },
+                    ))
                     .child(opt_pill(
                         "opt-noverify",
                         "--no-verify",
-                        self.commit_no_verify,
+                        self.changes.commit_no_verify,
                         |s| {
-                            s.commit_no_verify = !s.commit_no_verify;
+                            s.changes.commit_no_verify = !s.changes.commit_no_verify;
                         },
                     ))
                     .child(opt_pill(
                         "opt-coauthor",
                         "Co-auth",
-                        self.show_co_author_input,
+                        self.changes.show_co_author_input,
                         |s| {
-                            s.show_co_author_input = !s.show_co_author_input;
+                            s.changes.show_co_author_input = !s.changes.show_co_author_input;
                         },
                     ))
                     .child(
@@ -2715,8 +2792,9 @@ impl CockpitWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
-                                    this.confirm_before_commit = !this.confirm_before_commit;
-                                    let val = this.confirm_before_commit;
+                                    this.changes.confirm_before_commit =
+                                        !this.changes.confirm_before_commit;
+                                    let val = this.changes.confirm_before_commit;
                                     let _ =
                                         this.prefs_store.update(|p| p.confirm_before_commit = val);
                                     cx.notify();
@@ -2860,7 +2938,7 @@ impl CockpitWorkspace {
                 *row_counter += 1;
                 let dir_path = full_path.clone();
                 let dir_collapse_key = full_path.clone();
-                let collapsed = self.collapsed_change_dirs.contains(full_path);
+                let collapsed = self.changes.collapsed_change_dirs.contains(full_path);
                 let mut col = div().flex().flex_col().gap(px(1.0)).child(
                     div()
                         .id(("status-dir-node", id_num))
@@ -2876,8 +2954,10 @@ impl CockpitWorkspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                if !this.collapsed_change_dirs.remove(&dir_collapse_key) {
-                                    this.collapsed_change_dirs.insert(dir_collapse_key.clone());
+                                if !this.changes.collapsed_change_dirs.remove(&dir_collapse_key) {
+                                    this.changes
+                                        .collapsed_change_dirs
+                                        .insert(dir_collapse_key.clone());
                                 }
                                 cx.notify();
                             }),
@@ -2960,7 +3040,7 @@ impl CockpitWorkspace {
         let row_uid = *row_counter;
         *row_counter += 1;
         let palette = active_palette();
-        let Some(file) = self.working_files.get(idx) else {
+        let Some(file) = self.changes.working_files.get(idx) else {
             return div().id(("sidebar-change-empty", row_uid));
         };
         let icon = icon_for_path(&file.path);
@@ -2976,7 +3056,7 @@ impl CockpitWorkspace {
         };
         let check_state = match (staging_mode, classic_section_staged) {
             (StagingMode::Unified, _) => {
-                if self.unified_selection.is_selected(&file.path) {
+                if self.changes.unified_selection.is_selected(&file.path) {
                     TriCheckState::Checked
                 } else {
                     TriCheckState::Unchecked
@@ -2990,7 +3070,7 @@ impl CockpitWorkspace {
                 (false, _) => TriCheckState::Unchecked,
             },
         };
-        let selected = self.selected_change_idx == idx
+        let selected = self.changes.selected_change_idx == idx
             && classic_section_staged.is_none_or(|s| s == self.viewing_staged_diff);
         let path_for_toggle = file.path.clone();
         let path_for_menu = file.path.clone();
@@ -3056,6 +3136,9 @@ impl CockpitWorkspace {
                             },
                             shortcut: None,
                             danger: false,
+                            enabled: true,
+                            subtitle: None,
+                            checked: None,
                         },
                         ContextMenuItem::Action {
                             id: CommandId::CommitOnlyFile(path_for_menu.clone()),
@@ -3066,6 +3149,9 @@ impl CockpitWorkspace {
                             },
                             shortcut: None,
                             danger: false,
+                            enabled: true,
+                            subtitle: None,
+                            checked: None,
                         },
                         ContextMenuItem::Action {
                             id: CommandId::DiscardFileConfirm(path_for_menu.clone()),
@@ -3076,6 +3162,9 @@ impl CockpitWorkspace {
                             },
                             shortcut: None,
                             danger: true,
+                            enabled: true,
+                            subtitle: None,
+                            checked: None,
                         },
                         ContextMenuItem::Separator,
                         ContextMenuItem::Action {
@@ -3090,6 +3179,9 @@ impl CockpitWorkspace {
                             },
                             shortcut: None,
                             danger: false,
+                            enabled: true,
+                            subtitle: None,
+                            checked: None,
                         },
                     ];
                     if has_ext {
@@ -3105,6 +3197,9 @@ impl CockpitWorkspace {
                             },
                             shortcut: None,
                             danger: false,
+                            enabled: true,
+                            subtitle: None,
+                            checked: None,
                         });
                     }
                     items.extend([
@@ -3118,12 +3213,18 @@ impl CockpitWorkspace {
                             },
                             shortcut: None,
                             danger: false,
+                            enabled: true,
+                            subtitle: None,
+                            checked: None,
                         },
                         ContextMenuItem::Action {
                             id: CommandId::ViewFileBlame(path_for_menu.clone()),
                             label: "Git Blame".to_string(),
                             shortcut: None,
                             danger: false,
+                            enabled: true,
+                            subtitle: None,
+                            checked: None,
                         },
                         ContextMenuItem::Action {
                             id: CommandId::OpenFileInEditor(path_for_menu.clone()),
@@ -3134,6 +3235,9 @@ impl CockpitWorkspace {
                             },
                             shortcut: None,
                             danger: false,
+                            enabled: true,
+                            subtitle: None,
+                            checked: None,
                         },
                         ContextMenuItem::Action {
                             id: CommandId::RevealFileInExplorer(path_for_menu.clone()),
@@ -3144,6 +3248,9 @@ impl CockpitWorkspace {
                             },
                             shortcut: None,
                             danger: false,
+                            enabled: true,
+                            subtitle: None,
+                            checked: None,
                         },
                         ContextMenuItem::Action {
                             id: CommandId::CopyFilePath(path_for_menu.clone()),
@@ -3154,6 +3261,9 @@ impl CockpitWorkspace {
                             },
                             shortcut: None,
                             danger: false,
+                            enabled: true,
+                            subtitle: None,
+                            checked: None,
                         },
                     ]);
                     this.open_context_menu(x, y, items, cx);

@@ -345,13 +345,12 @@ impl CockpitWorkspace {
                             items.extend(menu_tabs.iter().map(|(tab, label)| {
                                 ContextMenuItem::Action {
                                     id: CommandId::SelectCenterTab(*tab),
-                                    label: if *tab == active_center_tab {
-                                        format!("• {label}")
-                                    } else {
-                                        label.clone()
-                                    },
+                                    label: label.clone(),
                                     shortcut: None,
                                     danger: false,
+                                    enabled: true,
+                                    subtitle: None,
+                                    checked: Some(*tab == active_center_tab),
                                 }
                             }));
                             this.open_context_menu((x - 180.0).max(12.0), y + 12.0, items, cx);
@@ -1004,6 +1003,451 @@ impl CockpitWorkspace {
                                     ),
                             ),
                     )
+                    // Editor & Code Typography (P3.2)
+                    .child({
+                        type EditorToggleCb =
+                            Box<dyn Fn(&mut CockpitWorkspace, &mut Context<CockpitWorkspace>)>;
+                        let is_tr = locale == Locale::Tr;
+                        let density =
+                            gitrust_core::LineHeightDensity::from_line_height(prefs.line_height);
+                        let mono_choices: Vec<String> = if self.available_mono_fonts.is_empty() {
+                            vec![self.typography.code_font_family.clone()]
+                        } else {
+                            self.available_mono_fonts.iter().take(12).cloned().collect()
+                        };
+                        let current_font = self.typography.code_font_family.clone();
+                        let style_rev = self.editor.last_style_rev;
+
+                        let toggle_pill = |id: &'static str,
+                                           label: &'static str,
+                                           active: bool,
+                                           on_click: EditorToggleCb| {
+                            div()
+                                .id(id)
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(if active {
+                                    palette.select_soft.gpui()
+                                } else {
+                                    palette.panel.gpui()
+                                })
+                                .border_1()
+                                .border_color(if active {
+                                    palette.active_border.gpui()
+                                } else {
+                                    palette.border.gpui()
+                                })
+                                .hover(|s| s.bg(palette.hover.gpui()))
+                                .text_xs()
+                                .text_color(palette.text.gpui())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| on_click(this, cx)),
+                                )
+                                .child(format!("{} {label}", if active { "✓" } else { "○" }))
+                        };
+
+                        div()
+                            .flex_shrink_0()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(8.0))
+                            .bg(palette.card.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .flex()
+                            .flex_col()
+                            .gap(px(9.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(palette.text.gpui())
+                                            .child(if is_tr {
+                                                "Editör & Kod Tipografisi"
+                                            } else {
+                                                "Editor & Code Typography"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(crate::theme::active_code_font())
+                                            .text_size(px(10.0))
+                                            .text_color(palette.subtle.gpui())
+                                            .child(format!(
+                                                "{current_font} · {:.0}px · {:.2}× · rev#{style_rev}",
+                                                prefs.font_size, prefs.line_height
+                                            )),
+                                    ),
+                            )
+                            // Monospace Font Family Picker
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(palette.muted.gpui())
+                                            .child(if is_tr {
+                                                "Kod Yazı Tipi (Sistem Monospace)"
+                                            } else {
+                                                "Code Font Family (System Monospace)"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(4.0))
+                                            .children(mono_choices.into_iter().enumerate().map(
+                                                |(idx, family)| {
+                                                    let active = family
+                                                        .eq_ignore_ascii_case(&current_font);
+                                                    let family_click = family.clone();
+                                                    div()
+                                                        .id(("set-code-font", idx))
+                                                        .px(px(7.5))
+                                                        .py(px(2.5))
+                                                        .rounded(px(5.0))
+                                                        .bg(if active {
+                                                            palette.active.gpui()
+                                                        } else {
+                                                            palette.panel.gpui()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            palette.active_border.gpui()
+                                                        } else {
+                                                            palette.border.gpui()
+                                                        })
+                                                        .hover(|s| s.bg(palette.hover.gpui()))
+                                                        .text_xs()
+                                                        .text_color(palette.text.gpui())
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                let fam = family_click.clone();
+                                                                this.update_code_typography(
+                                                                    true,
+                                                                    move |p| p.font_family = fam,
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                        .child(family)
+                                                },
+                                            )),
+                                    ),
+                            )
+                            // Font Size + Line Height Density + Tab Width row
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    // Font Size
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(palette.muted.gpui())
+                                                    .child(if is_tr { "Boyut:" } else { "Size:" }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("set-font-dec")
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(palette.panel.gpui())
+                                                    .border_1()
+                                                    .border_color(palette.border.gpui())
+                                                    .text_xs()
+                                                    .text_color(palette.text.gpui())
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.update_code_typography(
+                                                                true,
+                                                                |p| {
+                                                                    p.font_size =
+                                                                        (p.font_size - 1.0)
+                                                                            .clamp(10.0, 24.0);
+                                                                },
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child("−"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .font_family(crate::theme::active_code_font())
+                                                    .text_xs()
+                                                    .text_color(palette.text.gpui())
+                                                    .child(format!("{:.0}px", prefs.font_size)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("set-font-inc")
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(palette.panel.gpui())
+                                                    .border_1()
+                                                    .border_color(palette.border.gpui())
+                                                    .text_xs()
+                                                    .text_color(palette.text.gpui())
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.update_code_typography(
+                                                                true,
+                                                                |p| {
+                                                                    p.font_size =
+                                                                        (p.font_size + 1.0)
+                                                                            .clamp(10.0, 24.0);
+                                                                },
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child("+"),
+                                            ),
+                                    )
+                                    // Line Height Density
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(palette.muted.gpui())
+                                                    .child(if is_tr {
+                                                        "Yoğunluk:"
+                                                    } else {
+                                                        "Density:"
+                                                    }),
+                                            )
+                                            .children(
+                                                [
+                                                    (
+                                                        gitrust_core::LineHeightDensity::Compact,
+                                                        if is_tr { "Sıkı" } else { "Compact" },
+                                                    ),
+                                                    (
+                                                        gitrust_core::LineHeightDensity::Default,
+                                                        if is_tr {
+                                                            "Varsayılan"
+                                                        } else {
+                                                            "Default"
+                                                        },
+                                                    ),
+                                                    (
+                                                        gitrust_core::LineHeightDensity::Relaxed,
+                                                        if is_tr { "Rahat" } else { "Relaxed" },
+                                                    ),
+                                                ]
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(idx, (tier, lbl))| {
+                                                    let active = density == tier;
+                                                    div()
+                                                        .id(("set-lh-density", idx))
+                                                        .px(px(7.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(if active {
+                                                            palette.active.gpui()
+                                                        } else {
+                                                            palette.panel.gpui()
+                                                        })
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            palette.active_border.gpui()
+                                                        } else {
+                                                            palette.border.gpui()
+                                                        })
+                                                        .text_xs()
+                                                        .text_color(palette.text.gpui())
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.update_code_typography(
+                                                                    true,
+                                                                    move |p| {
+                                                                        p.line_height =
+                                                                            tier.as_multiplier();
+                                                                    },
+                                                                    cx,
+                                                                );
+                                                            }),
+                                                        )
+                                                        .child(lbl)
+                                                }),
+                                            ),
+                                    )
+                                    // Tab Width
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(palette.muted.gpui())
+                                                    .child("Tab:"),
+                                            )
+                                            .children([2_u8, 4, 8].into_iter().map(|tw| {
+                                                let active = prefs.tab_width == tw;
+                                                div()
+                                                    .id(("set-tab-w", usize::from(tw)))
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(if active {
+                                                        palette.active.gpui()
+                                                    } else {
+                                                        palette.panel.gpui()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if active {
+                                                        palette.active_border.gpui()
+                                                    } else {
+                                                        palette.border.gpui()
+                                                    })
+                                                    .font_family(crate::theme::active_code_font())
+                                                    .text_xs()
+                                                    .text_color(palette.text.gpui())
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.update_code_typography(
+                                                                true,
+                                                                move |p| p.tab_width = tw,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(format!("{tw}"))
+                                            })),
+                                    ),
+                            )
+                            // Editor Defaults & Whitespace toggles
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(5.0))
+                                    .child(toggle_pill(
+                                        "set-ed-ws",
+                                        if is_tr {
+                                            "Boşlukları Göster"
+                                        } else {
+                                            "Show Whitespace"
+                                        },
+                                        prefs.show_whitespace,
+                                        Box::new(|this, cx| {
+                                            this.update_code_typography(
+                                                false,
+                                                |p| p.show_whitespace = !p.show_whitespace,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(toggle_pill(
+                                        "set-ed-wrap",
+                                        if is_tr {
+                                            "Satır Kaydırma (Wrap)"
+                                        } else {
+                                            "Soft Wrap"
+                                        },
+                                        self.editor.soft_wrap,
+                                        Box::new(|this, cx| {
+                                            this.update_code_typography(
+                                                true,
+                                                |p| p.editor_soft_wrap = !p.editor_soft_wrap,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(toggle_pill(
+                                        "set-ed-lnum",
+                                        if is_tr {
+                                            "Satır Numaraları"
+                                        } else {
+                                            "Line Numbers"
+                                        },
+                                        self.editor.show_line_numbers,
+                                        Box::new(|this, cx| {
+                                            this.update_code_typography(
+                                                false,
+                                                |p| {
+                                                    p.editor_line_numbers = !p.editor_line_numbers;
+                                                },
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(toggle_pill(
+                                        "set-ed-gitm",
+                                        if is_tr {
+                                            "Git Gutter İşaretleri"
+                                        } else {
+                                            "Git Markers"
+                                        },
+                                        self.editor.show_git_markers,
+                                        Box::new(|this, cx| {
+                                            this.update_code_typography(
+                                                false,
+                                                |p| p.editor_git_markers = !p.editor_git_markers,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                    .child(toggle_pill(
+                                        "set-ed-blame",
+                                        if is_tr {
+                                            "Satır İçi Blame"
+                                        } else {
+                                            "Inline Blame"
+                                        },
+                                        self.editor.inline_blame,
+                                        Box::new(|this, cx| {
+                                            this.update_code_typography(
+                                                false,
+                                                |p| p.editor_inline_blame = !p.editor_inline_blame,
+                                                cx,
+                                            );
+                                        }),
+                                    )),
+                            )
+                    })
                     // Background Auto-Fetch Cadence & Scope
                     .child(
                         div()
@@ -1279,7 +1723,7 @@ impl CockpitWorkspace {
                                                     )
                                                     .child(
                                                         crate::workspace::updater_ui::update_menu_label(
-                                                            &self.app_update,
+                                                            &self.updater.state,
                                                             locale,
                                                         ),
                                                     ),
@@ -1288,7 +1732,7 @@ impl CockpitWorkspace {
                             )
                             .when_some(
                                 crate::workspace::updater_ui::update_status_summary(
-                                    &self.app_update,
+                                    &self.updater.state,
                                     locale,
                                 ),
                                 |el, status| {

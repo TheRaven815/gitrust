@@ -79,8 +79,8 @@ impl CockpitWorkspace {
             return;
         };
         self.repo_groups = board.groups;
-        self.repo_board.collapsed = board.collapsed_nested.into_iter().collect();
-        self.repo_board.ungrouped_order = board.ungrouped_order;
+        self.sidebar.repo_board.collapsed = board.collapsed_nested.into_iter().collect();
+        self.sidebar.repo_board.ungrouped_order = board.ungrouped_order;
         self.group_memberships.clear();
         for (gid, wt_id) in board.memberships {
             self.group_memberships.entry(gid).or_default().push(wt_id);
@@ -125,7 +125,7 @@ impl CockpitWorkspace {
     /// Applies an asynchronously collected [`RepoExtraSnapshot`] onto workspace state.
     pub(crate) fn apply_repo_snapshot(&mut self, snap: RepoExtraSnapshot, cx: &mut Context<Self>) {
         self.in_progress_op = snap.in_progress_op;
-        self.detailed_worktrees = snap.detailed_worktrees;
+        self.worktrees.detailed = snap.detailed_worktrees;
         self.detailed_stashes = snap.detailed_stashes;
         self.shelves = snap.shelves;
         self.remotes = snap.remotes;
@@ -197,7 +197,7 @@ impl CockpitWorkspace {
                 }
             }
             CommandId::ApplyRegistryRemoval(impact) => {
-                if self.editor_dirty
+                if self.editor.dirty
                     && self
                         .active_repo()
                         .and_then(|repo| repo.worktree_id)
@@ -219,10 +219,10 @@ impl CockpitWorkspace {
                     match self.registry.apply_removal(impact) {
                         Ok(_) => {
                             if removed_active {
-                                self.editor_file_path = None;
-                                self.editor_tabs.clear();
-                                self.editor_tab_buffers.clear();
-                                self.active_worktree_override = None;
+                                self.editor.file_path = None;
+                                self.editor.tabs.clear();
+                                self.editor.tab_buffers.clear();
+                                self.worktrees.active_override = None;
                                 self.reload_project_files(cx);
                             }
                             self.reload_registered_repos(None, cx);
@@ -316,21 +316,34 @@ impl CockpitWorkspace {
                     } else {
                         ""
                     };
-                    self.dialog_primary_input.update(cx, |field, cx| {
-                        field.set_placeholder(if locale == Locale::Tr { "Ad" } else { "Name" }, cx);
-                        field.set_text(name, cx);
+                    let name_input = Self::new_modal_input(
+                        if locale == Locale::Tr { "Ad" } else { "Name" },
+                        name,
+                        false,
+                        cx,
+                    );
+                    name_input.update(cx, |field, cx| {
                         field.focus(window);
+                        cx.notify();
                     });
-                    self.overlay = Some(ActiveOverlay::ProjectEntryDialog { path, action });
+                    self.overlay = Some(ActiveOverlay::ProjectEntryDialog {
+                        path,
+                        action,
+                        name_input,
+                    });
                 }
             }
             CommandId::SubmitProjectEntry => {
                 use gitrust_core::project_files::ProjectEntryAction;
-                let Some(ActiveOverlay::ProjectEntryDialog { path, action }) = self.overlay.clone()
+                let Some(ActiveOverlay::ProjectEntryDialog {
+                    path,
+                    action,
+                    name_input,
+                }) = self.overlay.clone()
                 else {
                     return true;
                 };
-                let name = self.dialog_primary_input.read(cx).text().trim().to_owned();
+                let name = name_input.read(cx).text().trim().to_owned();
                 if name.is_empty()
                     || name.contains(['/', '\\'])
                     || matches!(name.as_str(), "." | "..")
@@ -362,31 +375,37 @@ impl CockpitWorkspace {
             }
             // ---------------- Groups, Nested Discovery & Batch Fetch ----------------
             CommandId::OpenCreateGroupDialog => {
-                self.dialog_primary_input.update(cx, |f, cx| {
-                    f.set_placeholder(
-                        if locale == Locale::Tr {
-                            "Grup adı (örn. Backend, Mikroservisler)..."
-                        } else {
-                            "Group name (e.g. Backend, Microservices)..."
-                        },
-                        cx,
-                    );
-                    f.clear(cx);
+                let name_input = Self::new_modal_input(
+                    if locale == Locale::Tr {
+                        "Grup adı (örn. Backend, Mikroservisler)..."
+                    } else {
+                        "Group name (e.g. Backend, Microservices)..."
+                    },
+                    "",
+                    false,
+                    cx,
+                );
+                name_input.update(cx, |f, cx| {
                     f.focus(window);
+                    cx.notify();
                 });
-                self.overlay = Some(ActiveOverlay::GroupDialog { rename_id: None });
+                self.overlay = Some(ActiveOverlay::GroupDialog {
+                    rename_id: None,
+                    name_input,
+                });
             }
             CommandId::OpenRenameGroupDialog {
                 group_id,
                 current_name,
             } => {
-                self.dialog_primary_input.update(cx, |f, cx| {
-                    f.set_placeholder("Group name...", cx);
-                    f.set_text(current_name, cx);
+                let name_input = Self::new_modal_input("Group name...", current_name, false, cx);
+                name_input.update(cx, |f, cx| {
                     f.focus(window);
+                    cx.notify();
                 });
                 self.overlay = Some(ActiveOverlay::GroupDialog {
                     rename_id: Some(group_id),
+                    name_input,
                 });
             }
             CommandId::DeleteGroup(group_id) => {
@@ -539,21 +558,21 @@ impl CockpitWorkspace {
                         .to_string_lossy()
                         .into_owned()
                 });
-                self.dialog_primary_input.update(cx, |f, cx| {
-                    f.set_placeholder("Target folder path...", cx);
-                    f.set_text(default_path, cx);
+                let path_input =
+                    Self::new_modal_input("Target folder path...", default_path, false, cx);
+                path_input.update(cx, |f, cx| {
                     f.focus(window);
+                    cx.notify();
                 });
-                self.dialog_secondary_input.update(cx, |f, cx| {
-                    f.set_placeholder("Branch name (e.g. feature/my-wt)...", cx);
-                    f.clear(cx);
-                });
-                self.dialog_tertiary_input.update(cx, |f, cx| {
-                    f.set_placeholder("Start point (optional, default HEAD)...", cx);
-                    f.clear(cx);
-                });
+                let branch_input =
+                    Self::new_modal_input("Branch name (e.g. feature/my-wt)...", "", false, cx);
+                let base_input =
+                    Self::new_modal_input("Start point (optional, default HEAD)...", "", false, cx);
                 self.overlay = Some(ActiveOverlay::CreateWorktreeDialog {
                     create_new_branch: true,
+                    path_input,
+                    branch_input,
+                    base_input,
                 });
             }
             CommandId::SwitchToWorktreeContext { name, path } => {
@@ -601,7 +620,8 @@ impl CockpitWorkspace {
             }
             CommandId::RemoveWorktreeConfirm { path, branch } => {
                 let dirty_count = self
-                    .detailed_worktrees
+                    .worktrees
+                    .detailed
                     .iter()
                     .find(|worktree| worktree.path == Path::new(&path))
                     .map_or(0, |worktree| worktree.dirty_count);
@@ -620,10 +640,11 @@ impl CockpitWorkspace {
             } => {
                 if let Some(main_root) = self.active_main_repo_path() {
                     let active = self
-                        .active_worktree_override
+                        .worktrees
+                        .active_override
                         .as_ref()
                         .is_some_and(|(_, p)| p == Path::new(&path));
-                    if active && self.editor_dirty {
+                    if active && self.editor.dirty {
                         self.push_warn_notice(
                             "Save or discard editor changes before removing this worktree",
                             cx,
@@ -817,10 +838,12 @@ impl CockpitWorkspace {
                     });
                     match preview_merge(&repo_path, &source) {
                         Ok(preview) => {
-                            self.dialog_primary_input.update(cx, |f, cx| {
-                                f.set_placeholder("Custom merge commit message (optional)...", cx);
-                                f.clear(cx);
-                            });
+                            let message_input = Self::new_modal_input(
+                                "Custom merge commit message (optional)...",
+                                "",
+                                false,
+                                cx,
+                            );
                             let default_mode = if preview.can_fast_forward {
                                 MergeMode::Default
                             } else {
@@ -829,6 +852,7 @@ impl CockpitWorkspace {
                             self.overlay = Some(ActiveOverlay::MergeDialog {
                                 preview,
                                 mode: default_mode,
+                                message_input,
                             });
                         }
                         Err(err) => self.push_error_notice(err.to_string(), cx),
@@ -853,7 +877,7 @@ impl CockpitWorkspace {
                         .map(|r| r.active_branch.clone())
                         .filter(|b| !b.trim().is_empty() && b != "HEAD")
                         .unwrap_or_else(|| "HEAD".to_string());
-                    let autostash = !self.working_files.is_empty();
+                    let autostash = !self.changes.working_files.is_empty();
                     self.run_repo_mutation(
                         "Checkout & rebase",
                         move || match gitrust_core::checkout_and_rebase(
@@ -888,14 +912,17 @@ impl CockpitWorkspace {
                             );
                         }
                         Ok(plan) => {
-                            self.dialog_body_input.update(cx, |f, cx| {
-                                f.set_placeholder("New commit message for Reword / Squash...", cx);
-                                f.clear(cx);
-                            });
+                            let message_input = Self::new_modal_input(
+                                "New commit message for Reword / Squash...",
+                                "",
+                                true,
+                                cx,
+                            );
                             self.overlay = Some(ActiveOverlay::InteractiveRebaseDialog {
                                 base_ref: plan.base_ref,
                                 entries: plan.entries,
                                 editing_msg_idx: None,
+                                message_input,
                             });
                         }
                         Err(err) => self.push_error_notice(err.to_string(), cx),
@@ -906,7 +933,8 @@ impl CockpitWorkspace {
                 if !shas.is_empty() {
                     let batch_has_merge = shas.len() > 1
                         && shas.iter().any(|sha| {
-                            self.commits
+                            self.history
+                                .commits
                                 .iter()
                                 .find(|c| c.sha == *sha)
                                 .is_some_and(|c| c.parents.len() > 1)
@@ -954,14 +982,16 @@ impl CockpitWorkspace {
 
             // ---------------- Stash & Independent Patch Shelf ----------------
             CommandId::OpenSaveStashDialog => {
-                self.dialog_primary_input.update(cx, |f, cx| {
-                    f.set_placeholder("Stash message (optional)...", cx);
-                    f.clear(cx);
+                let message_input =
+                    Self::new_modal_input("Stash message (optional)...", "", false, cx);
+                message_input.update(cx, |f, cx| {
                     f.focus(window);
+                    cx.notify();
                 });
                 self.overlay = Some(ActiveOverlay::SaveStashDialog {
                     include_untracked: true,
                     keep_index: false,
+                    message_input,
                 });
             }
             CommandId::SelectStashRef(stash_ref) => {
@@ -1061,21 +1091,31 @@ impl CockpitWorkspace {
                 }
             }
             CommandId::OpenStashBranchDialog(stash_ref) => {
-                self.dialog_primary_input.update(cx, |f, cx| {
-                    f.set_placeholder("New branch name (e.g. recover/wip)...", cx);
-                    f.clear(cx);
+                let branch_input =
+                    Self::new_modal_input("New branch name (e.g. recover/wip)...", "", false, cx);
+                branch_input.update(cx, |f, cx| {
                     f.focus(window);
+                    cx.notify();
                 });
-                self.overlay = Some(ActiveOverlay::StashBranchDialog { stash_ref });
+                self.overlay = Some(ActiveOverlay::StashBranchDialog {
+                    stash_ref,
+                    branch_input,
+                });
             }
             CommandId::OpenShelveFilesDialog => {
-                self.dialog_primary_input.update(cx, |f, cx| {
-                    f.set_placeholder("Shelf bundle title (e.g. WIP experiment)...", cx);
-                    f.clear(cx);
+                let name_input = Self::new_modal_input(
+                    "Shelf bundle title (e.g. WIP experiment)...",
+                    "",
+                    false,
+                    cx,
+                );
+                name_input.update(cx, |f, cx| {
                     f.focus(window);
+                    cx.notify();
                 });
                 self.overlay = Some(ActiveOverlay::ShelveFilesDialog {
                     revert_working_tree: true,
+                    name_input,
                 });
             }
             CommandId::SelectShelfId(shelf_id) => {
@@ -1174,9 +1214,9 @@ impl CockpitWorkspace {
                 self.run_revision_compare(cx);
             }
             CommandId::SelectAllCommits => {
-                self.selected_commit_indices.clear();
-                for i in 0..self.commits.len().min(60) {
-                    self.selected_commit_indices.insert(i);
+                self.history.selected_commit_indices.clear();
+                for i in 0..self.history.commits.len().min(60) {
+                    self.history.selected_commit_indices.insert(i);
                 }
                 self.refresh_multi_commit_summary(cx);
             }
@@ -1184,12 +1224,21 @@ impl CockpitWorkspace {
             // ---------------- Surgical File-Level Commit Operations (P1.6) ----------------
             CommandId::OpenExtractCommitFileDialog { commit_sha, path } => {
                 let default_msg = format!("extract({path}): split changes");
-                self.dialog_primary_input.update(cx, |f, cx| {
-                    f.set_placeholder("New commit message for extracted changes...", cx);
-                    f.set_text(default_msg, cx);
+                let message_input = Self::new_modal_input(
+                    "New commit message for extracted changes...",
+                    default_msg,
+                    false,
+                    cx,
+                );
+                message_input.update(cx, |f, cx| {
                     f.focus(window);
+                    cx.notify();
                 });
-                self.overlay = Some(ActiveOverlay::ExtractCommitFileDialog { commit_sha, path });
+                self.overlay = Some(ActiveOverlay::ExtractCommitFileDialog {
+                    commit_sha,
+                    path,
+                    message_input,
+                });
                 cx.notify();
             }
             CommandId::DropCommitFile { commit_sha, path } => {
@@ -1373,41 +1422,44 @@ impl CockpitWorkspace {
                 self.refresh_active_repo(cx);
             }
             CommandId::OpenAddRemoteDialog => {
-                self.dialog_primary_input.update(cx, |f, cx| {
-                    f.set_placeholder("Remote name (e.g. upstream)...", cx);
-                    f.clear(cx);
+                let name_input =
+                    Self::new_modal_input("Remote name (e.g. upstream)...", "", false, cx);
+                name_input.update(cx, |f, cx| {
                     f.focus(window);
+                    cx.notify();
                 });
-                self.dialog_secondary_input.update(cx, |f, cx| {
-                    f.set_placeholder("Fetch URL (https:// or git@...)...", cx);
-                    f.clear(cx);
+                let fetch_url_input =
+                    Self::new_modal_input("Fetch URL (https:// or git@...)...", "", false, cx);
+                let push_url_input = Self::new_modal_input(
+                    "Push URL (optional, defaults to fetch URL)...",
+                    "",
+                    false,
+                    cx,
+                );
+                self.overlay = Some(ActiveOverlay::RemoteDialog {
+                    editing_name: None,
+                    name_input,
+                    fetch_url_input,
+                    push_url_input,
                 });
-                self.dialog_tertiary_input.update(cx, |f, cx| {
-                    f.set_placeholder("Push URL (optional, defaults to fetch URL)...", cx);
-                    f.clear(cx);
-                });
-                self.overlay = Some(ActiveOverlay::RemoteDialog { editing_name: None });
             }
             CommandId::OpenEditRemoteDialog {
                 name,
                 fetch_url,
                 push_url,
             } => {
-                self.dialog_primary_input.update(cx, |f, cx| {
-                    f.set_placeholder("Remote name...", cx);
-                    f.set_text(name.clone(), cx);
+                let name_input = Self::new_modal_input("Remote name...", name.clone(), false, cx);
+                name_input.update(cx, |f, cx| {
                     f.focus(window);
+                    cx.notify();
                 });
-                self.dialog_secondary_input.update(cx, |f, cx| {
-                    f.set_placeholder("Fetch URL...", cx);
-                    f.set_text(fetch_url, cx);
-                });
-                self.dialog_tertiary_input.update(cx, |f, cx| {
-                    f.set_placeholder("Push URL...", cx);
-                    f.set_text(push_url, cx);
-                });
+                let fetch_url_input = Self::new_modal_input("Fetch URL...", fetch_url, false, cx);
+                let push_url_input = Self::new_modal_input("Push URL...", push_url, false, cx);
                 self.overlay = Some(ActiveOverlay::RemoteDialog {
                     editing_name: Some(name),
+                    name_input,
+                    fetch_url_input,
+                    push_url_input,
                 });
             }
             CommandId::RemoveRemoteConfirm(name) => {
@@ -1871,15 +1923,16 @@ impl CockpitWorkspace {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
-        if self.selected_commit_indices.len() < 2 {
-            self.multi_commit_summary = None;
+        if self.history.selected_commit_indices.len() < 2 {
+            self.history.multi_commit_summary = None;
             cx.notify();
             return;
         }
         let shas: Vec<String> = self
+            .history
             .selected_commit_indices
             .iter()
-            .filter_map(|&idx| self.commits.get(idx).map(|c| c.sha.clone()))
+            .filter_map(|&idx| self.history.commits.get(idx).map(|c| c.sha.clone()))
             .collect();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -1888,7 +1941,7 @@ impl CockpitWorkspace {
                 .await;
             let _ = this.update(cx, |ws, cx| {
                 if let Ok(summary) = res {
-                    ws.multi_commit_summary = Some(summary);
+                    ws.history.multi_commit_summary = Some(summary);
                 }
                 cx.notify();
             });
@@ -1901,9 +1954,10 @@ impl CockpitWorkspace {
             return;
         };
         let shas: Vec<String> = self
+            .history
             .selected_commit_indices
             .iter()
-            .filter_map(|&idx| self.commits.get(idx).map(|c| c.sha.clone()))
+            .filter_map(|&idx| self.history.commits.get(idx).map(|c| c.sha.clone()))
             .collect();
         if shas.is_empty() {
             return;
@@ -2154,14 +2208,14 @@ impl CockpitWorkspace {
             .active_repo()
             .is_some_and(|r| r.path.eq_ignore_ascii_case(&path));
         if is_main {
-            self.active_worktree_override = None;
+            self.worktrees.active_override = None;
         } else {
-            self.active_worktree_override = Some((name.to_string(), PathBuf::from(&path)));
+            self.worktrees.active_override = Some((name.to_string(), PathBuf::from(&path)));
         }
-        self.editor_file_path = None;
-        self.editor_dirty = false;
-        self.editor_tabs.clear();
-        self.editor_tab_buffers.clear();
+        self.editor.file_path = None;
+        self.editor.dirty = false;
+        self.editor.tabs.clear();
+        self.editor.tab_buffers.clear();
         self.reload_project_files(cx);
         self.status_bar.update(cx, |bar, cx| {
             bar.set_worktree_path(path, cx);
@@ -2179,7 +2233,7 @@ impl CockpitWorkspace {
     }
 
     pub(crate) fn open_project_file_in_viewer(&mut self, rel_path: &str, cx: &mut Context<Self>) {
-        if self.editor_file_path.as_deref() == Some(rel_path) {
+        if self.editor.file_path.as_deref() == Some(rel_path) {
             self.center_tab = CenterTab::FileViewer;
             cx.notify();
             return;
@@ -2199,8 +2253,8 @@ impl CockpitWorkspace {
         let Some(repo) = self.active_real_repo_path() else {
             return;
         };
-        self.file_viewer_seq = self.file_viewer_seq.wrapping_add(1);
-        let seq = self.file_viewer_seq;
+        self.editor.viewer_seq = self.editor.viewer_seq.wrapping_add(1);
+        let seq = self.editor.viewer_seq;
         let label = format!("{}:{path}", sha.chars().take(7).collect::<String>());
         cx.spawn(async move |this, cx| {
             let root = repo.clone();
@@ -2211,25 +2265,26 @@ impl CockpitWorkspace {
                 })
                 .await;
             let _ = this.update(cx, |ws, cx| {
-                if ws.file_viewer_seq != seq || ws.active_real_repo_path().as_ref() != Some(&repo) {
+                if ws.editor.viewer_seq != seq || ws.active_real_repo_path().as_ref() != Some(&repo)
+                {
                     return;
                 }
                 match result {
                     Ok(content) => {
                         ws.center_tab = CenterTab::FileViewer;
-                        ws.editor_file_path = Some(label);
-                        ws.editor_crlf = content.contains("\r\n");
-                        ws.editor_file_content = content.replace("\r\n", "\n");
-                        ws.editor_edit_mode = false;
-                        ws.editor_dirty = false;
-                        ws.editor_inline_blame = false;
-                        ws.editor_markdown_mode = MarkdownMode::Source;
-                        ws.editor_gutter_diff = gitrust_core::FileGutterDiff::default();
-                        ws.editor_markdown = std::sync::Arc::default();
-                        ws.editor_markdown_list.reset(0);
-                        ws.editor_markdown_scroll_index = 0;
-                        ws.editor_buffer_input.update(cx, |field, cx| {
-                            field.load_code_document(ws.editor_file_content.clone(), cx);
+                        ws.editor.file_path = Some(label);
+                        ws.editor.crlf = content.contains("\r\n");
+                        ws.editor.file_content = content.replace("\r\n", "\n");
+                        ws.editor.edit_mode = false;
+                        ws.editor.dirty = false;
+                        ws.editor.inline_blame = false;
+                        ws.editor.markdown_mode = MarkdownMode::Source;
+                        ws.editor.gutter_diff = gitrust_core::FileGutterDiff::default();
+                        ws.editor.markdown = std::sync::Arc::default();
+                        ws.editor.markdown_list.reset(0);
+                        ws.editor.markdown_scroll_index = 0;
+                        ws.editor.buffer_input.update(cx, |field, cx| {
+                            field.load_code_document(ws.editor.file_content.clone(), cx);
                             field.set_code_readonly(true, cx);
                         });
                         cx.notify();
@@ -2249,8 +2304,8 @@ impl CockpitWorkspace {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
-        self.file_viewer_seq = self.file_viewer_seq.wrapping_add(1);
-        let seq = self.file_viewer_seq;
+        self.editor.viewer_seq = self.editor.viewer_seq.wrapping_add(1);
+        let seq = self.editor.viewer_seq;
         let rel_owned = rel_path.to_string();
         let repo_for_bg = repo_path.clone();
 
@@ -2266,7 +2321,7 @@ impl CockpitWorkspace {
                 .await;
 
             let _ = this.update(cx, |ws, cx| {
-                if ws.file_viewer_seq != seq
+                if ws.editor.viewer_seq != seq
                     || ws.active_real_repo_path().as_deref() != Some(repo_path.as_path())
                 {
                     return;
@@ -2274,55 +2329,58 @@ impl CockpitWorkspace {
                 match loaded {
                     Ok((path, content, gutter)) => {
                         let is_md = gitrust_core::markdown::is_markdown_path(&path);
-                        if let Some(old) = ws.editor_file_path.take()
-                            && ws.editor_buffer_input.read(cx).text() == ws.editor_file_content
+                        if let Some(old) = ws.editor.file_path.take()
+                            && ws.editor.buffer_input.read(cx).text() == ws.editor.file_content
                         {
-                            ws.editor_tab_buffers
-                                .insert(old, ws.editor_buffer_input.read(cx).code_tab_buffer());
-                            if ws.editor_tab_buffers.len() > 8
+                            ws.editor
+                                .tab_buffers
+                                .insert(old, ws.editor.buffer_input.read(cx).code_tab_buffer());
+                            if ws.editor.tab_buffers.len() > 8
                                 && let Some(oldest) = ws
-                                    .editor_tabs
+                                    .editor
+                                    .tabs
                                     .iter()
-                                    .find(|key| ws.editor_tab_buffers.contains_key(key.as_str()))
+                                    .find(|key| ws.editor.tab_buffers.contains_key(key.as_str()))
                                     .cloned()
                             {
-                                ws.editor_tab_buffers.remove(&oldest);
+                                ws.editor.tab_buffers.remove(&oldest);
                             }
                         }
-                        if !ws.editor_tabs.contains(&path) {
-                            ws.editor_tabs.push(path.clone());
+                        if !ws.editor.tabs.contains(&path) {
+                            ws.editor.tabs.push(path.clone());
                         }
-                        let tab_buffer = ws.editor_tab_buffers.remove(&path);
-                        ws.editor_file_path = Some(path);
-                        ws.editor_crlf = content
+                        let tab_buffer = ws.editor.tab_buffers.remove(&path);
+                        ws.editor.file_path = Some(path);
+                        ws.editor.crlf = content
                             .as_bytes()
                             .windows(2)
                             .filter(|pair| *pair == b"\r\n")
                             .count()
                             > content.bytes().filter(|&byte| byte == b'\n').count() / 2;
                         let content = content.replace("\r\n", "\n");
-                        ws.editor_file_content.clone_from(&content);
-                        ws.editor_dirty = false;
-                        ws.editor_markdown_mode = if is_md {
+                        ws.editor.file_content.clone_from(&content);
+                        ws.editor.dirty = false;
+                        ws.editor.markdown_mode = if is_md {
                             MarkdownMode::Preview
                         } else {
                             MarkdownMode::Source
                         };
-                        ws.editor_markdown = std::sync::Arc::default();
-                        ws.editor_markdown_list.reset(0);
-                        ws.editor_markdown_scroll_index = 0;
-                        ws.editor_edit_mode = true;
-                        ws.editor_inline_blame = false;
-                        ws.editor_buffer_input.update(cx, |f, cx| {
+                        ws.editor.markdown = std::sync::Arc::default();
+                        ws.editor.markdown_list.reset(0);
+                        ws.editor.markdown_scroll_index = 0;
+                        ws.editor.edit_mode = true;
+                        ws.editor.inline_blame = false;
+                        ws.editor.buffer_input.update(cx, |f, cx| {
                             f.load_code_document(content, cx);
                             f.set_code_readonly(false, cx);
                             if let Some(tab) = tab_buffer.filter(|tab| tab.text() == f.text()) {
                                 f.restore_code_tab_buffer(tab, cx);
                             }
                         });
-                        ws.editor_buffer_input
+                        ws.editor
+                            .buffer_input
                             .update(cx, |f, cx| f.set_code_markers(&gutter, cx));
-                        ws.editor_gutter_diff = gutter;
+                        ws.editor.gutter_diff = gutter;
                         ws.center_tab = CenterTab::FileViewer;
                         cx.notify();
                     }
@@ -2334,17 +2392,17 @@ impl CockpitWorkspace {
     }
 
     pub(crate) fn schedule_editor_preview(&mut self, cx: &mut Context<Self>) {
-        self.editor_preview_task = None;
+        self.editor.preview_task = None;
         let (Some(root), Some(path)) =
-            (self.active_real_repo_path(), self.editor_file_path.clone())
+            (self.active_real_repo_path(), self.editor.file_path.clone())
         else {
             return;
         };
-        let source = self.editor_buffer_input.read(cx).text().to_owned();
-        let seq = self.file_viewer_seq;
+        let source = self.editor.buffer_input.read(cx).text().to_owned();
+        let seq = self.editor.viewer_seq;
         let dark = active_palette().resolved.is_dark();
         let is_md = gitrust_core::markdown::is_markdown_path(&path);
-        self.editor_preview_task = Some(cx.spawn(async move |this, cx| {
+        self.editor.preview_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(std::time::Duration::from_millis(40))
                 .await;
@@ -2362,8 +2420,8 @@ impl CockpitWorkspace {
                 })
                 .await;
             let _ = this.update(cx, |ws, cx| {
-                if ws.file_viewer_seq == seq && ws.editor_buffer_input.read(cx).text() == source {
-                    ws.editor_buffer_input.update(cx, |field, cx| {
+                if ws.editor.viewer_seq == seq && ws.editor.buffer_input.read(cx).text() == source {
+                    ws.editor.buffer_input.update(cx, |field, cx| {
                         field.set_code_highlight(highlight.lines, cx);
                     });
                 }
@@ -2379,17 +2437,18 @@ impl CockpitWorkspace {
                     })
                     .await;
                 let _ = this.update(cx, |ws, cx| {
-                    if ws.file_viewer_seq == seq {
-                        let old_len = ws.editor_markdown.blocks.len();
+                    if ws.editor.viewer_seq == seq {
+                        let old_len = ws.editor.markdown.blocks.len();
                         let len = document.blocks.len();
                         if old_len == 0 {
-                            ws.editor_markdown_list.reset(len);
+                            ws.editor.markdown_list.reset(len);
                         } else if len != old_len {
                             let retained = len.min(old_len);
-                            ws.editor_markdown_list
+                            ws.editor
+                                .markdown_list
                                 .splice(retained..old_len, len - retained);
                         }
-                        ws.editor_markdown = std::sync::Arc::new(document);
+                        ws.editor.markdown = std::sync::Arc::new(document);
                         cx.notify();
                     }
                 });
@@ -2406,16 +2465,16 @@ impl CockpitWorkspace {
         pending_after: Option<PendingDirtyAction>,
         cx: &mut Context<Self>,
     ) {
-        if !self.editor_edit_mode {
+        if !self.editor.edit_mode {
             return;
         }
         let (Some(repo_path), Some(rel_path)) =
-            (self.active_real_repo_path(), self.editor_file_path.clone())
+            (self.active_real_repo_path(), self.editor.file_path.clone())
         else {
             return;
         };
-        let text = self.editor_buffer_input.read(cx).text().to_string();
-        let crlf = self.editor_crlf;
+        let text = self.editor.buffer_input.read(cx).text().to_string();
+        let crlf = self.editor.crlf;
         self.spawn_repo_write(
             format!("Saving {rel_path}..."),
             move || {
@@ -2430,17 +2489,18 @@ impl CockpitWorkspace {
             },
             move |ws, res, cx| match res {
                 Ok((rel_path, text, gutter)) => {
-                    if ws.editor_file_path.as_deref() != Some(rel_path.as_str()) {
+                    if ws.editor.file_path.as_deref() != Some(rel_path.as_str()) {
                         return;
                     }
-                    ws.editor_dirty = ws.editor_buffer_input.read(cx).text() != text;
-                    ws.editor_file_content = text;
-                    ws.editor_buffer_input
+                    ws.editor.dirty = ws.editor.buffer_input.read(cx).text() != text;
+                    ws.editor.file_content = text;
+                    ws.editor
+                        .buffer_input
                         .update(cx, |f, cx| f.set_code_markers(&gutter, cx));
-                    ws.editor_gutter_diff = gutter;
+                    ws.editor.gutter_diff = gutter;
                     ws.push_ok_notice(format!("Saved {rel_path}"), cx);
                     ws.refresh_active_repo(cx);
-                    if !ws.editor_dirty
+                    if !ws.editor.dirty
                         && let Some(pending) = pending_after
                     {
                         ws.execute_pending_dirty_action(pending, None, cx);
@@ -2454,21 +2514,23 @@ impl CockpitWorkspace {
 
     pub(crate) fn revert_active_editor_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
         let Some(hunk) = self
-            .editor_gutter_diff
+            .editor
+            .gutter_diff
             .hunks
             .iter()
             .find(|hunk| hunk.hunk_index == hunk_idx)
         else {
             return;
         };
-        let text = self.editor_buffer_input.read(cx).text();
-        if text != self.editor_file_content {
+        let text = self.editor.buffer_input.read(cx).text();
+        if text != self.editor.file_content {
             self.push_warn_notice("Save or undo local edits before reverting a Git hunk", cx);
             return;
         }
         match gitrust_core::analysis::rollback_hunk_in_text(text, hunk) {
             Ok(text) => self
-                .editor_buffer_input
+                .editor
+                .buffer_input
                 .update(cx, |f, cx| f.set_text(text, cx)),
             Err(err) => self.push_error_notice(err.to_string(), cx),
         }
@@ -2685,7 +2747,11 @@ impl CockpitWorkspace {
                         })))));
                 Some(Self::dialog_backdrop(card, cx))
             }
-            ActiveOverlay::ProjectEntryDialog { path, action } => {
+            ActiveOverlay::ProjectEntryDialog {
+                path,
+                action,
+                name_input,
+            } => {
                 use gitrust_core::project_files::ProjectEntryAction;
                 let title = match action {
                     ProjectEntryAction::CreateFile => {
@@ -2719,7 +2785,7 @@ impl CockpitWorkspace {
                             .text_color(palette.muted.gpui())
                             .child(if path.is_empty() { "/".into() } else { path }),
                     )
-                    .child(self.dialog_primary_input.clone())
+                    .child(name_input)
                     .child(
                         div()
                             .flex()
@@ -2736,16 +2802,20 @@ impl CockpitWorkspace {
                     );
                 Some(Self::dialog_backdrop(card, cx))
             }
-            ActiveOverlay::GroupDialog { rename_id } => {
+            ActiveOverlay::GroupDialog {
+                rename_id,
+                name_input,
+            } => {
                 let title = match (rename_id.is_some(), is_tr) {
                     (true, true) => "Depo Grubunu Yeniden Adlandır",
                     (true, false) => "Rename Repository Group",
                     (false, true) => "Yeni Depo Grubu Oluştur",
                     (false, false) => "Create Repository Group",
                 };
+                let name_input_submit = name_input.clone();
                 let card = Self::dialog_card(400.0)
                     .child(Self::dialog_title(title))
-                    .child(self.dialog_primary_input.clone())
+                    .child(name_input)
                     .child(
                         div()
                             .flex()
@@ -2757,12 +2827,7 @@ impl CockpitWorkspace {
                                 "op-group-submit",
                                 if is_tr { "Kaydet" } else { "Save" },
                                 cx.listener(move |this, _, _, cx| {
-                                    let name = this
-                                        .dialog_primary_input
-                                        .read(cx)
-                                        .text()
-                                        .trim()
-                                        .to_string();
+                                    let name = name_input_submit.read(cx).text().trim().to_string();
                                     if name.is_empty() {
                                         return;
                                     }
@@ -3069,8 +3134,17 @@ impl CockpitWorkspace {
                 Some(Self::dialog_backdrop(card, cx))
             }
 
-            ActiveOverlay::CreateWorktreeDialog { create_new_branch } => {
-                let card = Self::dialog_card(460.0)
+            ActiveOverlay::CreateWorktreeDialog {
+                create_new_branch,
+                path_input,
+                branch_input,
+                base_input,
+            } => {
+                let path_browse = path_input.clone();
+                let path_submit = path_input.clone();
+                let branch_submit = branch_input.clone();
+                let base_submit = base_input.clone();
+                let card = Self::dialog_card(480.0)
                     .child(Self::dialog_title(if is_tr {
                         "Yeni Git Worktree Oluştur"
                     } else {
@@ -3081,13 +3155,31 @@ impl CockpitWorkspace {
                     } else {
                         "Target Folder Path"
                     }))
-                    .child(self.dialog_primary_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(div().flex_1().min_w_0().child(path_input))
+                            .child(Self::dialog_secondary_btn(
+                                "op-wt-browse-path",
+                                if is_tr { "Gözat…" } else { "Browse…" },
+                                cx.listener(move |_this, _, _, cx| {
+                                    Self::pick_native_directory_into(
+                                        "Select Worktree Folder",
+                                        path_browse.clone(),
+                                        None,
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    )
                     .child(Self::dialog_field_label(if is_tr {
                         "Branch Adı"
                     } else {
                         "Branch Name"
                     }))
-                    .child(self.dialog_secondary_input.clone())
+                    .child(branch_input)
                     .child(
                         div()
                             .id("op-wt-new-branch-toggle")
@@ -3102,6 +3194,7 @@ impl CockpitWorkspace {
                                 cx.listener(|this, _, _, cx| {
                                     if let Some(ActiveOverlay::CreateWorktreeDialog {
                                         create_new_branch,
+                                        ..
                                     }) = &mut this.overlay
                                     {
                                         *create_new_branch = !*create_new_branch;
@@ -3122,7 +3215,7 @@ impl CockpitWorkspace {
                         } else {
                             "Start Point (optional, default HEAD)"
                         }))
-                        .child(self.dialog_tertiary_input.clone())
+                        .child(base_input)
                     })
                     .child(
                         div()
@@ -3138,24 +3231,9 @@ impl CockpitWorkspace {
                                     let Some(main_root) = this.active_main_repo_path() else {
                                         return;
                                     };
-                                    let path = this
-                                        .dialog_primary_input
-                                        .read(cx)
-                                        .text()
-                                        .trim()
-                                        .to_string();
-                                    let branch = this
-                                        .dialog_secondary_input
-                                        .read(cx)
-                                        .text()
-                                        .trim()
-                                        .to_string();
-                                    let sp = this
-                                        .dialog_tertiary_input
-                                        .read(cx)
-                                        .text()
-                                        .trim()
-                                        .to_string();
+                                    let path = path_submit.read(cx).text().trim().to_string();
+                                    let branch = branch_submit.read(cx).text().trim().to_string();
+                                    let sp = base_submit.read(cx).text().trim().to_string();
                                     this.overlay = None;
                                     let res = create_worktree(
                                         &main_root,
@@ -3409,7 +3487,7 @@ impl CockpitWorkspace {
                                                 || "worktree".to_string(),
                                                 |s| s.to_string_lossy().into_owned(),
                                             );
-                                            ws.active_worktree_override = Some((name, wt_for_cb));
+                                            ws.worktrees.active_override = Some((name, wt_for_cb));
                                             ws.center_tab = CenterTab::Conflicts;
                                             ws.push_warn_notice(
                                                 format!(
@@ -3582,7 +3660,12 @@ impl CockpitWorkspace {
                 Some(Self::dialog_backdrop(card, cx))
             }
 
-            ActiveOverlay::MergeDialog { preview, mode } => {
+            ActiveOverlay::MergeDialog {
+                preview,
+                mode,
+                message_input,
+            } => {
+                let msg_submit = message_input.clone();
                 let source = preview.source_ref.clone();
                 let mut commits_box = div()
                     .id("op-merge-commits")
@@ -3692,7 +3775,7 @@ impl CockpitWorkspace {
                     )
                     .child(mode_row)
                     .child(commits_box)
-                    .child(self.dialog_primary_input.clone())
+                    .child(message_input)
                     .child(
                         div()
                             .flex()
@@ -3707,12 +3790,7 @@ impl CockpitWorkspace {
                                     let Some(repo_path) = this.active_real_repo_path() else {
                                         return;
                                     };
-                                    let msg = this
-                                        .dialog_primary_input
-                                        .read(cx)
-                                        .text()
-                                        .trim()
-                                        .to_string();
+                                    let msg = msg_submit.read(cx).text().trim().to_string();
                                     let src = source.clone();
                                     this.overlay = None;
                                     this.spawn_repo_write(
@@ -3760,6 +3838,7 @@ impl CockpitWorkspace {
                 base_ref,
                 entries,
                 editing_msg_idx,
+                message_input,
             } => {
                 let mut rows = div()
                     .id("op-rebase-rows")
@@ -3823,6 +3902,7 @@ impl CockpitWorkspace {
                                                         ActiveOverlay::InteractiveRebaseDialog {
                                                             entries,
                                                             editing_msg_idx,
+                                                            message_input,
                                                             ..
                                                         },
                                                     ) = &mut this.overlay
@@ -3841,12 +3921,10 @@ impl CockpitWorkspace {
                                                                 .unwrap_or_else(|| {
                                                                     row.summary.clone()
                                                                 });
-                                                            this.dialog_body_input.update(
-                                                                cx,
-                                                                |f, cx| {
-                                                                    f.set_text(seed, cx);
-                                                                },
-                                                            );
+                                                            let input_clone = message_input.clone();
+                                                            input_clone.update(cx, |f, cx| {
+                                                                f.set_text(seed, cx);
+                                                            });
                                                         }
                                                         cx.notify();
                                                     }
@@ -3946,6 +4024,7 @@ impl CockpitWorkspace {
                     .child(rows);
 
                 if let Some(edit_i) = editing_msg_idx {
+                    let msg_input_save = message_input.clone();
                     card = card.child(
                         div()
                             .flex()
@@ -3956,7 +4035,7 @@ impl CockpitWorkspace {
                             } else {
                                 "Reword / Squash Commit Message"
                             }))
-                            .child(self.dialog_body_input.clone())
+                            .child(message_input)
                             .child(div().flex().justify_end().child(Self::dialog_secondary_btn(
                                 "op-rb-apply-msg",
                                 if is_tr {
@@ -3965,8 +4044,7 @@ impl CockpitWorkspace {
                                     "Save Message to Row"
                                 },
                                 cx.listener(move |this, _, _, cx| {
-                                    let txt =
-                                        this.dialog_body_input.read(cx).text().trim().to_string();
+                                    let txt = msg_input_save.read(cx).text().trim().to_string();
                                     if let Some(ActiveOverlay::InteractiveRebaseDialog {
                                         entries,
                                         editing_msg_idx,
@@ -4357,14 +4435,16 @@ impl CockpitWorkspace {
             ActiveOverlay::SaveStashDialog {
                 include_untracked,
                 keep_index,
+                message_input,
             } => {
+                let msg_submit = message_input.clone();
                 let card = Self::dialog_card(420.0)
                     .child(Self::dialog_title(if is_tr {
                         "Değişiklikleri Stash Olarak Kaydet"
                     } else {
                         "Save Working Tree to Stash"
                     }))
-                    .child(self.dialog_primary_input.clone())
+                    .child(message_input)
                     .child(
                         div()
                             .id("op-stash-u")
@@ -4434,12 +4514,7 @@ impl CockpitWorkspace {
                                     let Some(repo_path) = this.active_real_repo_path() else {
                                         return;
                                     };
-                                    let msg = this
-                                        .dialog_primary_input
-                                        .read(cx)
-                                        .text()
-                                        .trim()
-                                        .to_string();
+                                    let msg = msg_submit.read(cx).text().trim().to_string();
                                     this.overlay = None;
                                     this.spawn_repo_write(
                                         "Saving stash...",
@@ -4462,7 +4537,11 @@ impl CockpitWorkspace {
                 Some(Self::dialog_backdrop(card, cx))
             }
 
-            ActiveOverlay::StashBranchDialog { stash_ref } => {
+            ActiveOverlay::StashBranchDialog {
+                stash_ref,
+                branch_input,
+            } => {
+                let branch_submit = branch_input.clone();
                 let card = Self::dialog_card(420.0)
                     .child(Self::dialog_title(&format!("Branch from {stash_ref}")))
                     .child(Self::dialog_field_label(if is_tr {
@@ -4470,7 +4549,7 @@ impl CockpitWorkspace {
                     } else {
                         "New Branch Name (Created from original stash base)"
                     }))
-                    .child(self.dialog_primary_input.clone())
+                    .child(branch_input)
                     .child(
                         div()
                             .flex()
@@ -4489,12 +4568,7 @@ impl CockpitWorkspace {
                                     let Some(repo_path) = this.active_real_repo_path() else {
                                         return;
                                     };
-                                    let br = this
-                                        .dialog_primary_input
-                                        .read(cx)
-                                        .text()
-                                        .trim()
-                                        .to_string();
+                                    let br = branch_submit.read(cx).text().trim().to_string();
                                     let st = stash_ref.clone();
                                     let ok_msg = format!("Created branch '{br}' from {st}");
                                     this.overlay = None;
@@ -4512,15 +4586,22 @@ impl CockpitWorkspace {
 
             ActiveOverlay::ShelveFilesDialog {
                 revert_working_tree,
+                name_input,
             } => {
+                let name_submit = name_input.clone();
                 let selected_paths: Vec<String> = self
+                    .changes
                     .working_files
                     .iter()
-                    .filter(|f| self.unified_selection.is_selected(&f.path))
+                    .filter(|f| self.changes.unified_selection.is_selected(&f.path))
                     .map(|f| f.path.clone())
                     .collect();
                 let effective_paths = if selected_paths.is_empty() {
-                    self.working_files.iter().map(|f| f.path.clone()).collect()
+                    self.changes
+                        .working_files
+                        .iter()
+                        .map(|f| f.path.clone())
+                        .collect()
                 } else {
                     selected_paths
                 };
@@ -4539,7 +4620,7 @@ impl CockpitWorkspace {
                                 "{count} file(s) will be stored in <git-common-dir>/gitrust-shelf/ (refs/stash untouched)."
                             )),
                     )
-                    .child(self.dialog_primary_input.clone())
+                    .child(name_input)
                     .child(
                         div()
                             .id("op-shelf-revert-toggle")
@@ -4553,6 +4634,7 @@ impl CockpitWorkspace {
                                 cx.listener(|this, _, _, cx| {
                                     if let Some(ActiveOverlay::ShelveFilesDialog {
                                         revert_working_tree,
+                                        ..
                                     }) = &mut this.overlay
                                     {
                                         *revert_working_tree = !*revert_working_tree;
@@ -4581,8 +4663,7 @@ impl CockpitWorkspace {
                                     let Some(repo_path) = this.active_real_repo_path() else {
                                         return;
                                     };
-                                    let title =
-                                        this.dialog_primary_input.read(cx).text().trim().to_string();
+                                    let title = name_submit.read(cx).text().trim().to_string();
                                     let paths_bg = effective_paths.clone();
                                     this.overlay = None;
                                     this.spawn_repo_write(
@@ -4611,8 +4692,16 @@ impl CockpitWorkspace {
                 Some(Self::dialog_backdrop(card, cx))
             }
 
-            ActiveOverlay::RemoteDialog { editing_name } => {
+            ActiveOverlay::RemoteDialog {
+                editing_name,
+                name_input,
+                fetch_url_input,
+                push_url_input,
+            } => {
                 let is_edit = editing_name.is_some();
+                let name_submit = name_input.clone();
+                let fetch_submit = fetch_url_input.clone();
+                let push_submit = push_url_input.clone();
                 let card = Self::dialog_card(460.0)
                     .child(Self::dialog_title(match (is_edit, is_tr) {
                         (true, true) => "Remote Düzenle",
@@ -4621,11 +4710,11 @@ impl CockpitWorkspace {
                         (false, false) => "Add Remote",
                     }))
                     .child(Self::dialog_field_label("Name"))
-                    .child(self.dialog_primary_input.clone())
+                    .child(name_input)
                     .child(Self::dialog_field_label("Fetch URL"))
-                    .child(self.dialog_secondary_input.clone())
+                    .child(fetch_url_input)
                     .child(Self::dialog_field_label("Push URL (optional)"))
-                    .child(self.dialog_tertiary_input.clone())
+                    .child(push_url_input)
                     .child(
                         div()
                             .flex()
@@ -4640,24 +4729,9 @@ impl CockpitWorkspace {
                                     let Some(repo_path) = this.active_real_repo_path() else {
                                         return;
                                     };
-                                    let name = this
-                                        .dialog_primary_input
-                                        .read(cx)
-                                        .text()
-                                        .trim()
-                                        .to_string();
-                                    let fetch = this
-                                        .dialog_secondary_input
-                                        .read(cx)
-                                        .text()
-                                        .trim()
-                                        .to_string();
-                                    let push = this
-                                        .dialog_tertiary_input
-                                        .read(cx)
-                                        .text()
-                                        .trim()
-                                        .to_string();
+                                    let name = name_submit.read(cx).text().trim().to_string();
+                                    let fetch = fetch_submit.read(cx).text().trim().to_string();
+                                    let push = push_submit.read(cx).text().trim().to_string();
                                     let push_opt = (!push.is_empty()).then_some(push.as_str());
                                     this.overlay = None;
                                     let res = if let Some(ref old_name) = editing_name {

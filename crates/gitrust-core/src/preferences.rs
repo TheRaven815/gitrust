@@ -60,6 +60,38 @@ pub enum InspectorDockPref {
     Hidden,
 }
 
+/// Preset line-height density tiers for code and diff surfaces.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LineHeightDensity {
+    Compact,
+    #[default]
+    Default,
+    Relaxed,
+}
+
+impl LineHeightDensity {
+    /// Returns the numeric line-height multiplier for this density tier.
+    pub const fn as_multiplier(self) -> f32 {
+        match self {
+            Self::Compact => 1.25,
+            Self::Default => 1.45,
+            Self::Relaxed => 1.70,
+        }
+    }
+
+    /// Maps an arbitrary stored `line_height` multiplier to the closest preset tier.
+    pub fn from_line_height(line_height: f32) -> Self {
+        if line_height <= 1.34 {
+            Self::Compact
+        } else if line_height >= 1.58 {
+            Self::Relaxed
+        } else {
+            Self::Default
+        }
+    }
+}
+
 /// Complete serializable application preferences stored in `preferences.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -79,6 +111,16 @@ pub struct AppPreferences {
     pub line_height: f32,
     /// Tab expansion width in spaces (`2..=8`).
     pub tab_width: u8,
+    /// Show visible whitespace markers (dots/arrows) in Diff and Code Editor views.
+    pub show_whitespace: bool,
+    /// Default soft-wrap toggle for the built-in Code Editor.
+    pub editor_soft_wrap: bool,
+    /// Default line-number gutter visibility for the built-in Code Editor.
+    pub editor_line_numbers: bool,
+    /// Default Git diff gutter markers visibility for the built-in Code Editor.
+    pub editor_git_markers: bool,
+    /// Default inline Git blame gutter visibility for the built-in Code Editor.
+    pub editor_inline_blame: bool,
     /// Automatic background `git fetch` schedule.
     pub auto_fetch: AutoFetchInterval,
     /// Scope of automatic background `git fetch` (active repo only vs whole group).
@@ -135,6 +177,11 @@ impl Default for AppPreferences {
             font_size: 13.0,
             line_height: 1.45,
             tab_width: 4,
+            show_whitespace: false,
+            editor_soft_wrap: false,
+            editor_line_numbers: true,
+            editor_git_markers: true,
+            editor_inline_blame: false,
             auto_fetch: AutoFetchInterval::Off,
             auto_fetch_scope: AutoFetchScope::ActiveRepoOnly,
             external_editor: None,

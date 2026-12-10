@@ -139,6 +139,147 @@ pub fn init_repository(
     resolve_git_dirs_via_git(&clean)
 }
 
+/// Returns `true` when `url` explicitly points to a local filesystem path or `file://` URL.
+///
+/// Only explicit local clone sources should opt into `-c protocol.file.allow=always`; remote
+/// HTTP/SSH URLs stay on `-c protocol.file.allow=user` so untrusted redirects or submodules
+/// cannot abuse local `file://` access.
+pub fn is_explicit_local_clone_source(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("file://") {
+        return true;
+    }
+    // Reject any other explicit URL scheme (https://, http://, ssh://, git://, git+ssh://, etc.)
+    if trimmed.contains("://") {
+        return false;
+    }
+    // Windows drive-letter path (`C:\...` or `C:/...`), UNC path (`\\...`), or POSIX/relative path
+    let bytes = trimmed.as_bytes();
+    let is_win_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if is_win_drive
+        || trimmed.starts_with("\\\\")
+        || trimmed.starts_with("//")
+        || trimmed.starts_with('/')
+        || trimmed.starts_with("./")
+        || trimmed.starts_with("../")
+        || trimmed.starts_with(".\\")
+        || trimmed.starts_with("..\\")
+        || trimmed.starts_with("~/")
+    {
+        return true;
+    }
+    false
+}
+
+/// Infers a clean target directory name from a Git clone URL or local repository path.
+///
+/// Supports HTTPS, SSH (`ssh://...`, `git+ssh://...`), SCP-like (`git@host:org/repo.git`),
+/// `file://` URLs, local Windows/POSIX paths, `%20`/UTF-8 percent-encoding, query/fragment
+/// suffixes, and optional `.git` extensions.
+pub fn infer_repo_dir_name(url: &str) -> Option<String> {
+    let mut raw = url.trim();
+    if raw.is_empty() || raw.starts_with('-') {
+        return None;
+    }
+
+    // Strip query string and URL fragment for scheme-based URLs (do not strip `#` from local paths).
+    let has_scheme = raw.contains("://");
+    if has_scheme {
+        if let Some((before_frag, _)) = raw.split_once('#') {
+            raw = before_frag;
+        }
+        if let Some((before_query, _)) = raw.split_once('?') {
+            raw = before_query;
+        }
+    }
+
+    // Extract the path portion depending on URL form.
+    let path_part = if let Some((_, after_scheme)) = raw.split_once("://") {
+        let lower = raw.to_ascii_lowercase();
+        if lower.starts_with("file://") {
+            after_scheme
+        } else {
+            // Skip `authority` (`user@host:port`) — we need a `/` path segment after it.
+            let (_, path) = after_scheme.split_once('/')?;
+            path
+        }
+    } else if !is_explicit_local_clone_source(raw) && raw.contains(':') {
+        // SCP-like syntax: `git@github.com:org/repo.git` or `host:repo.git`
+        let (host, path) = raw.split_once(':')?;
+        if host.is_empty() || host.contains('/') || host.contains('\\') {
+            raw
+        } else {
+            path
+        }
+    } else {
+        raw
+    };
+
+    // Take the last non-empty segment across `/` and `\`.
+    let last_segment = path_part
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .find(|seg| !seg.is_empty())?;
+
+    // Percent-decode URL-encoded characters (`%20`, UTF-8 Unicode, etc.).
+    let decoded = if has_scheme || raw.to_ascii_lowercase().starts_with("file://") {
+        percent_encoding::percent_decode_str(last_segment)
+            .decode_utf8_lossy()
+            .into_owned()
+    } else {
+        last_segment.to_string()
+    };
+
+    let trimmed = decoded.trim();
+    // Strip trailing `.git` case-insensitively.
+    let without_git =
+        if trimmed.len() > 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".git") {
+            &trimmed[..trimmed.len() - 4]
+        } else {
+            trimmed
+        };
+
+    let candidate = without_git.trim().trim_end_matches('.');
+    if candidate.is_empty() || candidate == "." || candidate == ".." {
+        return None;
+    }
+
+    // Reject path separators, control characters, and Windows-illegal filename characters.
+    if candidate.chars().any(|c| {
+        c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
+        return None;
+    }
+
+    Some(candidate.to_string())
+}
+
+/// Resolves the final clone destination path when the user picks a folder in a directory picker.
+///
+/// - If `picked_dir` already ends with the inferred repository name (case-insensitively) or is an
+///   existing empty directory without a clear repo suffix conflict, returns `picked_dir` directly
+///   when it already matches; otherwise appends `infer_repo_dir_name(url)` inside `picked_dir`.
+pub fn resolve_picked_clone_destination(picked_dir: &Path, url: &str) -> PathBuf {
+    let clean_dir = strip_verbatim_prefix(picked_dir);
+    let Some(repo_name) = infer_repo_dir_name(url) else {
+        return clean_dir;
+    };
+    let already_named = clean_dir
+        .file_name()
+        .is_some_and(|leaf| leaf.to_string_lossy().eq_ignore_ascii_case(&repo_name));
+    if already_named {
+        return clean_dir;
+    }
+    clean_dir.join(repo_name)
+}
+
 /// Lists remote branch names available at `url` via `git ls-remote --heads` so the Clone UI
 /// can offer target branch selection before cloning.
 pub fn list_remote_branches(url: &str) -> CoreResult<Vec<String>> {
@@ -148,9 +289,14 @@ pub fn list_remote_branches(url: &str) -> CoreResult<Vec<String>> {
             "repository URL cannot be empty or start with '-'",
         ));
     }
+    let file_policy = if is_explicit_local_clone_source(trimmed) {
+        "protocol.file.allow=always"
+    } else {
+        "protocol.file.allow=user"
+    };
     let stdout = GitCommand::new(None)
         .network_timeouts()
-        .args(["ls-remote", "--heads", "--", trimmed])
+        .args(["-c", file_policy, "ls-remote", "--heads", "--", trimmed])
         .run_stdout_string()?;
 
     let mut branches = Vec::new();
@@ -190,9 +336,15 @@ where
             .map_err(|e| CoreError::io("creating clone parent directory", e))?;
     }
 
-    let mut cmd = GitCommand::new(None)
-        .network_timeouts()
-        .args(["clone", "--progress"]);
+    let file_policy = if is_explicit_local_clone_source(url) {
+        "protocol.file.allow=always"
+    } else {
+        "protocol.file.allow=user"
+    };
+    let mut cmd =
+        GitCommand::new(None)
+            .network_timeouts()
+            .args(["-c", file_policy, "clone", "--progress"]);
     if let Some(branch) = opts
         .branch
         .as_deref()
@@ -763,5 +915,61 @@ mod tests {
         assert_eq!(members.len(), 2);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn infers_repo_dir_name_across_url_schemes_and_unicode() {
+        assert_eq!(
+            infer_repo_dir_name("https://github.com/org/gitrust.git").as_deref(),
+            Some("gitrust")
+        );
+        assert_eq!(
+            infer_repo_dir_name("https://github.com/org/my%20repo.GIT/?ref=main#top").as_deref(),
+            Some("my repo")
+        );
+        assert_eq!(
+            infer_repo_dir_name("git@github.com:org/proje-t%C3%BCrk%C3%A7e.git").as_deref(),
+            Some("proje-t%C3%BCrk%C3%A7e")
+        );
+        assert_eq!(
+            infer_repo_dir_name("ssh://git@gitlab.example.com:2222/team/sub/app.git/").as_deref(),
+            Some("app")
+        );
+        assert_eq!(
+            infer_repo_dir_name("file:///C:/repos/%C3%B6rnek%20proje.git").as_deref(),
+            Some("örnek proje")
+        );
+        assert_eq!(
+            infer_repo_dir_name(r"C:\work\repos\native-app.git").as_deref(),
+            Some("native-app")
+        );
+        assert_eq!(infer_repo_dir_name("https://github.com"), None);
+        assert_eq!(infer_repo_dir_name("   "), None);
+        assert_eq!(infer_repo_dir_name("--upload-pack=evil"), None);
+        assert_eq!(infer_repo_dir_name("https://example.com/.."), None);
+    }
+
+    #[test]
+    fn classifies_explicit_local_clone_sources_and_resolves_destination() {
+        assert!(is_explicit_local_clone_source("file:///tmp/repo.git"));
+        assert!(is_explicit_local_clone_source(r"C:\repos\demo"));
+        assert!(is_explicit_local_clone_source("/home/user/repo"));
+        assert!(is_explicit_local_clone_source("./local-repo"));
+        assert!(!is_explicit_local_clone_source(
+            "https://github.com/a/b.git"
+        ));
+        assert!(!is_explicit_local_clone_source("git@github.com:a/b.git"));
+        assert!(!is_explicit_local_clone_source("ssh://host/a/b.git"));
+
+        let base = PathBuf::from("/workspace");
+        assert_eq!(
+            resolve_picked_clone_destination(&base, "https://github.com/acme/widget.git"),
+            PathBuf::from("/workspace").join("widget")
+        );
+        let already = PathBuf::from("/workspace").join("widget");
+        assert_eq!(
+            resolve_picked_clone_destination(&already, "https://github.com/acme/widget.git"),
+            already
+        );
     }
 }

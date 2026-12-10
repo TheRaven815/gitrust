@@ -19,17 +19,19 @@ impl CockpitWorkspace {
         let palette = active_palette();
         let tr = active_locale() == Locale::Tr;
         let query = self
-            .worktree_filter_input
+            .worktrees
+            .filter_input
             .read(cx)
             .text()
             .trim()
             .to_lowercase();
         let indices: Vec<_> = self
-            .detailed_worktrees
+            .worktrees
+            .detailed
             .iter()
             .enumerate()
             .filter_map(|(index, worktree)| {
-                (self.detailed_worktrees.len() < 5
+                (self.worktrees.detailed.len() < 5
                     || query.is_empty()
                     || worktree.name.to_lowercase().contains(&query)
                     || worktree.branch.to_lowercase().contains(&query)
@@ -43,7 +45,8 @@ impl CockpitWorkspace {
             .collect();
         let active = self.active_real_repo_path();
         let prunable = self
-            .detailed_worktrees
+            .worktrees
+            .detailed
             .iter()
             .filter(|worktree| worktree.is_prunable)
             .count();
@@ -51,12 +54,13 @@ impl CockpitWorkspace {
         let rows = build_virtual_list(
             "worktree-board",
             count,
-            &self.worktree_list_state,
+            &self.worktrees.list_state,
             cx.processor(move |ws, range: Range<usize>, _, cx| {
                 range
                     .filter_map(|index| indices.get(index).copied())
                     .filter_map(|index| {
-                        ws.detailed_worktrees
+                        ws.worktrees
+                            .detailed
                             .get(index)
                             .map(|worktree| (index, worktree))
                     })
@@ -233,7 +237,7 @@ impl CockpitWorkspace {
             .child(div().flex().gap(px(4.0)).child(Self::action_chip("create-worktree", "+ Worktree", true, false,
                 cx.listener(|ws, _, window, cx| ws.execute_command(CommandId::OpenCreateWorktreeDialog, window, cx))))
                 .child(Self::action_chip("prune-worktrees", "Prune", false, false, cx.listener(|ws, _, window, cx| ws.execute_command(CommandId::PruneWorktrees, window, cx)))))
-            .when(self.detailed_worktrees.len() >= 5, |el| el.child(self.worktree_filter_input.clone()))
+            .when(self.worktrees.detailed.len() >= 5, |el| el.child(self.worktrees.filter_input.clone()))
             .when(prunable > 0, |el| el.child(div().p(px(5.0)).text_xs().text_color(palette.warning.gpui()).child(if tr {
                 format!("{prunable} worktree eksik; eski kayıtlar temizlenebilir.")
             } else { format!("{prunable} worktree path(s) are missing. Prune to clear stale entries.") })))
@@ -248,5 +252,8 @@ fn action(id: CommandId, label: &str, danger: bool) -> ContextMenuItem {
         label: label.into(),
         shortcut: None,
         danger,
+        enabled: true,
+        subtitle: None,
+        checked: None,
     }
 }

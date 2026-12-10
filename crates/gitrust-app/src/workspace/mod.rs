@@ -11,6 +11,7 @@ pub mod operations;
 mod project_view;
 mod repository_board;
 pub mod sidebar;
+pub(crate) mod state;
 pub mod tool_views;
 pub mod top_bar;
 pub mod updater_ui;
@@ -39,13 +40,12 @@ use gpui::{
 use gitrust_core::{
     AutoFetchScheduler, BlameLine, BlockUndoStack, CancellationToken, CheckoutDirtyStrategy,
     CiStatusSummary, CommitDraftStore, CommitRecord, CompareSummary, ComputedDiff, CoreRuntime,
-    DetailedStashEntry, DetailedWorktreeInfo, DiffOptions, FileGutterDiff, FocusRefreshGuard,
-    GitHubRemoteId, GitHubRepoInfo, HighlightedDiff, HistoryScope, InProgressOpState, LfsStatus,
-    Locale, LocalePreference, MultiCommitSummary, NestedRepoRecord, PrFilter, PreferencesStore,
-    ProjectFileEntry, PullRequestDetail, PullRequestSummary, RecentCommitMessage, RegistryHandle,
-    RemoteInfo, RepoFileWatcher, RepoGroup, ShelfEntry, StagingMode, StashLayerKind,
-    StashLayerPreview, StatusEntry, SubmoduleInfo, ThemeMode, ThreeWayConflict, UnifiedSelection,
-    WorktreeId, active_locale,
+    DetailedStashEntry, DiffOptions, FileGutterDiff, FocusRefreshGuard, GitHubRemoteId,
+    GitHubRepoInfo, HighlightedDiff, HistoryScope, InProgressOpState, LfsStatus, Locale,
+    LocalePreference, NestedRepoRecord, PrFilter, PreferencesStore, ProjectFileEntry,
+    PullRequestDetail, PullRequestSummary, RecentCommitMessage, RegistryHandle, RemoteInfo,
+    RepoFileWatcher, RepoGroup, ShelfEntry, StagingMode, StashLayerKind, StashLayerPreview,
+    SubmoduleInfo, ThemeMode, ThreeWayConflict, UnifiedSelection, WorktreeId, active_locale,
 };
 
 #[cfg(feature = "gui")]
@@ -54,7 +54,7 @@ use crate::a11y::{FocusOrderState, FocusZone};
 use crate::components::overlays::{
     ActiveOverlay, BranchDialogMode, CommandId, ConfirmSeverity, ContextMenuItem, ContextMenuState,
     PendingDirtyAction, PickerRow, QuickPickerKind, build_command_palette_items,
-    build_confirm_dialog, filter_picker_rows,
+    build_confirm_dialog, compute_context_menu_bounds, filter_picker_rows,
 };
 #[cfg(feature = "gui")]
 use crate::components::status_bar::{HoveredHintBar, NoticeLevel};
@@ -62,12 +62,13 @@ use crate::components::status_bar::{HoveredHintBar, NoticeLevel};
 use crate::components::virtual_list::VirtualListState;
 #[cfg(feature = "gui")]
 use crate::keymap::gpui_actions::{
-    ActivateFocusedZone, CommitAndPush, CommitStaged, CycleTheme, DismissOverlay, FocusChanges,
-    FocusLog, FocusNextZone, FocusPrevZone, NavigateNext, NavigatePrev, OpenBranchPicker,
-    OpenCommandPalette, OpenPushDialog, OpenRepoPicker, RenameSelected, SelectSidebarTab1,
-    SelectSidebarTab2, SelectSidebarTab3, SelectSidebarTab4, SelectSidebarTab5,
-    ToggleDetachedBranches, ToggleHighContrast, ToggleInspectorDock, ToggleLocale, ToggleSidebar,
-    ZoomIn, ZoomOut, ZoomReset,
+    ActivateFocusedZone, CheckForUpdates, CommitAndPush, CommitStaged, CycleTheme, DismissOverlay,
+    FetchActive, FocusChanges, FocusLog, FocusNextZone, FocusPrevZone, NavigateNext, NavigatePrev,
+    OpenAboutDialog, OpenAddRepo, OpenBranchPicker, OpenCloneRepo, OpenCommandPalette,
+    OpenInitRepo, OpenPushDialog, OpenRepoPicker, OpenSettings, OpenShortcutsDialog, PullActive,
+    RenameSelected, SelectSidebarTab1, SelectSidebarTab2, SelectSidebarTab3, SelectSidebarTab4,
+    SelectSidebarTab5, ToggleDetachedBranches, ToggleHighContrast, ToggleInspectorDock,
+    ToggleLocale, ToggleSidebar, ZoomIn, ZoomOut, ZoomReset,
 };
 #[cfg(feature = "gui")]
 use crate::strings::UiStrings;
@@ -75,16 +76,18 @@ use crate::strings::UiStrings;
 use crate::text_field::{TextField, TextFieldEvent};
 #[cfg(feature = "gui")]
 use crate::theme::{
-    TypographyMetrics, UI_SCALE_STEP, active_palette, adjust_ui_scale, high_contrast_enabled,
-    resolve_available_code_font, set_active_code_font, set_high_contrast, set_theme_mode,
-    sync_gpui_appearance, theme_mode, update_high_contrast_preference, update_theme_preference,
+    TypographyMetrics, UI_SCALE_STEP, active_palette, active_style_rev, adjust_ui_scale,
+    filter_monospace_fonts, high_contrast_enabled, resolve_available_code_font,
+    set_active_code_font, set_high_contrast, set_theme_mode, sync_gpui_appearance, theme_mode,
+    update_high_contrast_preference, update_theme_preference,
 };
 #[cfg(feature = "gui")]
 use crate::workspace::model::{
-    ActivityRailTab, BranchEntry, CenterTab, ChangedFileEntry, ChangesListLayout, CommitEntry,
-    InspectorDock, RefKind, RepoSummary, SidebarTab, StashItem, SyncActivity, WorkspaceLayoutState,
-    WorktreeItem,
+    ActivityRailTab, BranchEntry, CenterTab, ChangesListLayout, CommitEntry, InspectorDock,
+    RefKind, RepoSummary, SidebarTab, StashItem, SyncActivity, WorkspaceLayoutState,
 };
+#[cfg(feature = "gui")]
+use crate::workspace::state::{ChangesUi, EditorUi, HistoryUi, SidebarUi, UpdaterUi, WorktreesUi};
 
 /// Active pointer drag target for resizing cockpit panels.
 #[cfg(feature = "gui")]
@@ -112,55 +115,34 @@ pub struct CockpitWorkspace {
     pub(crate) auto_fetch: Option<AutoFetchScheduler>,
     pub(crate) active_cancel: Option<CancellationToken>,
     pub(crate) refresh_generation: u64,
-    pub(crate) worktree_metrics_cancel: CancellationToken,
     pub(crate) refresh_in_flight: bool,
     pub(crate) refresh_pending: bool,
     pub(crate) write_in_flight: bool,
-    pub(crate) history_load_seq: u64,
-    pub(crate) commit_detail_seq: u64,
-    pub(crate) file_viewer_seq: u64,
     pub(crate) initial_repo_loaded: bool,
     pub(crate) typography: TypographyMetrics,
+    pub(crate) available_mono_fonts: Vec<String>,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) status_bar: Entity<HoveredHintBar>,
 
-    // Cockpit state
+    // Cockpit shell & modular domain UI sub-structs (P3.4)
     pub(crate) rail_tab: ActivityRailTab,
-    pub(crate) sidebar_tab: SidebarTab,
     pub(crate) center_tab: CenterTab,
     pub(crate) layout: WorkspaceLayoutState,
     pub(crate) sync_activity: SyncActivity,
+    pub(crate) sidebar: SidebarUi,
+    pub(crate) changes: ChangesUi,
+    pub(crate) history: HistoryUi,
+    pub(crate) editor: EditorUi,
+    pub(crate) worktrees: WorktreesUi,
+    pub(crate) updater: UpdaterUi,
 
-    // Domain preview / loaded lists
+    // Shared repository domain lists & active context
     pub(crate) repos: Vec<RepoSummary>,
     pub(crate) active_repo_idx: usize,
     pub(crate) branches: Vec<BranchEntry>,
-    pub(crate) collapsed_branch_folders: BTreeSet<String>,
-    pub(crate) branches_favorites_only: bool,
-    pub(crate) branches_show_tags: bool,
-    pub(crate) branches_group_by_slash: bool,
-    pub(crate) branches_click_filters_log: bool,
-    pub(crate) history_scope: HistoryScope,
-    pub(crate) commits: Vec<CommitEntry>,
-    pub(crate) commit_records: Vec<CommitRecord>,
-    pub(crate) history_has_more: bool,
-    pub(crate) history_next_skip: usize,
     pub(crate) recent_commit_messages: Vec<RecentCommitMessage>,
-    pub(crate) working_files: Vec<ChangedFileEntry>,
-    pub(crate) status_entries: Vec<StatusEntry>,
     pub(crate) active_head_oid: Option<String>,
-    pub(crate) real_worktrees: Vec<WorktreeItem>,
     pub(crate) real_stashes: Vec<StashItem>,
-    pub(crate) unified_selection: UnifiedSelection,
-    pub(crate) staging_mode: StagingMode,
-    pub(crate) changes_layout: ChangesListLayout,
-    pub(crate) classic_staged_open: bool,
-    pub(crate) classic_unstaged_open: bool,
-    pub(crate) collapsed_change_dirs: BTreeSet<String>,
-    pub(crate) selected_hunks: BTreeSet<usize>,
-    pub(crate) selected_change_idx: usize,
-    pub(crate) selected_commit_file_idx: usize,
-    pub(crate) selected_commit_parent_idx: Option<usize>,
 
     // Diff engine & async syntect highlight state
     pub(crate) diff_options: DiffOptions,
@@ -177,28 +159,13 @@ pub struct CockpitWorkspace {
     pub(crate) diff_scroll_x: f32,
     pub(crate) readonly_diff_list_state: VirtualListState,
 
-    // Commit box options
-    pub(crate) commit_amend: bool,
-    pub(crate) commit_signoff: bool,
-    pub(crate) commit_no_verify: bool,
-    pub(crate) show_co_author_input: bool,
-    pub(crate) show_recent_messages_menu: bool,
-    pub(crate) confirm_before_commit: bool,
-
-    // Virtualized lists & TextField entities
+    // Persistent workspace inputs & virtualized diff list
     pub(crate) center_tab_scroll: gpui::ScrollHandle,
-    pub(crate) log_list_state: VirtualListState,
     pub(crate) diff_list_state: VirtualListState,
-    pub(crate) branch_filter_input: Entity<TextField>,
     pub(crate) quick_picker_input: Entity<TextField>,
-    pub(crate) history_search_input: Entity<TextField>,
     pub(crate) commit_summary_input: Entity<TextField>,
     pub(crate) commit_body_input: Entity<TextField>,
     pub(crate) co_author_input: Entity<TextField>,
-    pub(crate) dialog_primary_input: Entity<TextField>,
-    pub(crate) dialog_secondary_input: Entity<TextField>,
-    pub(crate) dialog_tertiary_input: Entity<TextField>,
-    pub(crate) dialog_body_input: Entity<TextField>,
     pub(crate) github_repo_search_input: Entity<TextField>,
     pub(crate) settings_editor_input: Entity<TextField>,
     pub(crate) settings_terminal_input: Entity<TextField>,
@@ -216,12 +183,10 @@ pub struct CockpitWorkspace {
     pub(crate) github_loading: bool,
     pub(crate) github_error: Option<String>,
 
-    // Multi-Repo Groups, Nested Repos, Worktree Context, Conflicts, Stash/Shelf, Analysis & Repo Mgmt
+    // Multi-Repo Groups, Nested Repos, Conflicts, Stash/Shelf, Analysis & Repo Mgmt
     pub(crate) repo_groups: Vec<RepoGroup>,
     pub(crate) group_memberships: HashMap<i64, Vec<WorktreeId>>,
     pub(crate) nested_repos: HashMap<WorktreeId, Vec<NestedRepoRecord>>,
-    pub(crate) active_worktree_override: Option<(String, PathBuf)>,
-    pub(crate) detailed_worktrees: Vec<DetailedWorktreeInfo>,
     pub(crate) in_progress_op: Option<InProgressOpState>,
     pub(crate) active_conflict_path: Option<String>,
     pub(crate) active_conflict: Option<ThreeWayConflict>,
@@ -235,8 +200,6 @@ pub struct CockpitWorkspace {
     pub(crate) shelves: Vec<ShelfEntry>,
     pub(crate) selected_shelf_id: Option<String>,
     pub(crate) active_stash_diff: Option<ComputedDiff>,
-    pub(crate) selected_commit_indices: BTreeSet<usize>,
-    pub(crate) multi_commit_summary: Option<MultiCommitSummary>,
     pub(crate) file_history_path: Option<String>,
     pub(crate) file_history_commits: Vec<CommitRecord>,
     pub(crate) file_blame_lines: Vec<BlameLine>,
@@ -256,43 +219,12 @@ pub struct CockpitWorkspace {
     pub(crate) project_status: std::collections::HashMap<String, gitrust_core::FileStatusKind>,
     pub(crate) project_list_state: VirtualListState,
     pub(crate) project_tree_generation: u64,
-    pub(crate) repo_board: repository_board::SidebarBoardCache,
-    pub(crate) repo_filter_input: Entity<TextField>,
-    pub(crate) repo_filter_mode: repository_board::RepoFilterMode,
-    pub(crate) repo_list_state: VirtualListState,
-    pub(crate) worktree_filter_input: Entity<TextField>,
-    pub(crate) worktree_list_state: VirtualListState,
-    pub(crate) editor_tabs: Vec<String>,
-    pub(crate) editor_tab_buffers:
-        std::collections::HashMap<String, crate::text_field::CodeTabBuffer>,
-    pub(crate) editor_replace_input: Entity<TextField>,
-    pub(crate) editor_find_case: bool,
-    pub(crate) editor_match_ranges: Vec<std::ops::Range<usize>>,
-    pub(crate) editor_show_replace: bool,
-    pub(crate) editor_inline_blame: bool,
-    pub(crate) editor_file_path: Option<String>,
-    pub(crate) editor_file_content: String,
-    pub(crate) editor_buffer_input: Entity<TextField>,
-    pub(crate) editor_find_input: Entity<TextField>,
-    pub(crate) editor_goto_input: Entity<TextField>,
-    pub(crate) editor_dirty: bool,
-    pub(crate) editor_edit_mode: bool,
-    pub(crate) editor_markdown_mode: operations::MarkdownMode,
-    pub(crate) editor_markdown: Arc<gitrust_core::markdown::Document>,
-    pub(crate) editor_markdown_list: gpui::ListState,
-    pub(crate) editor_split_ratio: f32,
-    pub(crate) editor_markdown_scroll_index: usize,
-    pub(crate) editor_preview_task: Option<gpui::Task<()>>,
-    pub(crate) editor_crlf: bool,
-    pub(crate) editor_gutter_diff: FileGutterDiff,
     pub(crate) remotes: Vec<RemoteInfo>,
     pub(crate) lfs_status: LfsStatus,
     pub(crate) submodules: Vec<SubmoduleInfo>,
 
-    // Accessibility focus ring & SHA-256 Update Checker state
+    // Accessibility focus ring
     pub(crate) focus_order: FocusOrderState,
-    pub(crate) app_update: updater_ui::AppUpdateState,
-    pub(crate) auto_update_generation: u64,
 
     // Active floating overlay & drag resize state
     pub(crate) overlay: Option<ActiveOverlay>,
@@ -300,6 +232,7 @@ pub struct CockpitWorkspace {
 
     // Live subscriptions (appearance listener + window focus + TextField listeners)
     _subscriptions: Vec<Subscription>,
+    pub(crate) modal_subscriptions: Vec<Subscription>,
 }
 
 #[cfg(feature = "gui")]
@@ -308,7 +241,7 @@ impl std::fmt::Debug for CockpitWorkspace {
         f.debug_struct("CockpitWorkspace")
             .field("active_repo_idx", &self.active_repo_idx)
             .field("rail_tab", &self.rail_tab)
-            .field("sidebar_tab", &self.sidebar_tab)
+            .field("sidebar_tab", &self.sidebar.tab)
             .field("center_tab", &self.center_tab)
             .finish_non_exhaustive()
     }
@@ -338,6 +271,7 @@ impl CockpitWorkspace {
 
         let mut typography = TypographyMetrics::from_preferences(&prefs);
         let available_fonts = cx.text_system().all_font_names();
+        let available_mono_fonts = filter_monospace_fonts(&available_fonts);
         let resolved_code_font =
             resolve_available_code_font(&typography.code_font_family, &available_fonts);
         typography.code_font_family.clone_from(&resolved_code_font);
@@ -372,10 +306,6 @@ impl CockpitWorkspace {
             cx.new(|cx| TextField::new(strings.commit_body_placeholder, true, cx));
         let co_author_input =
             cx.new(|cx| TextField::new("Co-authored-by: Name <email@example.com>", false, cx));
-        let dialog_primary_input = cx.new(|cx| TextField::new("", false, cx));
-        let dialog_secondary_input = cx.new(|cx| TextField::new("", false, cx));
-        let dialog_tertiary_input = cx.new(|cx| TextField::new("", false, cx));
-        let dialog_body_input = cx.new(|cx| TextField::new("", true, cx));
         let github_repo_search_input =
             cx.new(|cx| TextField::new("Search GitHub repos...", false, cx));
         let settings_editor_input = cx.new(|cx| {
@@ -499,10 +429,10 @@ impl CockpitWorkspace {
         }));
         subscriptions.push(cx.subscribe(&editor_buffer_input, |this, _, event, cx| {
             if let TextFieldEvent::Changed(new_text) = event {
-                let dirty = this.editor_edit_mode
-                    && this.editor_file_path.is_some()
-                    && new_text != &this.editor_file_content;
-                this.editor_dirty = dirty;
+                let dirty = this.editor.edit_mode
+                    && this.editor.file_path.is_some()
+                    && new_text != &this.editor.file_content;
+                this.editor.dirty = dirty;
                 this.schedule_editor_preview(cx);
                 this.refresh_editor_matches(cx);
                 cx.notify();
@@ -573,15 +503,6 @@ impl CockpitWorkspace {
             },
         ));
 
-        // Pressing Enter inside the GitHub Sign-In modal submits the active tab.
-        subscriptions.push(cx.subscribe(&dialog_tertiary_input, |this, _, event, cx| {
-            if matches!(event, TextFieldEvent::Submitted(_))
-                && matches!(this.overlay, Some(ActiveOverlay::GitHubAuthDialog { .. }))
-            {
-                this.submit_active_github_auth_dialog(cx);
-            }
-        }));
-
         // Lightweight file-watcher / auto-fetch wakeup loop (zero work when idle).
         let dirty_for_loop = Arc::clone(&watch_dirty);
         cx.spawn(async move |this, cx| {
@@ -606,9 +527,10 @@ impl CockpitWorkspace {
         window.on_window_should_close(cx, move |_window, cx| {
             let mut allow_close = true;
             let _ = ws_weak.update(cx, |this, cx| {
-                if this.editor_dirty {
+                if this.editor.dirty {
                     let file_path = this
-                        .editor_file_path
+                        .editor
+                        .file_path
                         .clone()
                         .unwrap_or_else(|| "Untitled".to_string());
                     this.overlay = Some(ActiveOverlay::UnsavedChangesDialog {
@@ -643,51 +565,111 @@ impl CockpitWorkspace {
             auto_fetch,
             active_cancel: None,
             refresh_generation: 0,
-            worktree_metrics_cancel: CancellationToken::new(),
             refresh_in_flight: false,
             refresh_pending: false,
             write_in_flight: false,
-            history_load_seq: 0,
-            commit_detail_seq: 0,
-            file_viewer_seq: 0,
             initial_repo_loaded: false,
             typography,
+            available_mono_fonts,
             focus_handle,
             status_bar,
             rail_tab: ActivityRailTab::Git,
-            sidebar_tab: SidebarTab::Repos,
             center_tab: CenterTab::Log,
             layout: initial_layout,
             sync_activity: SyncActivity::Idle,
+            sidebar: SidebarUi {
+                tab: SidebarTab::Repos,
+                collapsed_branch_folders: BTreeSet::new(),
+                branches_favorites_only: prefs.branches_favorites_only,
+                branches_show_tags: prefs.branches_show_tags,
+                branches_group_by_slash: prefs.branches_group_by_slash,
+                branches_click_filters_log: prefs.branches_click_filters_log,
+                branch_filter_input,
+                repo_board: repository_board::SidebarBoardCache::default(),
+                repo_filter_input,
+                repo_filter_mode: repository_board::RepoFilterMode::All,
+                repo_list_state: VirtualListState::default(),
+            },
+            changes: ChangesUi {
+                working_files: Vec::new(),
+                status_entries: Vec::new(),
+                unified_selection: UnifiedSelection::default(),
+                staging_mode: StagingMode::Unified,
+                changes_layout: ChangesListLayout::Tree,
+                classic_staged_open: true,
+                classic_unstaged_open: true,
+                collapsed_change_dirs: BTreeSet::new(),
+                selected_hunks: BTreeSet::new(),
+                selected_change_idx: 0,
+                commit_amend: false,
+                commit_signoff: false,
+                commit_no_verify: false,
+                show_co_author_input: false,
+                show_recent_messages_menu: false,
+                confirm_before_commit: prefs.confirm_before_commit,
+            },
+            history: HistoryUi {
+                scope: HistoryScope::Head,
+                commits: Vec::new(),
+                commit_records: Vec::new(),
+                has_more: false,
+                next_skip: 0,
+                load_seq: 0,
+                detail_seq: 0,
+                selected_commit_indices: BTreeSet::new(),
+                multi_commit_summary: None,
+                selected_commit_file_idx: 0,
+                selected_commit_parent_idx: None,
+                log_list_state: VirtualListState::new(None),
+                search_input: history_search_input,
+            },
+            editor: EditorUi {
+                tabs: Vec::new(),
+                tab_buffers: std::collections::HashMap::new(),
+                file_path: None,
+                file_content: String::new(),
+                buffer_input: editor_buffer_input,
+                find_input: editor_find_input,
+                replace_input: editor_replace_input,
+                goto_input: editor_goto_input,
+                find_case: false,
+                match_ranges: Vec::new(),
+                show_replace: false,
+                inline_blame: prefs.editor_inline_blame,
+                soft_wrap: prefs.editor_soft_wrap,
+                show_line_numbers: prefs.editor_line_numbers,
+                show_git_markers: prefs.editor_git_markers,
+                dirty: false,
+                edit_mode: false,
+                markdown_mode: operations::MarkdownMode::Source,
+                markdown: Arc::default(),
+                markdown_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(450.0)),
+                split_ratio: 0.5,
+                markdown_scroll_index: 0,
+                preview_task: None,
+                crlf: false,
+                gutter_diff: FileGutterDiff::default(),
+                viewer_seq: 0,
+                last_style_rev: active_style_rev(),
+            },
+            worktrees: WorktreesUi {
+                items: Vec::new(),
+                detailed: Vec::new(),
+                active_override: None,
+                filter_input: worktree_filter_input,
+                list_state: VirtualListState::default(),
+                metrics_cancel: CancellationToken::new(),
+            },
+            updater: UpdaterUi {
+                state: updater_ui::AppUpdateState::Idle,
+                auto_check_generation: 0,
+            },
             repos,
             active_repo_idx: 0,
             branches: Vec::new(),
-            collapsed_branch_folders: BTreeSet::new(),
-            branches_favorites_only: prefs.branches_favorites_only,
-            branches_show_tags: prefs.branches_show_tags,
-            branches_group_by_slash: prefs.branches_group_by_slash,
-            branches_click_filters_log: prefs.branches_click_filters_log,
-            history_scope: HistoryScope::Head,
-            commits: Vec::new(),
-            commit_records: Vec::new(),
-            history_has_more: false,
-            history_next_skip: 0,
             recent_commit_messages: Vec::new(),
-            working_files: Vec::new(),
-            status_entries: Vec::new(),
             active_head_oid: None,
-            real_worktrees: Vec::new(),
             real_stashes: Vec::new(),
-            unified_selection: UnifiedSelection::default(),
-            staging_mode: StagingMode::Unified,
-            changes_layout: ChangesListLayout::Tree,
-            classic_staged_open: true,
-            classic_unstaged_open: true,
-            collapsed_change_dirs: BTreeSet::new(),
-            selected_hunks: BTreeSet::new(),
-            selected_change_idx: 0,
-            selected_commit_file_idx: 0,
-            selected_commit_parent_idx: None,
             diff_options: DiffOptions::default(),
             diff_load_seq: 0,
             active_working_diff: None,
@@ -701,25 +683,12 @@ impl CockpitWorkspace {
             diff_selection_right_side: true,
             diff_scroll_x: 0.0,
             readonly_diff_list_state: VirtualListState::new(Some(0)),
-            commit_amend: false,
-            commit_signoff: false,
-            commit_no_verify: false,
-            show_co_author_input: false,
-            show_recent_messages_menu: false,
-            confirm_before_commit: prefs.confirm_before_commit,
             center_tab_scroll: gpui::ScrollHandle::new(),
-            log_list_state: VirtualListState::new(None),
             diff_list_state: VirtualListState::new(Some(0)),
-            branch_filter_input,
             quick_picker_input,
-            history_search_input,
             commit_summary_input,
             commit_body_input,
             co_author_input,
-            dialog_primary_input,
-            dialog_secondary_input,
-            dialog_tertiary_input,
-            dialog_body_input,
             github_repo_search_input,
             settings_editor_input,
             settings_terminal_input,
@@ -737,8 +706,6 @@ impl CockpitWorkspace {
             repo_groups: Vec::new(),
             group_memberships: HashMap::new(),
             nested_repos: HashMap::new(),
-            active_worktree_override: None,
-            detailed_worktrees: Vec::new(),
             in_progress_op: None,
             active_conflict_path: None,
             active_conflict: None,
@@ -752,8 +719,6 @@ impl CockpitWorkspace {
             shelves: Vec::new(),
             selected_shelf_id: None,
             active_stash_diff: None,
-            selected_commit_indices: BTreeSet::new(),
-            multi_commit_summary: None,
             file_history_path: None,
             file_history_commits: Vec::new(),
             file_blame_lines: Vec::new(),
@@ -773,43 +738,14 @@ impl CockpitWorkspace {
             project_status: std::collections::HashMap::new(),
             project_list_state: VirtualListState::default(),
             project_tree_generation: 0,
-            repo_board: repository_board::SidebarBoardCache::default(),
-            repo_filter_input,
-            repo_filter_mode: repository_board::RepoFilterMode::All,
-            repo_list_state: VirtualListState::default(),
-            worktree_filter_input,
-            worktree_list_state: VirtualListState::default(),
-            editor_tabs: Vec::new(),
-            editor_tab_buffers: std::collections::HashMap::new(),
-            editor_replace_input,
-            editor_find_case: false,
-            editor_match_ranges: Vec::new(),
-            editor_show_replace: false,
-            editor_inline_blame: false,
-            editor_file_path: None,
-            editor_file_content: String::new(),
-            editor_buffer_input,
-            editor_find_input,
-            editor_goto_input,
-            editor_dirty: false,
-            editor_edit_mode: false,
-            editor_markdown_mode: operations::MarkdownMode::Source,
-            editor_markdown: Arc::default(),
-            editor_markdown_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(450.0)),
-            editor_split_ratio: 0.5,
-            editor_markdown_scroll_index: 0,
-            editor_preview_task: None,
-            editor_crlf: false,
-            editor_gutter_diff: FileGutterDiff::default(),
             remotes: Vec::new(),
             lfs_status: LfsStatus::default(),
             submodules: Vec::new(),
             focus_order: FocusOrderState::default(),
-            app_update: updater_ui::AppUpdateState::Idle,
-            auto_update_generation: 0,
             overlay: None,
             active_drag: None,
             _subscriptions: subscriptions,
+            modal_subscriptions: Vec::new(),
         };
 
         ws.reload_repo_groups(cx);
@@ -822,14 +758,32 @@ impl CockpitWorkspace {
         ws
     }
 
+    pub(crate) fn new_modal_input(
+        placeholder: impl Into<String>,
+        initial: impl Into<String>,
+        multiline: bool,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextField> {
+        let placeholder = placeholder.into();
+        let initial = initial.into();
+        cx.new(|cx| {
+            let mut tf = TextField::new(placeholder, multiline, cx);
+            if !initial.is_empty() {
+                tf.set_text(initial, cx);
+            }
+            tf
+        })
+    }
+
     pub(crate) fn active_repo(&self) -> Option<&RepoSummary> {
         self.repos.get(self.active_repo_idx)
     }
 
     pub(crate) fn selected_commit(&self) -> Option<&CommitEntry> {
-        self.log_list_state
+        self.history
+            .log_list_state
             .selected_index
-            .and_then(|idx| self.commits.get(idx))
+            .and_then(|idx| self.history.commits.get(idx))
     }
 
     pub(crate) fn persist_layout_preferences(&self) {
@@ -848,11 +802,12 @@ impl CockpitWorkspace {
         pending: PendingDirtyAction,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.editor_dirty {
+        if !self.editor.dirty {
             return false;
         }
         let file_path = self
-            .editor_file_path
+            .editor
+            .file_path
             .clone()
             .unwrap_or_else(|| "Untitled".to_string());
         self.overlay = Some(ActiveOverlay::UnsavedChangesDialog { file_path, pending });
@@ -866,7 +821,7 @@ impl CockpitWorkspace {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        self.editor_dirty = false;
+        self.editor.dirty = false;
         match pending {
             PendingDirtyAction::OpenFile(rel) => {
                 self.open_project_file_in_viewer_unchecked(&rel, cx);
@@ -910,18 +865,18 @@ impl CockpitWorkspace {
         if index < self.repos.len() {
             self.persist_active_commit_draft(cx);
             self.active_repo_idx = index;
-            self.active_worktree_override = None;
-            self.selected_commit_indices.clear();
-            self.multi_commit_summary = None;
+            self.worktrees.active_override = None;
+            self.history.selected_commit_indices.clear();
+            self.history.multi_commit_summary = None;
             self.project_files.clear();
             self.project_dirs.clear();
             self.project_loading.clear();
             self.project_search_results.clear();
             self.project_status.clear();
-            self.editor_tabs.clear();
-            self.editor_tab_buffers.clear();
-            self.editor_file_path = None;
-            self.editor_dirty = false;
+            self.editor.tabs.clear();
+            self.editor.tab_buffers.clear();
+            self.editor.file_path = None;
+            self.editor.dirty = false;
             self.restore_active_commit_draft(cx);
             let path = self.repos[index].path.clone();
             let name = self.repos[index].name.clone();
@@ -945,11 +900,11 @@ impl CockpitWorkspace {
     }
 
     pub(crate) fn exit_linked_worktree_unchecked(&mut self, cx: &mut Context<Self>) {
-        self.active_worktree_override = None;
-        self.editor_file_path = None;
-        self.editor_dirty = false;
-        self.editor_tabs.clear();
-        self.editor_tab_buffers.clear();
+        self.worktrees.active_override = None;
+        self.editor.file_path = None;
+        self.editor.dirty = false;
+        self.editor.tabs.clear();
+        self.editor.tab_buffers.clear();
         self.project_dirs.clear();
         self.project_files.clear();
         self.project_loading.clear();
@@ -997,10 +952,10 @@ impl CockpitWorkspace {
     }
 
     pub(crate) fn persist_branch_view_preferences(&self) {
-        let fav_only = self.branches_favorites_only;
-        let show_tags = self.branches_show_tags;
-        let group_slash = self.branches_group_by_slash;
-        let click_filter = self.branches_click_filters_log;
+        let fav_only = self.sidebar.branches_favorites_only;
+        let show_tags = self.sidebar.branches_show_tags;
+        let group_slash = self.sidebar.branches_group_by_slash;
+        let click_filter = self.sidebar.branches_click_filters_log;
         let _ = self.prefs_store.update(|p| {
             p.branches_favorites_only = fav_only;
             p.branches_show_tags = show_tags;
@@ -1127,7 +1082,7 @@ impl CockpitWorkspace {
 
     pub(crate) fn select_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
         self.rail_tab = ActivityRailTab::Git;
-        self.sidebar_tab = tab;
+        self.sidebar.tab = tab;
         match tab {
             SidebarTab::Changes => self.center_tab = CenterTab::Changes,
             SidebarTab::Stashes => self.center_tab = CenterTab::StashDiff,
@@ -1219,7 +1174,7 @@ impl CockpitWorkspace {
                 cx.notify();
             }
             FocusZone::SidebarTabs => {
-                let next = match self.sidebar_tab {
+                let next = match self.sidebar.tab {
                     SidebarTab::Repos => SidebarTab::Changes,
                     SidebarTab::Changes => SidebarTab::Worktrees,
                     SidebarTab::Worktrees => SidebarTab::Stashes,
@@ -1229,7 +1184,7 @@ impl CockpitWorkspace {
                 self.select_sidebar_tab(next, cx);
             }
             FocusZone::SidebarList => {
-                self.select_sidebar_tab(self.sidebar_tab, cx);
+                self.select_sidebar_tab(self.sidebar.tab, cx);
             }
             FocusZone::CenterTabStrip => {
                 let next = match self.center_tab {
@@ -1263,8 +1218,9 @@ impl CockpitWorkspace {
     ) {
         let _ = self.prefs_store.update(|p| p.locale = pref);
         let locale = active_locale();
+        crate::app_menu::install_app_menus(cx, locale);
         let strings = UiStrings::for_locale(locale);
-        self.branch_filter_input.update(cx, |f, cx| {
+        self.sidebar.branch_filter_input.update(cx, |f, cx| {
             f.set_placeholder(strings.branch_filter_placeholder, cx);
         });
         self.commit_summary_input.update(cx, |f, cx| {
@@ -1273,7 +1229,7 @@ impl CockpitWorkspace {
         self.commit_body_input.update(cx, |f, cx| {
             f.set_placeholder(strings.commit_body_placeholder, cx);
         });
-        self.history_search_input.update(cx, |f, cx| {
+        self.history.search_input.update(cx, |f, cx| {
             f.set_placeholder(
                 if locale == Locale::Tr {
                     "Ara: anahtar kelime, SHA, author:, branch:, after:, path:..."
@@ -1303,7 +1259,7 @@ impl CockpitWorkspace {
                 cx,
             );
         });
-        self.editor_find_input.update(cx, |f, cx| {
+        self.editor.find_input.update(cx, |f, cx| {
             f.set_placeholder(
                 if locale == Locale::Tr {
                     "Bul (Ctrl+F)..."
@@ -1313,7 +1269,7 @@ impl CockpitWorkspace {
                 cx,
             );
         });
-        self.editor_goto_input.update(cx, |f, cx| {
+        self.editor.goto_input.update(cx, |f, cx| {
             f.set_placeholder(
                 if locale == Locale::Tr {
                     "Satır #"
@@ -1334,11 +1290,46 @@ impl CockpitWorkspace {
         cx: &mut Context<Self>,
     ) {
         let updated = adjust_ui_scale(&self.prefs_store, delta);
-        self.typography = TypographyMetrics::from_preferences(&updated);
-        window.set_rem_size(px(self.typography.rem_size_px));
+        self.apply_typography_preferences(&updated, Some(window), true);
         let pct = self.typography.zoom_percent();
         self.status_bar
             .update(cx, |bar, cx| bar.set_zoom_percent(pct, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn apply_typography_preferences(
+        &mut self,
+        prefs: &gitrust_core::AppPreferences,
+        window: Option<&mut Window>,
+        metrics_changed: bool,
+    ) {
+        let mut next = TypographyMetrics::from_preferences(prefs);
+        let resolved =
+            resolve_available_code_font(&next.code_font_family, &self.available_mono_fonts);
+        next.code_font_family.clone_from(&resolved);
+        set_active_code_font(resolved);
+        self.typography = next;
+        if let Some(win) = window {
+            win.set_rem_size(px(self.typography.rem_size_px));
+        }
+        self.editor.soft_wrap = prefs.editor_soft_wrap;
+        self.editor.show_line_numbers = prefs.editor_line_numbers;
+        self.editor.show_git_markers = prefs.editor_git_markers;
+        self.editor.inline_blame = prefs.editor_inline_blame;
+        if metrics_changed {
+            let rev = crate::theme::bump_style_rev();
+            self.editor.last_style_rev = rev;
+        }
+    }
+
+    pub(crate) fn update_code_typography(
+        &mut self,
+        metrics_changed: bool,
+        mutate: impl FnOnce(&mut gitrust_core::AppPreferences),
+        cx: &mut Context<Self>,
+    ) {
+        let updated = self.prefs_store.update(mutate);
+        self.apply_typography_preferences(&updated, None, metrics_changed);
         cx.notify();
     }
 
@@ -1374,7 +1365,12 @@ impl CockpitWorkspace {
         items: Vec<ContextMenuItem>,
         cx: &mut Context<Self>,
     ) {
-        self.overlay = Some(ActiveOverlay::ContextMenu(ContextMenuState { x, y, items }));
+        self.overlay = Some(ActiveOverlay::ContextMenu(ContextMenuState {
+            x,
+            y,
+            items,
+            open_submenu_idx: None,
+        }));
         cx.notify();
     }
 
@@ -1498,6 +1494,12 @@ impl CockpitWorkspace {
             }
             CommandId::OpenSettings => {
                 self.rail_tab = ActivityRailTab::Settings;
+            }
+            CommandId::OpenShortcutsDialog => {
+                self.overlay = Some(ActiveOverlay::ShortcutsDialog);
+            }
+            CommandId::OpenAboutDialog => {
+                self.overlay = Some(ActiveOverlay::AboutDialog);
             }
             CommandId::RenameBranch(target) => {
                 let old_name = target.unwrap_or_else(|| {
@@ -1693,7 +1695,7 @@ impl CockpitWorkspace {
                 let width =
                     (f32::from(window.viewport_size().width) - 235.0 - self.layout.sidebar_width)
                         .max(300.0);
-                self.editor_split_ratio = (self.editor_split_ratio + dx / width).clamp(0.2, 0.8);
+                self.editor.split_ratio = (self.editor.split_ratio + dx / width).clamp(0.2, 0.8);
             }
         }
         self.active_drag = Some((target, event.position));
@@ -1918,59 +1920,22 @@ impl CockpitWorkspace {
             ActiveOverlay::ContextMenu(menu) => {
                 let viewport_w: f32 = window.bounds().size.width.into();
                 let viewport_h: f32 = window.bounds().size.height.into();
-                let margin = 10.0_f32;
-
-                let mut est_w = 244.0_f32;
-                let mut est_h = 12.0_f32;
-                for item in &menu.items {
-                    match item {
-                        ContextMenuItem::Header(title) => {
-                            let w = (title.chars().count() as f32) * 6.6 + 24.0;
-                            est_w = est_w.max(w);
-                            est_h += 20.0;
-                        }
-                        ContextMenuItem::Action {
-                            label, shortcut, ..
-                        } => {
-                            let sc_w = shortcut
-                                .as_ref()
-                                .map_or(0.0, |s| (s.chars().count() as f32) * 6.8 + 24.0);
-                            let w = (label.chars().count() as f32) * 7.2 + sc_w + 34.0;
-                            est_w = est_w.max(w);
-                            est_h += 25.0;
-                        }
-                        ContextMenuItem::Separator => {
-                            est_h += 7.0;
-                        }
-                    }
-                }
-                let menu_w = est_w
-                    .clamp(244.0, 340.0)
-                    .min((viewport_w - margin * 2.0).max(180.0));
-                let clamped_x = menu
-                    .x
-                    .min((viewport_w - menu_w - margin).max(margin))
-                    .max(margin);
-
-                let avail_below = (viewport_h - menu.y - margin).max(0.0);
-                let avail_above = (menu.y - margin).max(0.0);
-                let (clamped_y, max_h) = if est_h <= avail_below {
-                    (menu.y.max(margin), avail_below.max(160.0))
-                } else if avail_above > avail_below + 48.0 {
-                    let top = (menu.y - est_h.min(avail_above)).max(margin);
-                    (top, (menu.y - top).max(160.0))
-                } else {
-                    let top = menu.y.max(margin);
-                    (top, (viewport_h - top - margin).max(180.0))
-                };
+                let bounds = compute_context_menu_bounds(
+                    menu.x,
+                    menu.y,
+                    viewport_w,
+                    viewport_h,
+                    &menu.items,
+                );
+                let open_submenu_idx = menu.open_submenu_idx;
 
                 let mut col = div()
                     .id("context-menu-card")
                     .absolute()
-                    .left(px(clamped_x))
-                    .top(px(clamped_y))
-                    .w(px(menu_w))
-                    .max_h(px(max_h))
+                    .left(px(bounds.x))
+                    .top(px(bounds.y))
+                    .w(px(bounds.width))
+                    .max_h(px(bounds.max_height))
                     .overflow_y_scroll()
                     .p(px(5.0))
                     .rounded(px(8.0))
@@ -1982,6 +1947,8 @@ impl CockpitWorkspace {
                     .flex_col()
                     .gap(px(1.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+                let mut submenu_panel: Option<gpui::AnyElement> = None;
 
                 for (idx, item) in menu.items.into_iter().enumerate() {
                     match item {
@@ -2013,7 +1980,17 @@ impl CockpitWorkspace {
                             label,
                             shortcut,
                             danger,
+                            enabled,
+                            subtitle,
+                            checked,
                         } => {
+                            let text_color = if !enabled {
+                                palette.subtle.gpui()
+                            } else if danger {
+                                palette.danger.gpui()
+                            } else {
+                                palette.text.gpui()
+                            };
                             col = col.child(
                                 div()
                                     .id(("ctx-menu-item", idx))
@@ -2022,25 +1999,54 @@ impl CockpitWorkspace {
                                     .px(px(8.0))
                                     .py(px(3.5))
                                     .rounded(px(4.0))
-                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                    .when(enabled, |el| {
+                                        el.hover(|s| s.bg(palette.hover.gpui()))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.execute_command(id.clone(), window, cx);
+                                                }),
+                                            )
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(10.0))
+                                    .gap(px(8.0))
                                     .text_xs()
-                                    .text_color(if danger {
-                                        palette.danger.gpui()
-                                    } else {
-                                        palette.text.gpui()
+                                    .text_color(text_color)
+                                    .when_some(checked, |el, is_checked| {
+                                        el.child(
+                                            div()
+                                                .w(px(12.0))
+                                                .flex_shrink_0()
+                                                .text_size(px(10.0))
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(if is_checked {
+                                                    palette.primary.gpui()
+                                                } else {
+                                                    palette.subtle.gpui()
+                                                })
+                                                .child(if is_checked { "✓" } else { "" }),
+                                        )
                                     })
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.execute_command(id.clone(), window, cx);
-                                        }),
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(div().truncate().child(label))
+                                            .when_some(subtitle, |el, sub| {
+                                                el.child(
+                                                    div()
+                                                        .text_size(px(10.0))
+                                                        .text_color(palette.subtle.gpui())
+                                                        .truncate()
+                                                        .child(sub),
+                                                )
+                                            }),
                                     )
-                                    .child(div().flex_1().min_w_0().truncate().child(label))
                                     .when_some(shortcut, |el, sc| {
                                         el.child(
                                             div()
@@ -2058,6 +2064,157 @@ impl CockpitWorkspace {
                                         )
                                     }),
                             );
+                        }
+                        ContextMenuItem::Submenu { label, items } => {
+                            let is_open = open_submenu_idx == Some(idx);
+                            col = col.child(
+                                div()
+                                    .id(("ctx-menu-sub", idx))
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(8.0))
+                                    .py(px(3.5))
+                                    .rounded(px(4.0))
+                                    .when(is_open, |s| s.bg(palette.hover.gpui()))
+                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .text_xs()
+                                    .text_color(palette.text.gpui())
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(ActiveOverlay::ContextMenu(ref mut st)) =
+                                                this.overlay
+                                            {
+                                                st.open_submenu_idx =
+                                                    if st.open_submenu_idx == Some(idx) {
+                                                        None
+                                                    } else {
+                                                        Some(idx)
+                                                    };
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child(div().flex_1().min_w_0().truncate().child(label))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(10.0))
+                                            .text_color(palette.muted.gpui())
+                                            .child("▸"),
+                                    ),
+                            );
+                            if is_open {
+                                let sub_anchor_x = if bounds.x + bounds.width + 240.0 < viewport_w {
+                                    bounds.x + bounds.width + 4.0
+                                } else {
+                                    (bounds.x - 244.0).max(10.0)
+                                };
+                                let sub_anchor_y = bounds.y + (idx as f32) * 24.0;
+                                let sub_bounds = compute_context_menu_bounds(
+                                    sub_anchor_x,
+                                    sub_anchor_y,
+                                    viewport_w,
+                                    viewport_h,
+                                    &items,
+                                );
+                                let mut sub_col = div()
+                                    .id("context-submenu-card")
+                                    .absolute()
+                                    .left(px(sub_bounds.x))
+                                    .top(px(sub_bounds.y))
+                                    .w(px(sub_bounds.width))
+                                    .max_h(px(sub_bounds.max_height))
+                                    .overflow_y_scroll()
+                                    .p(px(5.0))
+                                    .rounded(px(8.0))
+                                    .bg(palette.popup.gpui())
+                                    .border_1()
+                                    .border_color(palette.border_strong.gpui())
+                                    .shadow_lg()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    });
+                                for (sidx, sitem) in items.into_iter().enumerate() {
+                                    if let ContextMenuItem::Action {
+                                        id,
+                                        label,
+                                        danger,
+                                        enabled,
+                                        subtitle,
+                                        checked,
+                                        ..
+                                    } = sitem
+                                    {
+                                        sub_col = sub_col.child(
+                                            div()
+                                                .id(("ctx-sub-item", sidx))
+                                                .w_full()
+                                                .px(px(8.0))
+                                                .py(px(3.5))
+                                                .rounded(px(4.0))
+                                                .when(enabled, |el| {
+                                                    el.hover(|s| s.bg(palette.hover.gpui()))
+                                                        .cursor_pointer()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.execute_command(
+                                                                        id.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ),
+                                                        )
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .text_xs()
+                                                .text_color(if !enabled {
+                                                    palette.subtle.gpui()
+                                                } else if danger {
+                                                    palette.danger.gpui()
+                                                } else {
+                                                    palette.text.gpui()
+                                                })
+                                                .when_some(checked, |el, is_chk| {
+                                                    el.child(if is_chk { "✓" } else { " " })
+                                                })
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .child(div().truncate().child(label))
+                                                        .when_some(subtitle, |el, sub| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_size(px(10.0))
+                                                                    .text_color(
+                                                                        palette.subtle.gpui(),
+                                                                    )
+                                                                    .truncate()
+                                                                    .child(sub),
+                                                            )
+                                                        }),
+                                                ),
+                                        );
+                                    }
+                                }
+                                submenu_panel = Some(sub_col.into_any_element());
+                            }
                         }
                     }
                 }
@@ -2084,6 +2241,7 @@ impl CockpitWorkspace {
                             }),
                         )
                         .child(col)
+                        .when_some(submenu_panel, ParentElement::child)
                         .into_any_element(),
                 )
             }
@@ -2210,8 +2368,10 @@ impl CockpitWorkspace {
                                                             if let Some(repo) =
                                                                 this.active_real_repo_path()
                                                             {
-                                                                let entries =
-                                                                    this.status_entries.clone();
+                                                                let entries = this
+                                                                    .changes
+                                                                    .status_entries
+                                                                    .clone();
                                                                 let msg = format!(
                                                                     "Confirmed: {confirm_title}"
                                                                 );
@@ -2400,12 +2560,307 @@ impl CockpitWorkspace {
                         .into_any_element(),
                 )
             }
+            ActiveOverlay::ShortcutsDialog => Some(Self::render_shortcuts_dialog(cx)),
+            ActiveOverlay::AboutDialog => Some(Self::render_about_dialog(cx)),
             ActiveOverlay::AppUpdateDialog => Some(self.render_app_update_dialog(window, cx)),
             other => self
                 .render_git_modal(other.clone(), cx)
                 .or_else(|| self.render_github_modal(other.clone(), cx))
                 .or_else(|| self.render_advanced_modal(other, cx)),
         }
+    }
+    #[allow(clippy::too_many_lines)]
+    fn render_shortcuts_dialog(cx: &mut Context<Self>) -> gpui::AnyElement {
+        let palette = active_palette();
+        let locale = active_locale();
+        let is_tr = locale == Locale::Tr;
+
+        let mut grouped: std::collections::BTreeMap<
+            &'static str,
+            Vec<&crate::keymap::ShortcutSpec>,
+        > = std::collections::BTreeMap::new();
+        for spec in crate::keymap::COCKPIT_SHORTCUTS {
+            grouped.entry(spec.category(locale)).or_default().push(spec);
+        }
+
+        let mut list = div()
+            .id("shortcuts-dialog-list")
+            .max_h(px(420.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(10.0));
+
+        for (category, specs) in grouped {
+            let mut section = div().flex().flex_col().gap(px(3.0)).child(
+                div()
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(palette.primary.gpui())
+                    .child(category),
+            );
+            for spec in specs {
+                section = section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .px(px(8.0))
+                        .py(px(3.5))
+                        .rounded(px(5.0))
+                        .bg(palette.card.gpui())
+                        .border_1()
+                        .border_color(palette.border.gpui())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.text.gpui())
+                                .child(spec.label(locale)),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(palette.chrome.gpui())
+                                .border_1()
+                                .border_color(palette.border_strong.gpui())
+                                .font_family(crate::theme::active_code_font())
+                                .text_size(px(10.5))
+                                .text_color(palette.muted.gpui())
+                                .child(spec.display_badge()),
+                        ),
+                );
+            }
+            list = list.child(section);
+        }
+
+        div()
+            .id("shortcuts-dialog-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(gpui::rgba(0x00_00_00_88))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.overlay = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(540.0))
+                    .p(px(16.0))
+                    .rounded(px(10.0))
+                    .bg(palette.popup.gpui())
+                    .border_1()
+                    .border_color(palette.border_strong.gpui())
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(palette.text.gpui())
+                                    .child(if is_tr {
+                                        "Klavye Kısayolları Kılavuzu"
+                                    } else {
+                                        "Keyboard Shortcuts Guide"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("shortcuts-dlg-close")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(palette.card.gpui())
+                                    .border_1()
+                                    .border_color(palette.border.gpui())
+                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                    .text_xs()
+                                    .text_color(palette.text.gpui())
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.overlay = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if is_tr { "Kapat" } else { "Close" }),
+                            ),
+                    )
+                    .child(list),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_about_dialog(cx: &mut Context<Self>) -> gpui::AnyElement {
+        let palette = active_palette();
+        let locale = active_locale();
+        let is_tr = locale == Locale::Tr;
+        let version = gitrust_core::CURRENT_APP_VERSION;
+        let os_arch = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+
+        div()
+            .id("about-dialog-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(gpui::rgba(0x00_00_00_88))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.overlay = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(430.0))
+                    .p(px(18.0))
+                    .rounded(px(10.0))
+                    .bg(palette.popup.gpui())
+                    .border_1()
+                    .border_color(palette.border_strong.gpui())
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(palette.text.gpui())
+                                    .child("GitRust"),
+                            )
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(palette.select_soft.gpui())
+                                    .border_1()
+                                    .border_color(palette.active_border.gpui())
+                                    .font_family(crate::theme::active_code_font())
+                                    .text_xs()
+                                    .text_color(palette.primary.gpui())
+                                    .child(format!("v{version}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted.gpui())
+                            .child(if is_tr {
+                                "GPU hızlandırmalı, %100 güvenli Rust (unsafe_code = \"forbid\") + GPUI masaüstü Git istemcisi."
+                            } else {
+                                "GPU-accelerated native Rust (unsafe_code = \"forbid\") + GPUI desktop Git client."
+                            }),
+                    )
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(palette.card.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .text_xs()
+                            .text_color(palette.muted.gpui())
+                            .child(format!("Platform: {os_arch}"))
+                            .child(format!(
+                                "{}: MIT",
+                                if is_tr { "Lisans" } else { "License" }
+                            ))
+                            .child(if is_tr {
+                                "Özellikler: 3-Way Conflict Resolver, Interactive Rebase, Patch Shelf, GitHub PR/CI, LFS & Submodules"
+                            } else {
+                                "Features: 3-Way Conflict Resolver, Interactive Rebase, Patch Shelf, GitHub PR/CI, LFS & Submodules"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("about-dlg-updates")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(palette.card.gpui())
+                                    .border_1()
+                                    .border_color(palette.border.gpui())
+                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                    .text_xs()
+                                    .text_color(palette.text.gpui())
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.open_update_dialog(cx);
+                                        }),
+                                    )
+                                    .child(if is_tr {
+                                        "Güncellemeleri Denetle"
+                                    } else {
+                                        "Check for Updates"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("about-dlg-close")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(6.0))
+                                    .bg(palette.primary.gpui())
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.primary_text.gpui())
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.overlay = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if is_tr { "Tamam" } else { "OK" }),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -2565,16 +3020,16 @@ impl Render for CockpitWorkspace {
             .on_action(cx.listener(|this, _: &NavigatePrev, _, cx| {
                 if this.center_tab == CenterTab::CommitDiff {
                     this.step_commit_diff_file(-1, cx);
-                } else if !this.working_files.is_empty() {
-                    let next = this.selected_change_idx.saturating_sub(1);
+                } else if !this.changes.working_files.is_empty() {
+                    let next = this.changes.selected_change_idx.saturating_sub(1);
                     this.select_working_change(next, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &NavigateNext, _, cx| {
                 if this.center_tab == CenterTab::CommitDiff {
                     this.step_commit_diff_file(1, cx);
-                } else if !this.working_files.is_empty() {
-                    let next = (this.selected_change_idx + 1).min(this.working_files.len() - 1);
+                } else if !this.changes.working_files.is_empty() {
+                    let next = (this.changes.selected_change_idx + 1).min(this.changes.working_files.len() - 1);
                     this.select_working_change(next, cx);
                 }
             }))
@@ -2598,6 +3053,33 @@ impl Render for CockpitWorkspace {
             }))
             .on_action(cx.listener(|this, _: &ToggleLocale, window, cx| {
                 this.execute_command(CommandId::ToggleLocale, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenAddRepo, window, cx| {
+                this.execute_command(CommandId::OpenAddRepoDialog, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenInitRepo, window, cx| {
+                this.execute_command(CommandId::OpenInitRepoDialog, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenCloneRepo, window, cx| {
+                this.execute_command(CommandId::OpenCloneRepoDialog, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.execute_command(CommandId::OpenSettings, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FetchActive, window, cx| {
+                this.execute_command(CommandId::FetchActive, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PullActive, window, cx| {
+                this.execute_command(CommandId::PullActive, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenShortcutsDialog, window, cx| {
+                this.execute_command(CommandId::OpenShortcutsDialog, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenAboutDialog, window, cx| {
+                this.execute_command(CommandId::OpenAboutDialog, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| {
+                this.execute_command(CommandId::CheckForUpdates, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusNextZone, window, cx| {
                 if this.overlay.is_none() {

@@ -40,9 +40,10 @@ impl CockpitWorkspace {
     ) -> impl IntoElement + use<> {
         let palette = active_palette();
         let locale = active_locale();
-        let has_more = self.history_has_more;
-        let count = self.commits.len();
+        let has_more = self.history.has_more;
+        let count = self.history.commits.len();
         let max_lanes = self
+            .history
             .commits
             .iter()
             .map(|commit| {
@@ -55,11 +56,11 @@ impl CockpitWorkspace {
             .unwrap_or(1);
         let graph_span = max_lanes.clamp(1, 8) as f32 * LANE_SPACING_PX;
         let lane_spacing = graph_span / max_lanes as f32;
-        let active_filter = !self.history_search_input.read(cx).text().trim().is_empty();
+        let active_filter = !self.history.search_input.read(cx).text().trim().is_empty();
 
         let all_branches_scope =
-            matches!(self.history_scope, gitrust_core::HistoryScope::AllBranches);
-        let ref_scope_label = match &self.history_scope {
+            matches!(self.history.scope, gitrust_core::HistoryScope::AllBranches);
+        let ref_scope_label = match &self.history.scope {
             gitrust_core::HistoryScope::Ref(r) => Some(r.clone()),
             _ => None,
         };
@@ -103,7 +104,7 @@ impl CockpitWorkspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
-                            let next = match this.history_scope {
+                            let next = match this.history.scope {
                                 gitrust_core::HistoryScope::Head => {
                                     gitrust_core::HistoryScope::AllBranches
                                 }
@@ -136,7 +137,7 @@ impl CockpitWorkspace {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(self.history_search_input.clone()),
+                    .child(self.history.search_input.clone()),
             )
             .when(active_filter, |el| {
                 el.child(
@@ -154,7 +155,8 @@ impl CockpitWorkspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
-                                this.history_search_input
+                                this.history
+                                    .search_input
                                     .update(cx, crate::text_field::TextField::clear);
                                 this.reload_commit_history(false, cx);
                             }),
@@ -171,7 +173,7 @@ impl CockpitWorkspace {
                     .items_center()
                     .gap(px(4.0))
                     .flex_shrink_0()
-                    .when(self.selected_commit_indices.len() >= 2, |el| {
+                    .when(self.history.selected_commit_indices.len() >= 2, |el| {
                         el.child(
                             div()
                                 .px(px(5.0))
@@ -183,7 +185,10 @@ impl CockpitWorkspace {
                                 .text_size(px(10.5))
                                 .font_family(crate::theme::active_code_font())
                                 .text_color(palette.primary.gpui())
-                                .child(format!("{} sel", self.selected_commit_indices.len())),
+                                .child(format!(
+                                    "{} sel",
+                                    self.history.selected_commit_indices.len()
+                                )),
                         )
                     })
                     .child(
@@ -223,17 +228,17 @@ impl CockpitWorkspace {
         let list = build_virtual_list(
             "virtual-commit-log",
             count,
-            &self.log_list_state,
+            &self.history.log_list_state,
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 let palette = active_palette();
                 let mut rows = Vec::with_capacity(range.len());
 
                 for idx in range {
-                    let Some(commit) = this.commits.get(idx) else {
+                    let Some(commit) = this.history.commits.get(idx) else {
                         continue;
                     };
-                    let selected = this.log_list_state.selected_index == Some(idx)
-                        || this.selected_commit_indices.contains(&idx);
+                    let selected = this.history.log_list_state.selected_index == Some(idx)
+                        || this.history.selected_commit_indices.contains(&idx);
                     let avatar_bg = author_avatar_color(palette, &commit.author);
                     let initials = author_initials(&commit.author);
                     let status_bar_hover = this.status_bar.clone();
@@ -414,28 +419,28 @@ impl CockpitWorkspace {
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                     if ev.modifiers.shift {
-                                        let anchor = this.log_list_state.selected_index.unwrap_or(idx);
+                                        let anchor = this.history.log_list_state.selected_index.unwrap_or(idx);
                                         let (lo, hi) = if anchor <= idx { (anchor, idx) } else { (idx, anchor) };
-                                        this.selected_commit_indices.clear();
+                                        this.history.selected_commit_indices.clear();
                                         for i in lo..=hi {
-                                            this.selected_commit_indices.insert(i);
+                                            this.history.selected_commit_indices.insert(i);
                                         }
-                                        this.log_list_state.selected_index = Some(idx);
+                                        this.history.log_list_state.selected_index = Some(idx);
                                         this.refresh_multi_commit_summary(cx);
                                     } else if ev.modifiers.control || ev.modifiers.platform {
-                                        if let Some(prev) = this.log_list_state.selected_index
-                                            && this.selected_commit_indices.is_empty()
+                                        if let Some(prev) = this.history.log_list_state.selected_index
+                                            && this.history.selected_commit_indices.is_empty()
                                         {
-                                            this.selected_commit_indices.insert(prev);
+                                            this.history.selected_commit_indices.insert(prev);
                                         }
-                                        if !this.selected_commit_indices.remove(&idx) {
-                                            this.selected_commit_indices.insert(idx);
+                                        if !this.history.selected_commit_indices.remove(&idx) {
+                                            this.history.selected_commit_indices.insert(idx);
                                         }
-                                        this.log_list_state.selected_index = Some(idx);
+                                        this.history.log_list_state.selected_index = Some(idx);
                                         this.refresh_multi_commit_summary(cx);
                                     } else {
-                                        this.selected_commit_indices.clear();
-                                        this.multi_commit_summary = None;
+                                        this.history.selected_commit_indices.clear();
+                                        this.history.multi_commit_summary = None;
                                         this.select_commit_row(idx, &sha_for_click, cx);
                                     }
                                 }),
@@ -447,12 +452,12 @@ impl CockpitWorkspace {
                                     let y: f32 = ev.position.y.into();
                                     let loc = gitrust_core::active_locale();
                                     let is_tr = loc == gitrust_core::Locale::Tr;
-                                    let rv_shas: Vec<String> = if this.selected_commit_indices.len() >= 2
-                                        && this.selected_commit_indices.contains(&idx)
+                                    let rv_shas: Vec<String> = if this.history.selected_commit_indices.len() >= 2
+                                        && this.history.selected_commit_indices.contains(&idx)
                                     {
-                                        this.selected_commit_indices
+                                        this.history.selected_commit_indices
                                             .iter()
-                                            .filter_map(|&i| this.commits.get(i).map(|c| c.sha.clone()))
+                                            .filter_map(|&i| this.history.commits.get(i).map(|c| c.sha.clone()))
                                             .collect()
                                     } else {
                                         vec![sha_for_ctx.clone()]
@@ -471,8 +476,7 @@ impl CockpitWorkspace {
                                                 "New Branch from Here...".to_string()
                                             },
                                             shortcut: None,
-                                            danger: false,
-                                        },
+                                            danger: false, enabled: true, subtitle: None, checked: None, },
                                         crate::components::overlays::ContextMenuItem::Action {
                                             id: crate::components::overlays::CommandId::OpenCreateTagAtCommit(
                                                 sha_for_ctx.clone(),
@@ -483,8 +487,7 @@ impl CockpitWorkspace {
                                                 "New Tag at Commit...".to_string()
                                             },
                                             shortcut: None,
-                                            danger: false,
-                                        },
+                                            danger: false, enabled: true, subtitle: None, checked: None, },
                                         crate::components::overlays::ContextMenuItem::Separator,
                                         crate::components::overlays::ContextMenuItem::Action {
                                             id: crate::components::overlays::CommandId::OpenCherryPickDialog(cp_shas),
@@ -495,6 +498,9 @@ impl CockpitWorkspace {
                                             },
                                             shortcut: None,
                                             danger: false,
+                                            enabled: true,
+                                            subtitle: None,
+                                            checked: None,
                                         },
                                         crate::components::overlays::ContextMenuItem::Action {
                                             id: crate::components::overlays::CommandId::OpenRevertDialog(rv_shas.clone()),
@@ -504,8 +510,7 @@ impl CockpitWorkspace {
                                                 "Revert Commit(s)...".to_string()
                                             },
                                             shortcut: None,
-                                            danger: false,
-                                        },
+                                            danger: false, enabled: true, subtitle: None, checked: None, },
                                     ];
                                     if rv_shas.len() == 2 {
                                         ctx_items.push(crate::components::overlays::ContextMenuItem::Action {
@@ -519,8 +524,7 @@ impl CockpitWorkspace {
                                                 "Compare 2 Selected Commits".to_string()
                                             },
                                             shortcut: None,
-                                            danger: false,
-                                        });
+                                            danger: false, enabled: true, subtitle: None, checked: None, });
                                     }
                                     ctx_items.extend([
                                         crate::components::overlays::ContextMenuItem::Separator,
@@ -534,8 +538,7 @@ impl CockpitWorkspace {
                                                 "Interactive Rebase from Here...".to_string()
                                             },
                                             shortcut: None,
-                                            danger: false,
-                                        },
+                                            danger: false, enabled: true, subtitle: None, checked: None, },
                                         crate::components::overlays::ContextMenuItem::Action {
                                             id: crate::components::overlays::CommandId::OpenCompareTab {
                                                 left: sha_for_ctx.clone(),
@@ -547,8 +550,7 @@ impl CockpitWorkspace {
                                                 "Compare with HEAD".to_string()
                                             },
                                             shortcut: None,
-                                            danger: false,
-                                        },
+                                            danger: false, enabled: true, subtitle: None, checked: None, },
                                         crate::components::overlays::ContextMenuItem::Separator,
                                         crate::components::overlays::ContextMenuItem::Action {
                                             id: crate::components::overlays::CommandId::OpenResetDialog(sha_for_ctx.clone()),
@@ -558,8 +560,7 @@ impl CockpitWorkspace {
                                                 "Reset HEAD to Here (Soft/Mixed/Hard)...".to_string()
                                             },
                                             shortcut: None,
-                                            danger: true,
-                                        },
+                                            danger: true, enabled: true, subtitle: None, checked: None, },
                                     ]);
                                     this.open_context_menu(x, y, ctx_items, cx);
                                 }),

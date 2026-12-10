@@ -298,4 +298,39 @@ mod tests {
             assert_ne!(en, tr);
         }
     }
+
+    #[test]
+    fn every_a11y_role_has_non_empty_bilingual_name() {
+        let roles = [
+            A11yRole::Banner,
+            A11yRole::Toolbar,
+            A11yRole::Navigation,
+            A11yRole::Region,
+            A11yRole::TabList,
+            A11yRole::Tab,
+            A11yRole::List,
+            A11yRole::ListItem,
+            A11yRole::Tree,
+            A11yRole::TreeItem,
+            A11yRole::Button,
+            A11yRole::Textbox,
+            A11yRole::Dialog,
+            A11yRole::Menu,
+            A11yRole::MenuItem,
+            A11yRole::Checkbox,
+            A11yRole::Status,
+        ];
+        for role in roles {
+            assert!(!role.localized_name(Locale::En).is_empty());
+            assert!(!role.localized_name(Locale::Tr).is_empty());
+        }
+    }
+
+    #[test]
+    fn visible_focus_zones_tracks_sidebar_and_inspector_combinations() {
+        assert_eq!(visible_zones(true, true).len(), 9);
+        assert_eq!(visible_zones(true, false).len(), 8);
+        assert_eq!(visible_zones(false, true).len(), 7);
+        assert_eq!(visible_zones(false, false).len(), 6);
+    }
 }

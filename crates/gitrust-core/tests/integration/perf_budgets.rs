@@ -3,14 +3,12 @@
 //! Run in release mode for strict production budget verification:
 //! `cargo test --release -p gitrust-core --test perf_budgets -- --nocapture`
 
-mod common;
-
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{TempTestDir, clone_from_embedded_bundle, configure_deterministic_identity};
+use crate::common::{TempTestDir, clone_from_embedded_bundle, configure_deterministic_identity};
 use gitrust_core::{
     CommitRequest, CoreRuntime, DiffOptions, PerformanceBudgets, PoolKind, PreferencesStore,
     RegistryHandle, SyntaxHighlightConfig, TaskOptions, add_local_repo, create_commit,

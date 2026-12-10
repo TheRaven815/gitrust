@@ -99,4 +99,13 @@ mod tests {
         assert_eq!(list.selected_index, Some(14_999));
         assert_eq!(list.move_selection(1, 0), None);
     }
+
+    #[test]
+    fn move_selection_from_none_starts_at_top_or_bottom() {
+        let mut list = VirtualListState::new(None);
+        assert_eq!(list.move_selection(1, 10), Some(0));
+
+        let mut list2 = VirtualListState::new(None);
+        assert_eq!(list2.move_selection(-1, 10), Some(9));
+    }
 }

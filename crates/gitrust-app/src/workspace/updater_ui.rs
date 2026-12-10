@@ -446,8 +446,8 @@ impl CockpitWorkspace {
         check_on_start: bool,
         cx: &mut Context<Self>,
     ) {
-        self.auto_update_generation = self.auto_update_generation.wrapping_add(1);
-        let generation = self.auto_update_generation;
+        self.updater.auto_check_generation = self.updater.auto_check_generation.wrapping_add(1);
+        let generation = self.updater.auto_check_generation;
         if !self.prefs_store.snapshot().auto_check_updates {
             return;
         }
@@ -456,7 +456,7 @@ impl CockpitWorkspace {
             if check_on_start {
                 let mut keep_going = false;
                 let updated = view.update(cx, |ws, cx| {
-                    if ws.auto_update_generation != generation
+                    if ws.updater.auto_check_generation != generation
                         || !ws.prefs_store.snapshot().auto_check_updates
                     {
                         return;
@@ -474,7 +474,7 @@ impl CockpitWorkspace {
                     .await;
                 let mut keep_going = false;
                 let updated = view.update(cx, |ws, cx| {
-                    if ws.auto_update_generation != generation
+                    if ws.updater.auto_check_generation != generation
                         || !ws.prefs_store.snapshot().auto_check_updates
                     {
                         return;
@@ -493,7 +493,7 @@ impl CockpitWorkspace {
     /// Triggers a silent background check if auto-updates are enabled and the 1-hour cooldown elapsed.
     pub(crate) fn maybe_auto_check_updates(&mut self, cx: &mut Context<Self>) {
         let prefs = self.prefs_store.snapshot();
-        if !prefs.auto_check_updates || !can_auto_check_in_state(&self.app_update) {
+        if !prefs.auto_check_updates || !can_auto_check_in_state(&self.updater.state) {
             return;
         }
         let now_epoch = current_unix_secs().max(0) as u64;
@@ -504,10 +504,10 @@ impl CockpitWorkspace {
 
     /// Opens the dedicated Software Update modal and kicks off a manual check when idle.
     pub(crate) fn open_update_dialog(&mut self, cx: &mut Context<Self>) {
-        if let AppUpdateState::Checking { manual } = &mut self.app_update {
+        if let AppUpdateState::Checking { manual } = &mut self.updater.state {
             *manual = true;
         }
-        let should_check = can_auto_check_in_state(&self.app_update);
+        let should_check = can_auto_check_in_state(&self.updater.state);
         self.overlay = Some(ActiveOverlay::AppUpdateDialog);
         cx.notify();
         if should_check {
@@ -519,12 +519,12 @@ impl CockpitWorkspace {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
         if matches!(
-            self.app_update,
+            self.updater.state,
             AppUpdateState::Checking { .. } | AppUpdateState::Downloading { .. }
         ) {
             return;
         }
-        self.app_update = AppUpdateState::Checking { manual };
+        self.updater.state = AppUpdateState::Checking { manual };
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -538,7 +538,7 @@ impl CockpitWorkspace {
             let _ = this.update(cx, |ws, cx| {
                 let AppUpdateState::Checking {
                     manual: effective_manual,
-                } = ws.app_update
+                } = ws.updater.state
                 else {
                     return;
                 };
@@ -562,7 +562,7 @@ impl CockpitWorkspace {
                         if !effective_manual
                             && prefs.skipped_update_version.as_deref() == Some(ver_str.as_str())
                         {
-                            ws.app_update = AppUpdateState::Idle;
+                            ws.updater.state = AppUpdateState::Idle;
                         } else {
                             let release = AppUpdateRelease {
                                 version: latest_version.clone(),
@@ -573,7 +573,7 @@ impl CockpitWorkspace {
                                 published_at,
                                 recommended_asset,
                             };
-                            ws.app_update = AppUpdateState::Available { release };
+                            ws.updater.state = AppUpdateState::Available { release };
                             let msg = if loc == Locale::Tr {
                                 format!("Yeni GitRust sürümü mevcut: v{latest_version}")
                             } else {
@@ -588,7 +588,7 @@ impl CockpitWorkspace {
                         let _ = ws.prefs_store.update(|p| {
                             p.last_update_check_epoch = Some(now_epoch);
                         });
-                        ws.app_update = if effective_manual {
+                        ws.updater.state = if effective_manual {
                             let msg = if loc == Locale::Tr {
                                 format!("GitRust güncel (v{latest_version})")
                             } else {
@@ -608,14 +608,14 @@ impl CockpitWorkspace {
                         let _ = ws.prefs_store.update(|p| {
                             p.last_update_check_epoch = Some(now_epoch);
                         });
-                        ws.app_update = if effective_manual {
+                        ws.updater.state = if effective_manual {
                             AppUpdateState::NoPublishedReleases
                         } else {
                             AppUpdateState::Idle
                         };
                     }
                     Err(err) => {
-                        ws.app_update = if effective_manual {
+                        ws.updater.state = if effective_manual {
                             let msg = err.user_message(loc);
                             ws.status_bar.update(cx, |bar, cx| {
                                 bar.push_notice(NoticeLevel::Warning, msg.clone(), cx);
@@ -648,7 +648,7 @@ impl CockpitWorkspace {
             Done(Box<CoreResult<PreparedUpdate>>),
         }
 
-        if matches!(self.app_update, AppUpdateState::Downloading { .. }) {
+        if matches!(self.updater.state, AppUpdateState::Downloading { .. }) {
             return;
         }
         let loc = active_locale();
@@ -658,7 +658,7 @@ impl CockpitWorkspace {
             } else {
                 "No installer package found for this platform in this release. You can download manually from GitHub Releases."
             };
-            self.app_update = AppUpdateState::Error {
+            self.updater.state = AppUpdateState::Error {
                 message: msg.to_string(),
                 release: Some(release),
             };
@@ -668,7 +668,7 @@ impl CockpitWorkspace {
 
         let cancel = CancellationToken::new();
         let total_hint = (asset.size_bytes > 0).then_some(asset.size_bytes);
-        self.app_update = AppUpdateState::Downloading {
+        self.updater.state = AppUpdateState::Downloading {
             release: release.clone(),
             downloaded_bytes: 0,
             total_bytes: total_hint,
@@ -730,7 +730,7 @@ impl CockpitWorkspace {
                             percent,
                             stage,
                             ..
-                        } = &mut ws.app_update
+                        } = &mut ws.updater.state
                         {
                             *downloaded_bytes = progress.downloaded_bytes;
                             *total_bytes = progress.total_bytes;
@@ -750,7 +750,7 @@ impl CockpitWorkspace {
                         match result {
                             Ok(prepared) => {
                                 let ver = release.version.clone();
-                                ws.app_update = AppUpdateState::ReadyToInstall {
+                                ws.updater.state = AppUpdateState::ReadyToInstall {
                                     release: release.clone(),
                                     prepared,
                                 };
@@ -766,18 +766,18 @@ impl CockpitWorkspace {
                                 });
                             }
                             Err(CoreError::Cancelled { .. }) => {
-                                ws.app_update = AppUpdateState::Available {
+                                ws.updater.state = AppUpdateState::Available {
                                     release: release.clone(),
                                 };
                             }
                             Err(err) => {
                                 if cancel.is_cancelled() {
-                                    ws.app_update = AppUpdateState::Available {
+                                    ws.updater.state = AppUpdateState::Available {
                                         release: release.clone(),
                                     };
                                 } else {
                                     let msg = err.user_message(loc);
-                                    ws.app_update = AppUpdateState::Error {
+                                    ws.updater.state = AppUpdateState::Error {
                                         message: msg.clone(),
                                         release: Some(release.clone()),
                                     };
@@ -808,10 +808,10 @@ impl CockpitWorkspace {
     pub(crate) fn cancel_update_download(&mut self, cx: &mut Context<Self>) {
         if let AppUpdateState::Downloading {
             cancel, release, ..
-        } = &self.app_update
+        } = &self.updater.state
         {
             cancel.cancel();
-            self.app_update = AppUpdateState::Available {
+            self.updater.state = AppUpdateState::Available {
                 release: release.clone(),
             };
             cx.notify();
@@ -825,7 +825,7 @@ impl CockpitWorkspace {
         let _ = self.prefs_store.update(|p| {
             p.skipped_update_version = Some(ver_owned);
         });
-        self.app_update = AppUpdateState::Idle;
+        self.updater.state = AppUpdateState::Idle;
         self.overlay = None;
         let msg = if loc == Locale::Tr {
             format!(
@@ -842,13 +842,13 @@ impl CockpitWorkspace {
 
     /// Applies the verified update package (relaunching atomically or opening the native installer).
     pub(crate) fn install_prepared_update(&mut self, cx: &mut Context<Self>) {
-        let AppUpdateState::ReadyToInstall { release, prepared } = &self.app_update else {
+        let AppUpdateState::ReadyToInstall { release, prepared } = &self.updater.state else {
             return;
         };
         let release = release.clone();
         let prepared = prepared.clone();
         self.overlay = None;
-        self.app_update = AppUpdateState::Idle;
+        self.updater.state = AppUpdateState::Idle;
         cx.notify();
 
         let _ = self.prefs_store.flush();
@@ -876,7 +876,7 @@ impl CockpitWorkspace {
                     }
                     Err(err) => {
                         let msg = err.user_message(loc);
-                        ws.app_update = AppUpdateState::Error {
+                        ws.updater.state = AppUpdateState::Error {
                             message: msg.clone(),
                             release: Some(release),
                         };
@@ -906,7 +906,7 @@ impl CockpitWorkspace {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn render_top_bar_update_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let locale = active_locale();
-        let info = update_pill_summary(&self.app_update, locale)?;
+        let info = update_pill_summary(&self.updater.state, locale)?;
         let palette = active_palette();
 
         let (bg, border, fg, dot_color) = match info.tone {
@@ -1071,7 +1071,7 @@ impl CockpitWorkspace {
                     )),
             );
 
-        let body = match &self.app_update {
+        let body = match &self.updater.state {
             AppUpdateState::Idle | AppUpdateState::Checking { .. } => {
                 Self::render_update_checking_body(is_tr, cx)
             }

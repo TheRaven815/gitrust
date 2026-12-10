@@ -137,7 +137,8 @@ pub use platform::{
     detect_installed_terminals,
 };
 pub use preferences::{
-    AppPreferences, AutoFetchInterval, InspectorDockPref, PreferencesStore, ThemeMode,
+    AppPreferences, AutoFetchInterval, InspectorDockPref, LineHeightDensity, PreferencesStore,
+    ThemeMode,
 };
 pub use registry::{
     CURRENT_SCHEMA_VERSION, NestedRepoRecord, RegistryHandle, RepoGroup, WorktreeRecord,
@@ -160,8 +161,9 @@ pub use repo_ops::{
     BatchFetchItemResult, BatchFetchTarget, CloneOptions, DiscoveredRepo, DropImportReport,
     NestedScanLimits, NestedScanReport, RepoHealth, add_local_repo, audit_registered_repos,
     batch_fetch_repos, check_repo_health, clone_repository, discover_nested_repos,
-    discover_nested_repos_pruned, import_dropped_paths, init_repository, list_remote_branches,
-    remove_registered_repo, repair_missing_repo, validate_local_repo,
+    discover_nested_repos_pruned, import_dropped_paths, infer_repo_dir_name, init_repository,
+    is_explicit_local_clone_source, list_remote_branches, remove_registered_repo,
+    repair_missing_repo, resolve_picked_clone_destination, validate_local_repo,
 };
 pub use runtime::{
     CoalesceMode, CoreRuntime, PoolKind, RepoLockTable, RuntimeConfig, SubmitOutcome, TaskOptions,

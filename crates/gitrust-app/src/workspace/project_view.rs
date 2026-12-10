@@ -35,10 +35,10 @@ impl CockpitWorkspace {
         }
         let palette = active_palette();
         let tr = active_locale() == Locale::Tr;
-        let file = self.editor_file_path.clone();
-        let markdown = self.editor_edit_mode && file.as_deref().is_some_and(is_markdown_path);
+        let file = self.editor.file_path.clone();
+        let markdown = self.editor.edit_mode && file.as_deref().is_some_and(is_markdown_path);
         let mode = if markdown {
-            self.editor_markdown_mode
+            self.editor.markdown_mode
         } else {
             MarkdownMode::Source
         };
@@ -69,7 +69,7 @@ impl CockpitWorkspace {
                 .when(mode == MarkdownMode::Split, |el| {
                     el.child(
                         div()
-                            .w(gpui::relative(self.editor_split_ratio))
+                            .w(gpui::relative(self.editor.split_ratio))
                             .flex_shrink_0()
                             .min_w_0()
                             .h_full()
@@ -118,13 +118,13 @@ impl CockpitWorkspace {
                             return;
                         }
                         match key.key.as_str() {
-                            "f" => this.editor_find_input.read(cx).focus(window),
+                            "f" => this.editor.find_input.read(cx).focus(window),
                             "h" => {
-                                this.editor_show_replace = true;
-                                this.editor_replace_input.read(cx).focus(window);
+                                this.editor.show_replace = true;
+                                this.editor.replace_input.read(cx).focus(window);
                                 cx.notify();
                             }
-                            "g" => this.editor_goto_input.read(cx).focus(window),
+                            "g" => this.editor.goto_input.read(cx).focus(window),
                             "s" => this.save_active_project_file(cx),
                             _ => return,
                         }
@@ -167,7 +167,7 @@ impl CockpitWorkspace {
                         let menu_path = rel.clone();
                         let directory = entry.is_dir;
                         let expanded = ws.project_expanded.contains(&rel);
-                        let selected = ws.editor_file_path.as_deref() == Some(rel.as_str());
+                        let selected = ws.editor.file_path.as_deref() == Some(rel.as_str());
                         let icon = crate::icons::icon_for_path(&rel);
                         let status = ws.project_status.get(&rel).copied();
                         let color = match status {
@@ -350,8 +350,8 @@ impl CockpitWorkspace {
             .border_b_1()
             .border_color(palette.border.gpui())
             .flex()
-            .children(self.editor_tabs.iter().enumerate().map(|(index, path)| {
-                let selected = self.editor_file_path.as_ref() == Some(path);
+            .children(self.editor.tabs.iter().enumerate().map(|(index, path)| {
+                let selected = self.editor.file_path.as_ref() == Some(path);
                 let file = path.clone();
                 let close = path.clone();
                 let title = path.rsplit('/').next().unwrap_or(path);
@@ -377,7 +377,7 @@ impl CockpitWorkspace {
                             .text_xs()
                             .truncate()
                             .text_color(palette.text.gpui())
-                            .child(if selected && self.editor_dirty {
+                            .child(if selected && self.editor.dirty {
                                 format!("● {title}")
                             } else {
                                 title.to_owned()
@@ -399,21 +399,22 @@ impl CockpitWorkspace {
     }
 
     pub(crate) fn close_editor_tab(&mut self, path: &str, cx: &mut Context<Self>) {
-        let active = self.editor_file_path.as_deref() == Some(path);
+        let active = self.editor.file_path.as_deref() == Some(path);
         if active && self.guard_unsaved_editor(PendingDirtyAction::CloseFile(path.to_owned()), cx) {
             return;
         }
-        let Some(index) = self.editor_tabs.iter().position(|tab| tab == path) else {
+        let Some(index) = self.editor.tabs.iter().position(|tab| tab == path) else {
             return;
         };
-        self.editor_tabs.remove(index);
-        self.editor_tab_buffers.remove(path);
+        self.editor.tabs.remove(index);
+        self.editor.tab_buffers.remove(path);
         if active {
-            self.editor_file_path = None;
-            self.file_viewer_seq = self.file_viewer_seq.wrapping_add(1);
+            self.editor.file_path = None;
+            self.editor.viewer_seq = self.editor.viewer_seq.wrapping_add(1);
             if let Some(next) = self
-                .editor_tabs
-                .get(index.min(self.editor_tabs.len().saturating_sub(1)))
+                .editor
+                .tabs
+                .get(index.min(self.editor.tabs.len().saturating_sub(1)))
                 .cloned()
             {
                 self.open_project_file_in_viewer_unchecked(&next, cx);
@@ -430,18 +431,18 @@ impl CockpitWorkspace {
     ) -> impl IntoElement + use<> {
         let palette = active_palette();
         let tr = active_locale() == Locale::Tr;
-        let path = self.editor_file_path.clone().unwrap_or_default();
+        let path = self.editor.file_path.clone().unwrap_or_default();
         let history = path.clone();
         let controls = div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(4.0))
-            .when(self.editor_edit_mode, |el| {
+            .when(self.editor.edit_mode, |el| {
                 el.child(Self::action_chip(
                     "project-save",
                     if tr { "Kaydet" } else { "Save" },
-                    self.editor_dirty,
+                    self.editor.dirty,
                     false,
                     cx.listener(|ws, _, _, cx| ws.save_active_project_file(cx)),
                 ))
@@ -464,7 +465,7 @@ impl CockpitWorkspace {
                 .child(Self::action_chip(
                     "project-inline-blame",
                     if tr { "Satır blame" } else { "Inline blame" },
-                    self.editor_inline_blame,
+                    self.editor.inline_blame,
                     false,
                     cx.listener(|ws, _, _, cx| ws.toggle_inline_editor_blame(cx)),
                 ))
@@ -485,23 +486,23 @@ impl CockpitWorkspace {
                         Self::action_chip(
                             ("markdown-mode", index),
                             title,
-                            self.editor_markdown_mode == mode,
+                            self.editor.markdown_mode == mode,
                             false,
                             cx.listener(move |ws, _, _, cx| {
-                                ws.editor_markdown_mode = mode;
+                                ws.editor.markdown_mode = mode;
                                 cx.notify();
                             }),
                         )
                     }),
                 )
             });
-        let count = self.editor_match_ranges.len();
+        let count = self.editor.match_ranges.len();
         let find = div()
             .flex()
             .flex_wrap()
             .gap(px(4.0))
             .items_center()
-            .child(div().w(px(127.0)).child(self.editor_find_input.clone()))
+            .child(div().w(px(127.0)).child(self.editor.find_input.clone()))
             .child(
                 div()
                     .text_xs()
@@ -511,10 +512,10 @@ impl CockpitWorkspace {
             .child(Self::action_chip(
                 "find-case",
                 "Aa",
-                self.editor_find_case,
+                self.editor.find_case,
                 false,
                 cx.listener(|ws, _, _, cx| {
-                    ws.editor_find_case = !ws.editor_find_case;
+                    ws.editor.find_case = !ws.editor.find_case;
                     ws.refresh_editor_matches(cx);
                     cx.notify();
                 }),
@@ -536,17 +537,17 @@ impl CockpitWorkspace {
             .child(Self::action_chip(
                 "find-replace",
                 if tr { "Değiştir" } else { "Replace" },
-                self.editor_show_replace,
+                self.editor.show_replace,
                 false,
                 cx.listener(|ws, _, window, cx| {
-                    ws.editor_show_replace = !ws.editor_show_replace;
-                    if ws.editor_show_replace {
-                        ws.editor_replace_input.read(cx).focus(window);
+                    ws.editor.show_replace = !ws.editor.show_replace;
+                    if ws.editor.show_replace {
+                        ws.editor.replace_input.read(cx).focus(window);
                     }
                     cx.notify();
                 }),
             ))
-            .child(div().w(px(53.0)).child(self.editor_goto_input.clone()))
+            .child(div().w(px(53.0)).child(self.editor.goto_input.clone()))
             .child(Self::action_chip(
                 "editor-go",
                 if tr { "Git" } else { "Go" },
@@ -554,8 +555,8 @@ impl CockpitWorkspace {
                 false,
                 cx.listener(|ws, _, window, cx| ws.go_editor_line(window, cx)),
             ))
-            .when(self.editor_show_replace, |el| {
-                el.child(div().w(px(120.0)).child(self.editor_replace_input.clone()))
+            .when(self.editor.show_replace, |el| {
+                el.child(div().w(px(120.0)).child(self.editor.replace_input.clone()))
                     .child(Self::action_chip(
                         "replace-all",
                         if tr {
@@ -597,13 +598,14 @@ impl CockpitWorkspace {
                 MouseButton::Right,
                 cx.listener(|ws, event: &gpui::MouseDownEvent, _, cx| {
                     let Some(line) = ws
-                        .editor_buffer_input
+                        .editor
+                        .buffer_input
                         .read(cx)
                         .code_gutter_line_at(event.position)
                     else {
                         return;
                     };
-                    let Some(file) = &ws.editor_file_path else {
+                    let Some(file) = &ws.editor.file_path else {
                         return;
                     };
                     let mut items = vec![ContextMenuItem::Action {
@@ -616,8 +618,11 @@ impl CockpitWorkspace {
                         .to_owned(),
                         shortcut: None,
                         danger: false,
+                        enabled: true,
+                        subtitle: None,
+                        checked: None,
                     }];
-                    if let Some((_, index)) = ws.editor_gutter_diff.line_markers.get(&line) {
+                    if let Some((_, index)) = ws.editor.gutter_diff.line_markers.get(&line) {
                         items.push(ContextMenuItem::Action {
                             id: CommandId::PreviewProjectHunk(*index),
                             label: if active_locale() == Locale::Tr {
@@ -628,6 +633,9 @@ impl CockpitWorkspace {
                             .to_owned(),
                             shortcut: None,
                             danger: false,
+                            enabled: true,
+                            subtitle: None,
+                            checked: None,
                         });
                     }
                     ws.open_context_menu(
@@ -639,7 +647,7 @@ impl CockpitWorkspace {
                     cx.stop_propagation();
                 }),
             )
-            .when(!self.editor_gutter_diff.hunks.is_empty(), |el| {
+            .when(!self.editor.gutter_diff.hunks.is_empty(), |el| {
                 el.child(
                     div()
                         .id("code-git-changes")
@@ -659,7 +667,7 @@ impl CockpitWorkspace {
                         } else {
                             "Git changes"
                         })
-                        .children(self.editor_gutter_diff.hunks.iter().map(|hunk| {
+                        .children(self.editor.gutter_diff.hunks.iter().map(|hunk| {
                             let index = hunk.hunk_index;
                             Self::action_chip(
                                 ("editor-revert", index),
@@ -674,7 +682,7 @@ impl CockpitWorkspace {
                         })),
                 )
             })
-            .child(self.editor_buffer_input.clone())
+            .child(self.editor.buffer_input.clone())
     }
 
     #[allow(clippy::too_many_lines)]
@@ -687,27 +695,29 @@ impl CockpitWorkspace {
         let tr = active_locale() == Locale::Tr;
         let weak = cx.entity().downgrade();
         let scroll_view = weak.clone();
-        self.editor_markdown_list
+        self.editor
+            .markdown_list
             .set_scroll_handler(move |event, _, cx| {
                 let index = event.visible_range.start;
                 let _ = scroll_view.update(cx, |ws, cx| {
-                    if ws.editor_markdown_scroll_index != index {
-                        ws.editor_markdown_scroll_index = index;
+                    if ws.editor.markdown_scroll_index != index {
+                        ws.editor.markdown_scroll_index = index;
                         cx.notify();
                     }
                 });
             });
         let active_heading = self
-            .editor_markdown
+            .editor
+            .markdown
             .blocks
             .iter()
             .enumerate()
-            .take(self.editor_markdown_scroll_index.saturating_add(1))
+            .take(self.editor.markdown_scroll_index.saturating_add(1))
             .filter_map(|(index, block)| matches!(block, Block::Heading { .. }).then_some(index))
             .next_back();
         let body = preview(
-            self.editor_markdown.clone(),
-            self.editor_markdown_list.clone(),
+            self.editor.markdown.clone(),
+            self.editor.markdown_list.clone(),
             Rc::new(move |url, _, cx| {
                 let _ = weak.update(cx, |ws, cx| ws.follow_markdown_link(url, cx));
             }),
@@ -727,7 +737,7 @@ impl CockpitWorkspace {
                     .flex()
                     .flex_col()
                     .child(body)
-                    .when(self.editor_markdown.truncated, |el| {
+                    .when(self.editor.markdown.truncated, |el| {
                         el.child(
                             div()
                                 .p(px(5.0))
@@ -744,7 +754,8 @@ impl CockpitWorkspace {
             .when(
                 show_outline
                     && self
-                        .editor_markdown
+                        .editor
+                        .markdown
                         .blocks
                         .iter()
                         .any(|block| matches!(block, Block::Heading { .. })),
@@ -766,7 +777,7 @@ impl CockpitWorkspace {
                                     .text_color(palette.muted.gpui())
                                     .child(if tr { "Bu belgede" } else { "On this page" }),
                             )
-                            .children(self.editor_markdown.blocks.iter().enumerate().filter_map(
+                            .children(self.editor.markdown.blocks.iter().enumerate().filter_map(
                                 |(index, block)| {
                                     let Block::Heading { level, text, .. } = block else {
                                         return None;
@@ -790,13 +801,13 @@ impl CockpitWorkspace {
                                             })
                                             .hover(|el| el.bg(palette.hover.gpui()))
                                             .on_click(cx.listener(move |ws, _, _, cx| {
-                                                ws.editor_markdown_list.scroll_to(
+                                                ws.editor.markdown_list.scroll_to(
                                                     gpui::ListOffset {
                                                         item_ix: index,
                                                         offset_in_item: px(0.0),
                                                     },
                                                 );
-                                                ws.editor_markdown_scroll_index = index;
+                                                ws.editor.markdown_scroll_index = index;
                                                 cx.notify();
                                             }))
                                             .child(title),
@@ -810,9 +821,9 @@ impl CockpitWorkspace {
 
     fn render_editor_status(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let palette = active_palette();
-        let field = self.editor_buffer_input.read(cx);
+        let field = self.editor.buffer_input.read(cx);
         let (line, column, selected) = field.caret_status();
-        let path = self.editor_file_path.as_deref().unwrap_or_default();
+        let path = self.editor.file_path.as_deref().unwrap_or_default();
         let syntax = gitrust_core::highlight::find_syntax_name_for_path(path);
         div()
             .w_full()
@@ -829,7 +840,7 @@ impl CockpitWorkspace {
             .text_color(palette.muted.gpui())
             .child(format!("Ln {line}, Col {column}"))
             .children((selected > 0).then(|| format!("{selected} selected")))
-            .child(if self.editor_crlf { "CRLF" } else { "LF" })
+            .child(if self.editor.crlf { "CRLF" } else { "LF" })
             .child("Spaces: 4")
             .child(syntax)
             .child(format!("{} B", field.text().len()))
@@ -839,7 +850,8 @@ impl CockpitWorkspace {
                 field.code_wrap(),
                 false,
                 cx.listener(|ws, _, _, cx| {
-                    ws.editor_buffer_input
+                    ws.editor
+                        .buffer_input
                         .update(cx, crate::text_field::TextField::toggle_code_wrap);
                     cx.notify();
                 }),
@@ -850,7 +862,8 @@ impl CockpitWorkspace {
                 field.code_whitespace(),
                 false,
                 cx.listener(|ws, _, _, cx| {
-                    ws.editor_buffer_input
+                    ws.editor
+                        .buffer_input
                         .update(cx, crate::text_field::TextField::toggle_code_whitespace);
                     cx.notify();
                 }),
@@ -858,19 +871,20 @@ impl CockpitWorkspace {
     }
 
     fn toggle_inline_editor_blame(&mut self, cx: &mut Context<Self>) {
-        self.editor_inline_blame = !self.editor_inline_blame;
-        if !self.editor_inline_blame {
-            self.editor_buffer_input
+        self.editor.inline_blame = !self.editor.inline_blame;
+        if !self.editor.inline_blame {
+            self.editor
+                .buffer_input
                 .update(cx, |field, cx| field.set_code_blame(Vec::new(), cx));
             cx.notify();
             return;
         }
         let (Some(root), Some(path)) =
-            (self.active_real_repo_path(), self.editor_file_path.clone())
+            (self.active_real_repo_path(), self.editor.file_path.clone())
         else {
             return;
         };
-        let seq = self.file_viewer_seq;
+        let seq = self.editor.viewer_seq;
         cx.spawn(async move |this, cx| {
             let lines = cx
                 .background_executor()
@@ -886,15 +900,16 @@ impl CockpitWorkspace {
                 })
                 .await;
             let _ = this.update(cx, |ws, cx| {
-                if !ws.editor_inline_blame || ws.file_viewer_seq != seq {
+                if !ws.editor.inline_blame || ws.editor.viewer_seq != seq {
                     return;
                 }
                 match lines {
                     Ok(lines) => ws
-                        .editor_buffer_input
+                        .editor
+                        .buffer_input
                         .update(cx, |field, cx| field.set_code_blame(lines, cx)),
                     Err(err) => {
-                        ws.editor_inline_blame = false;
+                        ws.editor.inline_blame = false;
                         ws.push_warn_notice(err.to_string(), cx);
                     }
                 }
@@ -906,12 +921,12 @@ impl CockpitWorkspace {
     }
 
     fn editor_matches(&self, cx: &gpui::App) -> Vec<Range<usize>> {
-        let query = self.editor_find_input.read(cx).text();
-        let text = self.editor_buffer_input.read(cx).text();
+        let query = self.editor.find_input.read(cx).text();
+        let text = self.editor.buffer_input.read(cx).text();
         if query.is_empty() {
             return Vec::new();
         }
-        if self.editor_find_case {
+        if self.editor.find_case {
             text.match_indices(query)
                 .map(|(start, value)| start..start + value.len())
                 .collect()
@@ -924,7 +939,7 @@ impl CockpitWorkspace {
     }
 
     pub(crate) fn refresh_editor_matches(&mut self, cx: &mut Context<Self>) {
-        self.editor_match_ranges = self.editor_matches(cx);
+        self.editor.match_ranges = self.editor_matches(cx);
     }
 
     pub(crate) fn find_editor_match(
@@ -933,11 +948,11 @@ impl CockpitWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let matches = &self.editor_match_ranges;
-        if self.editor_markdown_mode == MarkdownMode::Preview {
-            self.editor_markdown_mode = MarkdownMode::Split;
+        let matches = &self.editor.match_ranges;
+        if self.editor.markdown_mode == MarkdownMode::Preview {
+            self.editor.markdown_mode = MarkdownMode::Split;
         }
-        self.editor_buffer_input.update(cx, |field, cx| {
+        self.editor.buffer_input.update(cx, |field, cx| {
             field.code_find(matches, reverse, window, cx);
         });
         cx.notify();
@@ -945,31 +960,33 @@ impl CockpitWorkspace {
 
     pub(crate) fn go_editor_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Ok(line) = self
-            .editor_goto_input
+            .editor
+            .goto_input
             .read(cx)
             .text()
             .trim()
             .parse::<usize>()
         {
-            if self.editor_markdown_mode == MarkdownMode::Preview {
-                self.editor_markdown_mode = MarkdownMode::Split;
+            if self.editor.markdown_mode == MarkdownMode::Preview {
+                self.editor.markdown_mode = MarkdownMode::Split;
             }
-            self.editor_buffer_input
+            self.editor
+                .buffer_input
                 .update(cx, |field, cx| field.go_to_code_line(line, window, cx));
             cx.notify();
         }
     }
 
     fn replace_all_editor_matches(&mut self, cx: &mut Context<Self>) {
-        if !self.editor_edit_mode {
+        if !self.editor.edit_mode {
             return;
         }
-        let matches = &self.editor_match_ranges;
+        let matches = &self.editor.match_ranges;
         if matches.is_empty() {
             return;
         }
-        let replacement = self.editor_replace_input.read(cx).text().to_owned();
-        let text = self.editor_buffer_input.read(cx).text();
+        let replacement = self.editor.replace_input.read(cx).text().to_owned();
+        let text = self.editor.buffer_input.read(cx).text();
         let mut replaced = String::with_capacity(text.len());
         let mut from = 0;
         for range in matches {
@@ -978,24 +995,25 @@ impl CockpitWorkspace {
             from = range.end;
         }
         replaced.push_str(&text[from..]);
-        if self.editor_markdown_mode == MarkdownMode::Preview {
-            self.editor_markdown_mode = MarkdownMode::Split;
+        if self.editor.markdown_mode == MarkdownMode::Preview {
+            self.editor.markdown_mode = MarkdownMode::Split;
         }
-        self.editor_buffer_input
+        self.editor
+            .buffer_input
             .update(cx, |field, cx| field.set_text(replaced, cx));
     }
 
     fn follow_markdown_link(&mut self, url: &str, cx: &mut Context<Self>) {
         if let Some(anchor) = url.strip_prefix('#') {
             let anchor = gitrust_core::markdown::decode_anchor(anchor);
-            if let Some(index) = self.editor_markdown.blocks.iter().position(|block| matches!(block, Block::Heading { anchor: value, .. } if value.as_str() == anchor)) {
-                self.editor_markdown_list.scroll_to(gpui::ListOffset { item_ix: index, offset_in_item: px(0.0) });
+            if let Some(index) = self.editor.markdown.blocks.iter().position(|block| matches!(block, Block::Heading { anchor: value, .. } if value.as_str() == anchor)) {
+                self.editor.markdown_list.scroll_to(gpui::ListOffset { item_ix: index, offset_in_item: px(0.0) });
                 cx.notify();
             }
         } else if url.starts_with("https://") || url.starts_with("http://") {
             cx.open_url(url);
         } else if let (Some(root), Some(path)) =
-            (self.active_real_repo_path(), self.editor_file_path.clone())
+            (self.active_real_repo_path(), self.editor.file_path.clone())
         {
             let url = url.to_owned();
             let root_bg = root.clone();
@@ -1031,7 +1049,8 @@ impl CockpitWorkspace {
 
     pub(crate) fn preview_editor_hunk(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(hunk) = self
-            .editor_gutter_diff
+            .editor
+            .gutter_diff
             .hunks
             .iter()
             .find(|hunk| hunk.hunk_index == index)
@@ -1077,6 +1096,9 @@ impl CockpitWorkspace {
                 label: label.to_owned(),
                 shortcut: None,
                 danger,
+                enabled: true,
+                subtitle: None,
+                checked: None,
             });
         };
         if directory {
@@ -1121,6 +1143,7 @@ impl CockpitWorkspace {
             x: f32::from(position.x),
             y: f32::from(position.y),
             items,
+            open_submenu_idx: None,
         }));
         cx.notify();
     }
@@ -1134,9 +1157,10 @@ impl CockpitWorkspace {
         let Some(root) = self.active_real_repo_path() else {
             return;
         };
-        if self.editor_dirty
+        if self.editor.dirty
             && self
-                .editor_file_path
+                .editor
+                .file_path
                 .as_ref()
                 .is_some_and(|file| Path::new(file).starts_with(&path))
         {
@@ -1153,15 +1177,17 @@ impl CockpitWorkspace {
                         ProjectEntryAction::Rename { .. } | ProjectEntryAction::Delete
                     );
                     let active = ws
-                        .editor_file_path
+                        .editor
+                        .file_path
                         .clone()
                         .filter(|file| changes_path && Path::new(file).starts_with(&path));
                     if changes_path {
-                        ws.editor_tabs
+                        ws.editor
+                            .tabs
                             .retain(|file| !Path::new(file).starts_with(&path));
                     }
                     if let Some(active) = active {
-                        ws.editor_file_path = None;
+                        ws.editor.file_path = None;
                         if let ProjectEntryAction::Rename { destination } = action {
                             let suffix = Path::new(&active)
                                 .strip_prefix(&path)

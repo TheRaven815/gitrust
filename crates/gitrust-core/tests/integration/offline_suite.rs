@@ -1,9 +1,7 @@
 //! Comprehensive offline deterministic integration test suite & Windows/cross-platform
 //! edge-case verification backed by the embedded Git bundle fixture.
 
-mod common;
-
-use common::{
+use crate::common::{
     TempTestDir, clone_from_embedded_bundle, configure_deterministic_identity, git_ok,
     setup_offline_remote_and_peers,
 };

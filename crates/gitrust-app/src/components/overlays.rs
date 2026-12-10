@@ -16,6 +16,15 @@ use crate::keymap::format_keystroke_for_platform;
 use crate::strings::UiStrings;
 use crate::workspace::model::CenterTab;
 
+/// Per-modal owned text input handle (`Entity<TextField>` in GUI builds, `String` in headless tests).
+///
+/// Storing inputs directly inside [`ActiveOverlay`] variants guarantees strict modal state
+/// isolation: opening or dismissing a dialog never leaks text or focus into another dialog.
+#[cfg(feature = "gui")]
+pub type ModalTextInput = gpui::Entity<crate::text_field::TextField>;
+#[cfg(not(feature = "gui"))]
+pub type ModalTextInput = String;
+
 /// Semantic identifier of an executable command in the Command Palette or Context Menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandId {
@@ -66,6 +75,8 @@ pub enum CommandId {
     ToggleLocale,
     CheckForUpdates,
     OpenSettings,
+    OpenShortcutsDialog,
+    OpenAboutDialog,
     RenameBranch(Option<String>),
     CopyCommitSha,
     CheckoutBranch(String),
@@ -350,8 +361,157 @@ pub enum ContextMenuItem {
         label: String,
         shortcut: Option<String>,
         danger: bool,
+        enabled: bool,
+        subtitle: Option<String>,
+        checked: Option<bool>,
+    },
+    Submenu {
+        label: String,
+        items: Vec<ContextMenuItem>,
     },
     Separator,
+}
+
+impl ContextMenuItem {
+    /// Builds a standard enabled context menu action.
+    pub fn action(
+        id: CommandId,
+        label: impl Into<String>,
+        shortcut: Option<String>,
+        danger: bool,
+    ) -> Self {
+        Self::Action {
+            id,
+            label: label.into(),
+            shortcut,
+            danger,
+            enabled: true,
+            subtitle: None,
+            checked: None,
+        }
+    }
+
+    /// Builds a disabled action with an optional explanatory subtitle.
+    pub fn disabled_action(
+        id: CommandId,
+        label: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::Action {
+            id,
+            label: label.into(),
+            shortcut: None,
+            danger: false,
+            enabled: false,
+            subtitle: Some(reason.into()),
+            checked: None,
+        }
+    }
+
+    /// Builds a checkable toggle action with a checkmark state.
+    pub fn checked_action(id: CommandId, label: impl Into<String>, checked: bool) -> Self {
+        Self::Action {
+            id,
+            label: label.into(),
+            shortcut: None,
+            danger: false,
+            enabled: true,
+            subtitle: None,
+            checked: Some(checked),
+        }
+    }
+
+    /// Builds a nested submenu item.
+    pub fn submenu(label: impl Into<String>, items: Vec<ContextMenuItem>) -> Self {
+        Self::Submenu {
+            label: label.into(),
+            items,
+        }
+    }
+}
+
+/// Clamped screen-space geometry for a floating context menu popup.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContextMenuBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub max_height: f32,
+    pub estimated_height: f32,
+}
+
+/// Computes clamped context menu position and dimensions so the popup never overflows the viewport.
+pub fn compute_context_menu_bounds(
+    anchor_x: f32,
+    anchor_y: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+    items: &[ContextMenuItem],
+) -> ContextMenuBounds {
+    let margin = 10.0_f32;
+    let mut est_w = 244.0_f32;
+    let mut est_h = 12.0_f32;
+    for item in items {
+        match item {
+            ContextMenuItem::Header(title) => {
+                let w = (title.chars().count() as f32) * 6.6 + 24.0;
+                est_w = est_w.max(w);
+                est_h += 20.0;
+            }
+            ContextMenuItem::Action {
+                label,
+                shortcut,
+                subtitle,
+                checked,
+                ..
+            } => {
+                let sc_w = shortcut
+                    .as_ref()
+                    .map_or(0.0, |s| (s.chars().count() as f32) * 6.8 + 24.0);
+                let chk_w = if checked.is_some() { 18.0 } else { 0.0 };
+                let label_w = (label.chars().count() as f32) * 7.2 + sc_w + chk_w + 34.0;
+                let sub_w = subtitle
+                    .as_ref()
+                    .map_or(0.0, |s| (s.chars().count() as f32) * 6.0 + chk_w + 30.0);
+                est_w = est_w.max(label_w).max(sub_w);
+                est_h += if subtitle.is_some() { 38.0 } else { 25.0 };
+            }
+            ContextMenuItem::Submenu { label, .. } => {
+                let w = (label.chars().count() as f32) * 7.2 + 48.0;
+                est_w = est_w.max(w);
+                est_h += 25.0;
+            }
+            ContextMenuItem::Separator => {
+                est_h += 7.0;
+            }
+        }
+    }
+    let width = est_w
+        .clamp(244.0, 360.0)
+        .min((viewport_w - margin * 2.0).max(180.0));
+    let x = anchor_x
+        .min((viewport_w - width - margin).max(margin))
+        .max(margin);
+
+    let avail_below = (viewport_h - anchor_y - margin).max(0.0);
+    let avail_above = (anchor_y - margin).max(0.0);
+    let (y, max_height) = if est_h <= avail_below {
+        (anchor_y.max(margin), avail_below.max(160.0))
+    } else if avail_above > avail_below + 48.0 {
+        let top = (anchor_y - est_h.min(avail_above)).max(margin);
+        (top, (anchor_y - top).max(160.0))
+    } else {
+        let top = anchor_y.max(margin);
+        (top, (viewport_h - top - margin).max(180.0))
+    };
+
+    ContextMenuBounds {
+        x,
+        y,
+        width,
+        max_height,
+        estimated_height: est_h,
+    }
 }
 
 /// Floating context menu state anchored at window coordinates `(x, y)`.
@@ -360,6 +520,7 @@ pub struct ContextMenuState {
     pub x: f32,
     pub y: f32,
     pub items: Vec<ContextMenuItem>,
+    pub open_submenu_idx: Option<usize>,
 }
 
 /// Kind of quick-picker popover currently open.
@@ -450,6 +611,7 @@ pub enum ActiveOverlay {
     ProjectEntryDialog {
         path: String,
         action: gitrust_core::project_files::ProjectEntryAction,
+        name_input: ModalTextInput,
     },
     QuickPicker {
         kind: QuickPickerKind,
@@ -460,6 +622,10 @@ pub enum ActiveOverlay {
     ConfirmDialog(ConfirmDialogSpec),
     RepoDialog {
         mode: RepoDialogMode,
+        primary_input: ModalTextInput,
+        secondary_input: ModalTextInput,
+        auto_inferred_dir: Option<String>,
+        dest_edited: bool,
     },
     PullStrategyDialog {
         selected: PullStrategy,
@@ -473,6 +639,8 @@ pub enum ActiveOverlay {
     },
     BranchDialog {
         mode: BranchDialogMode,
+        primary_input: ModalTextInput,
+        secondary_input: ModalTextInput,
     },
     PushTagDialog {
         tag: String,
@@ -483,19 +651,30 @@ pub enum ActiveOverlay {
         device_flow: Option<ActiveDeviceFlow>,
         busy: bool,
         error: Option<String>,
+        host_input: ModalTextInput,
+        label_input: ModalTextInput,
+        token_input: ModalTextInput,
     },
     CloneFromGitHubDialog {
         category: Option<GitHubRepoCategory>,
         use_ssh: bool,
+        destination_input: ModalTextInput,
     },
     PublishGitHubDialog {
         private: bool,
         use_ssh: bool,
         busy: bool,
+        name_input: ModalTextInput,
+        description_input: ModalTextInput,
+        remote_input: ModalTextInput,
     },
     CreatePrDialog {
         draft: bool,
         busy: bool,
+        title_input: ModalTextInput,
+        base_input: ModalTextInput,
+        head_input: ModalTextInput,
+        body_input: ModalTextInput,
     },
     CiChecksDialog {
         summary: CiStatusSummary,
@@ -503,6 +682,7 @@ pub enum ActiveOverlay {
     // Advanced Operation Modals
     GroupDialog {
         rename_id: Option<i64>,
+        name_input: ModalTextInput,
     },
     NestedReposConfirmDialog {
         parent_worktree_id: WorktreeId,
@@ -518,6 +698,9 @@ pub enum ActiveOverlay {
     },
     CreateWorktreeDialog {
         create_new_branch: bool,
+        path_input: ModalTextInput,
+        branch_input: ModalTextInput,
+        base_input: ModalTextInput,
     },
     WorktreeSyncDialog {
         plan: WorktreeSyncPlan,
@@ -527,6 +710,7 @@ pub enum ActiveOverlay {
     MergeDialog {
         preview: MergePreview,
         mode: MergeMode,
+        message_input: ModalTextInput,
     },
     RebaseDialog {
         preview: RebasePreview,
@@ -536,6 +720,7 @@ pub enum ActiveOverlay {
         base_ref: String,
         entries: Vec<RebasePlanEntry>,
         editing_msg_idx: Option<usize>,
+        message_input: ModalTextInput,
     },
     CherryPickDialog {
         shas: Vec<String>,
@@ -550,15 +735,21 @@ pub enum ActiveOverlay {
     SaveStashDialog {
         include_untracked: bool,
         keep_index: bool,
+        message_input: ModalTextInput,
     },
     StashBranchDialog {
         stash_ref: String,
+        branch_input: ModalTextInput,
     },
     ShelveFilesDialog {
         revert_working_tree: bool,
+        name_input: ModalTextInput,
     },
     RemoteDialog {
         editing_name: Option<String>,
+        name_input: ModalTextInput,
+        fetch_url_input: ModalTextInput,
+        push_url_input: ModalTextInput,
     },
     UnsavedChangesDialog {
         file_path: String,
@@ -572,7 +763,10 @@ pub enum ActiveOverlay {
     ExtractCommitFileDialog {
         commit_sha: String,
         path: String,
+        message_input: ModalTextInput,
     },
+    ShortcutsDialog,
+    AboutDialog,
     AppUpdateDialog,
 }
 
@@ -1062,6 +1256,34 @@ pub fn build_command_palette_items(locale: Locale) -> Vec<PickerRow> {
             "Repo",
             None,
         ),
+        (
+            CommandId::OpenShortcutsDialog,
+            if locale == Locale::Tr {
+                "Klavye Kısayolları Kılavuzu"
+            } else {
+                "Keyboard Shortcuts Guide"
+            },
+            if locale == Locale::Tr {
+                "Yardım"
+            } else {
+                "Help"
+            },
+            Some("secondary-/"),
+        ),
+        (
+            CommandId::OpenAboutDialog,
+            if locale == Locale::Tr {
+                "GitRust Hakkında"
+            } else {
+                "About GitRust"
+            },
+            if locale == Locale::Tr {
+                "Yardım"
+            } else {
+                "Help"
+            },
+            None,
+        ),
     ];
 
     specs
@@ -1188,5 +1410,165 @@ mod tests {
 
         let push = build_confirm_dialog(Locale::En, CommandId::PushActive);
         assert_eq!(push.severity, ConfirmSeverity::Warning);
+
+        let generic = build_confirm_dialog(Locale::En, CommandId::PruneWorktrees);
+        assert_eq!(generic.severity, ConfirmSeverity::Info);
+        assert_eq!(generic.on_confirm, CommandId::PruneWorktrees);
+    }
+
+    #[test]
+    fn context_menu_item_builders_set_enabled_subtitle_checked_and_submenu() {
+        let act = ContextMenuItem::action(
+            CommandId::FetchActive,
+            "Fetch",
+            Some("Ctrl+F".to_string()),
+            false,
+        );
+        assert!(matches!(
+            act,
+            ContextMenuItem::Action {
+                enabled: true,
+                subtitle: None,
+                checked: None,
+                danger: false,
+                ..
+            }
+        ));
+
+        let disabled =
+            ContextMenuItem::disabled_action(CommandId::PushActive, "Push", "No remote configured");
+        assert!(matches!(
+            disabled,
+            ContextMenuItem::Action {
+                enabled: false,
+                subtitle: Some(_),
+                ..
+            }
+        ));
+
+        let checked = ContextMenuItem::checked_action(CommandId::ToggleSidebar, "Sidebar", true);
+        assert!(matches!(
+            checked,
+            ContextMenuItem::Action {
+                checked: Some(true),
+                ..
+            }
+        ));
+
+        let sub = ContextMenuItem::submenu("More Actions", vec![act]);
+        assert!(matches!(sub, ContextMenuItem::Submenu { items, .. } if items.len() == 1));
+    }
+
+    #[test]
+    fn context_menu_bounds_clamp_right_edge_and_flip_above_near_bottom() {
+        let items = vec![
+            ContextMenuItem::Header("Branch".to_string()),
+            ContextMenuItem::action(CommandId::FetchActive, "Fetch", None, false),
+            ContextMenuItem::disabled_action(
+                CommandId::PushActive,
+                "Push",
+                "Disabled while detached HEAD",
+            ),
+            ContextMenuItem::Separator,
+            ContextMenuItem::checked_action(CommandId::ToggleSidebar, "Show Sidebar", true),
+            ContextMenuItem::submenu("Advanced", vec![]),
+        ];
+
+        // Anchor near bottom-right corner of a 1000x600 viewport.
+        let bounds = compute_context_menu_bounds(980.0, 580.0, 1000.0, 600.0, &items);
+        assert!(
+            bounds.x + bounds.width <= 1000.0 - 9.9,
+            "menu must stay inside right viewport edge: {bounds:?}"
+        );
+        assert!(
+            bounds.y < 580.0,
+            "menu near bottom edge must flip upward: {bounds:?}"
+        );
+        assert!(bounds.y >= 10.0);
+
+        // Anchor near top-left corner stays clamped to margin.
+        let tl = compute_context_menu_bounds(-20.0, -10.0, 1000.0, 600.0, &items);
+        assert!((tl.x - 10.0).abs() < 0.01);
+        assert!((tl.y - 10.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn command_palette_includes_shortcuts_and_about_in_both_locales() {
+        for locale in [Locale::En, Locale::Tr] {
+            let items = build_command_palette_items(locale);
+            assert!(items.iter().any(|r| r.id == CommandId::OpenShortcutsDialog));
+            assert!(items.iter().any(|r| r.id == CommandId::OpenAboutDialog));
+            assert!(items.iter().any(|r| r.id == CommandId::OpenSettings));
+            assert!(items.iter().any(|r| r.id == CommandId::CheckForUpdates));
+        }
+    }
+
+    #[test]
+    fn active_overlay_modal_variants_carry_isolated_input_state() {
+        #[cfg(not(feature = "gui"))]
+        {
+            let repo_modal = ActiveOverlay::RepoDialog {
+                mode: RepoDialogMode::CloneUrl,
+                primary_input: "https://example.com/a.git".to_string(),
+                secondary_input: "/tmp/a".to_string(),
+                auto_inferred_dir: Some("a".to_string()),
+                dest_edited: false,
+            };
+            let group_modal = ActiveOverlay::GroupDialog {
+                rename_id: None,
+                name_input: "Backend".to_string(),
+            };
+            assert!(matches!(repo_modal, ActiveOverlay::RepoDialog { .. }));
+            assert!(matches!(group_modal, ActiveOverlay::GroupDialog { .. }));
+        }
+    }
+
+    #[test]
+    fn context_menu_bounds_handle_tiny_viewports_and_empty_item_lists() {
+        let empty = compute_context_menu_bounds(100.0, 100.0, 800.0, 600.0, &[]);
+        assert!(empty.width >= 244.0);
+        assert!(empty.x >= 10.0);
+        assert!(empty.y >= 10.0);
+
+        let tiny = compute_context_menu_bounds(
+            180.0,
+            180.0,
+            220.0,
+            220.0,
+            &[ContextMenuItem::action(
+                CommandId::FetchActive,
+                "A very long context menu item label that must clamp",
+                Some("Ctrl+Shift+F".to_string()),
+                false,
+            )],
+        );
+        assert!(tiny.width <= 200.0);
+        assert!(tiny.x >= 10.0);
+        assert!(tiny.y >= 10.0);
+    }
+
+    #[test]
+    fn confirm_dialog_preserves_localized_labels_across_locales() {
+        let en = build_confirm_dialog(Locale::En, CommandId::DiscardChangesConfirm);
+        let tr = build_confirm_dialog(Locale::Tr, CommandId::DiscardChangesConfirm);
+        assert_eq!(en.severity, ConfirmSeverity::Danger);
+        assert_eq!(tr.severity, ConfirmSeverity::Danger);
+        assert_ne!(en.title, tr.title);
+        assert!(en.safety_note.is_some());
+        assert!(tr.safety_note.is_some());
+    }
+
+    #[test]
+    fn command_palette_entries_have_non_empty_labels_and_descriptions() {
+        for locale in [Locale::En, Locale::Tr] {
+            let items = build_command_palette_items(locale);
+            assert!(items.len() >= 15);
+            for item in &items {
+                assert!(!item.primary.trim().is_empty());
+                if let Some(sec) = &item.secondary {
+                    assert!(!sec.trim().is_empty());
+                }
+            }
+        }
     }
 }
