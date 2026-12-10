@@ -33,15 +33,15 @@ use gpui::{
 
 #[cfg(feature = "gui")]
 use gitrust_core::{
-    AutoFetchScheduler, BlameLine, CancellationToken, CheckoutDirtyStrategy, CiStatusSummary,
-    CommitDraftStore, CommitRecord, CompareSummary, ComputedDiff, CoreRuntime, DetailedStashEntry,
-    DetailedWorktreeInfo, DiffOptions, FileGutterDiff, FocusRefreshGuard, GitHubRemoteId,
-    GitHubRepoInfo, HighlightedDiff, InProgressOpState, LfsStatus, Locale, LocalePreference,
-    MultiCommitSummary, NestedRepoRecord, PrFilter, PreferencesStore, ProjectFileEntry,
-    PullRequestDetail, PullRequestSummary, RecentCommitMessage, RegistryHandle, RemoteInfo,
-    RepoFileWatcher, RepoGroup, ShelfEntry, StagingMode, StashLayerKind, StashLayerPreview,
-    StatusEntry, SubmoduleInfo, ThemeMode, ThreeWayConflict, UnifiedSelection, WorktreeId,
-    active_locale,
+    AutoFetchScheduler, BlameLine, BlockUndoStack, CancellationToken, CheckoutDirtyStrategy,
+    CiStatusSummary, CommitDraftStore, CommitRecord, CompareSummary, ComputedDiff, CoreRuntime,
+    DetailedStashEntry, DetailedWorktreeInfo, DiffOptions, FileGutterDiff, FocusRefreshGuard,
+    GitHubRemoteId, GitHubRepoInfo, HighlightedDiff, HistoryScope, InProgressOpState, LfsStatus,
+    Locale, LocalePreference, MarkdownDocBlock, MultiCommitSummary, NestedRepoRecord, PrFilter,
+    PreferencesStore, ProjectFileEntry, PullRequestDetail, PullRequestSummary, RecentCommitMessage,
+    RegistryHandle, RemoteInfo, RepoFileWatcher, RepoGroup, ShelfEntry, StagingMode,
+    StashLayerKind, StashLayerPreview, StatusEntry, SubmoduleInfo, ThemeMode, ThreeWayConflict,
+    UnifiedSelection, WorktreeId, active_locale,
 };
 
 #[cfg(feature = "gui")]
@@ -49,8 +49,8 @@ use crate::a11y::{FocusOrderState, FocusZone};
 #[cfg(feature = "gui")]
 use crate::components::overlays::{
     ActiveOverlay, BranchDialogMode, CommandId, ConfirmSeverity, ContextMenuItem, ContextMenuState,
-    PickerRow, QuickPickerKind, build_command_palette_items, build_confirm_dialog,
-    filter_picker_rows,
+    PendingDirtyAction, PickerRow, QuickPickerKind, build_command_palette_items,
+    build_confirm_dialog, filter_picker_rows,
 };
 #[cfg(feature = "gui")]
 use crate::components::status_bar::{HoveredHintBar, NoticeLevel};
@@ -89,6 +89,7 @@ pub(crate) enum DragTarget {
     SidebarWidth,
     BranchesDrawerHeight,
     InspectorSize,
+    CommitBoxHeight,
 }
 
 /// Root GPUI desktop view for `GitRust`.
@@ -108,6 +109,10 @@ pub struct CockpitWorkspace {
     pub(crate) refresh_generation: u64,
     pub(crate) refresh_in_flight: bool,
     pub(crate) refresh_pending: bool,
+    pub(crate) write_in_flight: bool,
+    pub(crate) history_load_seq: u64,
+    pub(crate) commit_detail_seq: u64,
+    pub(crate) file_viewer_seq: u64,
     pub(crate) initial_repo_loaded: bool,
     pub(crate) typography: TypographyMetrics,
     pub(crate) focus_handle: FocusHandle,
@@ -125,19 +130,31 @@ pub struct CockpitWorkspace {
     pub(crate) active_repo_idx: usize,
     pub(crate) branches: Vec<BranchEntry>,
     pub(crate) collapsed_branch_folders: BTreeSet<String>,
+    pub(crate) branches_favorites_only: bool,
+    pub(crate) branches_show_tags: bool,
+    pub(crate) branches_group_by_slash: bool,
+    pub(crate) branches_click_filters_log: bool,
+    pub(crate) history_scope: HistoryScope,
     pub(crate) commits: Vec<CommitEntry>,
+    pub(crate) commit_records: Vec<CommitRecord>,
     pub(crate) history_has_more: bool,
     pub(crate) history_next_skip: usize,
     pub(crate) recent_commit_messages: Vec<RecentCommitMessage>,
     pub(crate) working_files: Vec<ChangedFileEntry>,
     pub(crate) status_entries: Vec<StatusEntry>,
+    pub(crate) active_head_oid: Option<String>,
     pub(crate) real_worktrees: Vec<WorktreeItem>,
     pub(crate) real_stashes: Vec<StashItem>,
     pub(crate) unified_selection: UnifiedSelection,
     pub(crate) staging_mode: StagingMode,
     pub(crate) changes_layout: ChangesListLayout,
+    pub(crate) classic_staged_open: bool,
+    pub(crate) classic_unstaged_open: bool,
+    pub(crate) collapsed_change_dirs: BTreeSet<String>,
+    pub(crate) selected_hunks: BTreeSet<usize>,
     pub(crate) selected_change_idx: usize,
     pub(crate) selected_commit_file_idx: usize,
+    pub(crate) selected_commit_parent_idx: Option<usize>,
 
     // Diff engine & async syntect highlight state
     pub(crate) diff_options: DiffOptions,
@@ -147,12 +164,20 @@ pub struct CockpitWorkspace {
     pub(crate) active_diff_highlight: Option<HighlightedDiff>,
     pub(crate) viewing_staged_diff: bool,
     pub(crate) image_diff_overlay: bool,
+    pub(crate) block_undo_stack: BlockUndoStack,
+    pub(crate) diff_selection_anchor: Option<usize>,
+    pub(crate) diff_selection_end: Option<usize>,
+    pub(crate) diff_selection_right_side: bool,
+    pub(crate) diff_scroll_x: f32,
+    pub(crate) readonly_diff_list_state: VirtualListState,
 
     // Commit box options
     pub(crate) commit_amend: bool,
     pub(crate) commit_signoff: bool,
     pub(crate) commit_no_verify: bool,
     pub(crate) show_co_author_input: bool,
+    pub(crate) show_recent_messages_menu: bool,
+    pub(crate) confirm_before_commit: bool,
 
     // Virtualized lists & TextField entities
     pub(crate) center_tab_scroll: gpui::ScrollHandle,
@@ -196,6 +221,8 @@ pub struct CockpitWorkspace {
     pub(crate) active_conflict: Option<ThreeWayConflict>,
     pub(crate) conflict_editor_input: Entity<TextField>,
     pub(crate) detailed_stashes: Vec<DetailedStashEntry>,
+    pub(crate) stash_restore_index: bool,
+    pub(crate) selected_shelf_files: BTreeSet<String>,
     pub(crate) selected_stash_preview: Option<StashLayerPreview>,
     pub(crate) selected_stash_layer: StashLayerKind,
     pub(crate) selected_stash_file: Option<String>,
@@ -222,6 +249,7 @@ pub struct CockpitWorkspace {
     pub(crate) editor_dirty: bool,
     pub(crate) editor_edit_mode: bool,
     pub(crate) editor_markdown_preview: bool,
+    pub(crate) editor_markdown_blocks: Vec<MarkdownDocBlock>,
     pub(crate) editor_gutter_diff: FileGutterDiff,
     pub(crate) remotes: Vec<RemoteInfo>,
     pub(crate) lfs_status: LfsStatus,
@@ -391,6 +419,16 @@ impl CockpitWorkspace {
                 cx.notify();
             }
         }));
+        subscriptions.push(cx.subscribe(&editor_buffer_input, |this, _, event, cx| {
+            if let TextFieldEvent::Changed(new_text) = event {
+                let dirty =
+                    this.editor_file_path.is_some() && new_text != &this.editor_file_content;
+                if this.editor_dirty != dirty {
+                    this.editor_dirty = dirty;
+                    cx.notify();
+                }
+            }
+        }));
         subscriptions.push(cx.subscribe(&editor_find_input, |_, _, event, cx| {
             if matches!(event, TextFieldEvent::Changed(_)) {
                 cx.notify();
@@ -476,8 +514,35 @@ impl CockpitWorkspace {
         })
         .detach();
 
+        // Intercept OS window close when the built-in editor has unsaved changes.
+        let ws_weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let mut allow_close = true;
+            let _ = ws_weak.update(cx, |this, cx| {
+                if this.editor_dirty {
+                    let file_path = this
+                        .editor_file_path
+                        .clone()
+                        .unwrap_or_else(|| "Untitled".to_string());
+                    this.overlay = Some(ActiveOverlay::UnsavedChangesDialog {
+                        file_path,
+                        pending: PendingDirtyAction::CloseWindow,
+                    });
+                    cx.notify();
+                    allow_close = false;
+                }
+            });
+            allow_close
+        });
+
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window);
+
+        let initial_layout = WorkspaceLayoutState::from_preferences(&prefs);
+        if let Some(first_repo) = repos.first() {
+            let first_path = first_repo.path.clone();
+            let _ = prefs_store.update(|p| p.record_recent_repo(&first_path));
+        }
 
         let mut ws = Self {
             prefs_store,
@@ -493,6 +558,10 @@ impl CockpitWorkspace {
             refresh_generation: 0,
             refresh_in_flight: false,
             refresh_pending: false,
+            write_in_flight: false,
+            history_load_seq: 0,
+            commit_detail_seq: 0,
+            file_viewer_seq: 0,
             initial_repo_loaded: false,
             typography,
             focus_handle,
@@ -500,25 +569,37 @@ impl CockpitWorkspace {
             rail_tab: ActivityRailTab::Git,
             sidebar_tab: SidebarTab::Repos,
             center_tab: CenterTab::Log,
-            layout: WorkspaceLayoutState::default(),
+            layout: initial_layout,
             sync_activity: SyncActivity::Idle,
             repos,
             active_repo_idx: 0,
             branches: Vec::new(),
             collapsed_branch_folders: BTreeSet::new(),
+            branches_favorites_only: prefs.branches_favorites_only,
+            branches_show_tags: prefs.branches_show_tags,
+            branches_group_by_slash: prefs.branches_group_by_slash,
+            branches_click_filters_log: prefs.branches_click_filters_log,
+            history_scope: HistoryScope::Head,
             commits: Vec::new(),
+            commit_records: Vec::new(),
             history_has_more: false,
             history_next_skip: 0,
             recent_commit_messages: Vec::new(),
             working_files: Vec::new(),
             status_entries: Vec::new(),
+            active_head_oid: None,
             real_worktrees: Vec::new(),
             real_stashes: Vec::new(),
             unified_selection: UnifiedSelection::default(),
             staging_mode: StagingMode::Unified,
             changes_layout: ChangesListLayout::Tree,
+            classic_staged_open: true,
+            classic_unstaged_open: true,
+            collapsed_change_dirs: BTreeSet::new(),
+            selected_hunks: BTreeSet::new(),
             selected_change_idx: 0,
             selected_commit_file_idx: 0,
+            selected_commit_parent_idx: None,
             diff_options: DiffOptions::default(),
             diff_load_seq: 0,
             active_working_diff: None,
@@ -526,10 +607,18 @@ impl CockpitWorkspace {
             active_diff_highlight: None,
             viewing_staged_diff: false,
             image_diff_overlay: false,
+            block_undo_stack: BlockUndoStack::new(),
+            diff_selection_anchor: None,
+            diff_selection_end: None,
+            diff_selection_right_side: true,
+            diff_scroll_x: 0.0,
+            readonly_diff_list_state: VirtualListState::new(Some(0)),
             commit_amend: false,
             commit_signoff: false,
             commit_no_verify: false,
             show_co_author_input: false,
+            show_recent_messages_menu: false,
+            confirm_before_commit: prefs.confirm_before_commit,
             center_tab_scroll: gpui::ScrollHandle::new(),
             log_list_state: VirtualListState::new(None),
             diff_list_state: VirtualListState::new(Some(0)),
@@ -567,6 +656,8 @@ impl CockpitWorkspace {
             active_conflict: None,
             conflict_editor_input,
             detailed_stashes: Vec::new(),
+            stash_restore_index: false,
+            selected_shelf_files: BTreeSet::new(),
             selected_stash_preview: None,
             selected_stash_layer: StashLayerKind::Unstaged,
             selected_stash_file: None,
@@ -593,6 +684,7 @@ impl CockpitWorkspace {
             editor_dirty: false,
             editor_edit_mode: false,
             editor_markdown_preview: false,
+            editor_markdown_blocks: Vec::new(),
             editor_gutter_diff: FileGutterDiff::default(),
             remotes: Vec::new(),
             lfs_status: LfsStatus::default(),
@@ -624,7 +716,77 @@ impl CockpitWorkspace {
             .and_then(|idx| self.commits.get(idx))
     }
 
+    pub(crate) fn persist_layout_preferences(&self) {
+        let layout = self.layout.clone();
+        let _ = self.prefs_store.update(|p| layout.apply_to_preferences(p));
+    }
+
+    pub(crate) fn record_recent_repo_path(&self, path: &str) {
+        let p_owned = path.to_string();
+        let _ = self.prefs_store.update(|p| p.record_recent_repo(&p_owned));
+    }
+
+    /// Returns `true` if the editor has unsaved changes and the action was paused with a prompt.
+    pub(crate) fn guard_unsaved_editor(
+        &mut self,
+        pending: PendingDirtyAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.editor_dirty {
+            return false;
+        }
+        let file_path = self
+            .editor_file_path
+            .clone()
+            .unwrap_or_else(|| "Untitled".to_string());
+        self.overlay = Some(ActiveOverlay::UnsavedChangesDialog { file_path, pending });
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn execute_pending_dirty_action(
+        &mut self,
+        pending: PendingDirtyAction,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor_dirty = false;
+        match pending {
+            PendingDirtyAction::OpenFile(rel) => {
+                self.open_project_file_in_viewer_unchecked(&rel, cx);
+            }
+            PendingDirtyAction::SwitchRepo(index) => {
+                self.switch_repo_unchecked(index, cx);
+            }
+            PendingDirtyAction::SwitchWorktree { name, path } => {
+                self.switch_to_worktree_context_unchecked(&name, path, cx);
+            }
+            PendingDirtyAction::ReturnToMainWorktree => {
+                self.exit_linked_worktree_unchecked(cx);
+            }
+            PendingDirtyAction::CloseWindow => {
+                if let Some(win) = window {
+                    win.remove_window();
+                } else {
+                    cx.quit();
+                }
+            }
+        }
+    }
+
     pub(crate) fn switch_repo(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.repos.len() {
+            return;
+        }
+        if index != self.active_repo_idx
+            && self.guard_unsaved_editor(PendingDirtyAction::SwitchRepo(index), cx)
+        {
+            return;
+        }
+        self.switch_repo_unchecked(index, cx);
+    }
+
+    pub(crate) fn switch_repo_unchecked(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.repos.len() {
             self.persist_active_commit_draft(cx);
             self.active_repo_idx = index;
@@ -633,9 +795,11 @@ impl CockpitWorkspace {
             self.multi_commit_summary = None;
             self.project_files.clear();
             self.editor_file_path = None;
+            self.editor_dirty = false;
             self.restore_active_commit_draft(cx);
             let path = self.repos[index].path.clone();
             let name = self.repos[index].name.clone();
+            self.record_recent_repo_path(&path);
             self.status_bar.update(cx, |bar, cx| {
                 bar.set_worktree_path(path, cx);
                 bar.push_notice(NoticeLevel::Info, format!("Active repo: {name}"), cx);
@@ -648,7 +812,16 @@ impl CockpitWorkspace {
     }
 
     pub(crate) fn exit_linked_worktree(&mut self, cx: &mut Context<Self>) {
+        if self.guard_unsaved_editor(PendingDirtyAction::ReturnToMainWorktree, cx) {
+            return;
+        }
+        self.exit_linked_worktree_unchecked(cx);
+    }
+
+    pub(crate) fn exit_linked_worktree_unchecked(&mut self, cx: &mut Context<Self>) {
         self.active_worktree_override = None;
+        self.editor_file_path = None;
+        self.editor_dirty = false;
         if let Some(repo) = self.repos.get_mut(self.active_repo_idx) {
             repo.linked_worktree = None;
             let name = repo.name.clone();
@@ -673,8 +846,152 @@ impl CockpitWorkspace {
     pub(crate) fn toggle_branch_favorite(&mut self, branch_name: &str, cx: &mut Context<Self>) {
         if let Some(b) = self.branches.iter_mut().find(|b| b.name == branch_name) {
             b.favorite = !b.favorite;
+            if let Some(repo_key) = self.active_repo().map(|r| r.path.clone()) {
+                let favs: Vec<String> = self
+                    .branches
+                    .iter()
+                    .filter(|br| br.favorite)
+                    .map(|br| br.name.clone())
+                    .collect();
+                let _ = self.prefs_store.update(|p| {
+                    if favs.is_empty() {
+                        p.favorite_refs.remove(&repo_key);
+                    } else {
+                        p.favorite_refs.insert(repo_key, favs);
+                    }
+                });
+            }
             cx.notify();
         }
+    }
+
+    pub(crate) fn persist_branch_view_preferences(&self) {
+        let fav_only = self.branches_favorites_only;
+        let show_tags = self.branches_show_tags;
+        let group_slash = self.branches_group_by_slash;
+        let click_filter = self.branches_click_filters_log;
+        let _ = self.prefs_store.update(|p| {
+            p.branches_favorites_only = fav_only;
+            p.branches_show_tags = show_tags;
+            p.branches_group_by_slash = group_slash;
+            p.branches_click_filters_log = click_filter;
+        });
+    }
+
+    /// Full-width live progress banner shown directly above the bottom status bar during active
+    /// Fetch, Pull, Push, or Clone operations.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn render_remote_progress_banner(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let (kind_label, percent, detail) = match &self.sync_activity {
+            SyncActivity::Idle => return None,
+            SyncActivity::Fetching { percent, detail } => ("FETCH", *percent, detail.as_str()),
+            SyncActivity::Pulling { percent, detail } => ("PULL", *percent, detail.as_str()),
+            SyncActivity::Pushing { percent, detail } => ("PUSH", *percent, detail.as_str()),
+            SyncActivity::Cloning { percent, detail } => ("CLONE", *percent, detail.as_str()),
+        };
+        let palette = active_palette();
+        let is_tr = active_locale() == Locale::Tr;
+        let clamped_pct = f32::from(percent.min(100));
+        Some(
+            div()
+                .id("remote-progress-banner")
+                .w_full()
+                .h(px(26.0))
+                .px(px(10.0))
+                .bg(palette.chrome.gpui())
+                .border_t_1()
+                .border_color(palette.active_border.gpui())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(palette.primary.gpui())
+                                .text_size(px(10.0))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(palette.primary_text.gpui())
+                                .flex_shrink_0()
+                                .child(kind_label),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(crate::theme::active_code_font())
+                                .text_color(palette.text.gpui())
+                                .truncate()
+                                .child(detail.to_string()),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .flex_shrink_0()
+                        .child(
+                            div()
+                                .w(px(120.0))
+                                .h(px(6.0))
+                                .rounded(px(3.0))
+                                .bg(palette.card.gpui())
+                                .border_1()
+                                .border_color(palette.border.gpui())
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(px((120.0 * clamped_pct / 100.0).max(4.0)))
+                                        .bg(palette.primary.gpui()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(32.0))
+                                .text_size(px(10.5))
+                                .font_family(crate::theme::active_code_font())
+                                .text_color(palette.muted.gpui())
+                                .child(format!("{percent}%")),
+                        )
+                        .child(
+                            div()
+                                .id("remote-progress-cancel-btn")
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(palette.danger.gpui())
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.primary_text.gpui())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.execute_command(
+                                            CommandId::CancelActiveSync,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(if is_tr { "İptal" } else { "Cancel" }),
+                        ),
+                )
+                .into_any_element(),
+        )
     }
 
     pub(crate) fn select_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
@@ -694,6 +1011,7 @@ impl CockpitWorkspace {
             InspectorDock::Right => InspectorDock::Bottom,
             InspectorDock::Bottom | InspectorDock::Hidden => InspectorDock::Right,
         };
+        self.persist_layout_preferences();
         cx.notify();
     }
 
@@ -743,6 +1061,10 @@ impl CockpitWorkspace {
 
             let _ = this.update(cx, |ws, cx| {
                 ws.update_checking = false;
+                let now_epoch = gitrust_core::current_unix_secs().max(0) as u64;
+                let _ = ws
+                    .prefs_store
+                    .update(|p| p.last_update_check_epoch = Some(now_epoch));
                 let loc = active_locale();
                 match result {
                     Ok(gitrust_core::UpdateCheckResult::UpToDate {
@@ -1055,9 +1377,11 @@ impl CockpitWorkspace {
             }
             CommandId::ToggleSidebar => {
                 self.layout.sidebar_visible = !self.layout.sidebar_visible;
+                self.persist_layout_preferences();
             }
             CommandId::ToggleDetachedBranches => {
                 self.layout.branches_detached_in_log = !self.layout.branches_detached_in_log;
+                self.persist_layout_preferences();
             }
             CommandId::ToggleInspectorDock => {
                 self.toggle_inspector_dock(cx);
@@ -1124,10 +1448,11 @@ impl CockpitWorkspace {
             CommandId::OpenSettings => {
                 self.rail_tab = ActivityRailTab::Settings;
             }
-            CommandId::RenameBranch => {
-                let old_name = self
-                    .active_repo()
-                    .map_or_else(|| "main".to_string(), |r| r.active_branch.clone());
+            CommandId::RenameBranch(target) => {
+                let old_name = target.unwrap_or_else(|| {
+                    self.active_repo()
+                        .map_or_else(|| "main".to_string(), |r| r.active_branch.clone())
+                });
                 self.open_branch_dialog(BranchDialogMode::RenameBranch { old_name }, window, cx);
                 return;
             }
@@ -1309,6 +1634,10 @@ impl CockpitWorkspace {
                 }
                 InspectorDock::Hidden => {}
             },
+            DragTarget::CommitBoxHeight => {
+                self.layout
+                    .set_commit_box_height(self.layout.commit_box_height - dy);
+            }
         }
         self.active_drag = Some((target, event.position));
         cx.notify();
@@ -1321,6 +1650,7 @@ impl CockpitWorkspace {
         cx: &mut Context<Self>,
     ) {
         if self.active_drag.take().is_some() {
+            self.persist_layout_preferences();
             cx.notify();
         }
     }
@@ -1823,18 +2153,26 @@ impl CockpitWorkspace {
                                                             {
                                                                 let entries =
                                                                     this.status_entries.clone();
-                                                                let res =
-                                                                    gitrust_core::discard_paths(
-                                                                        &repo, &entries, true,
-                                                                    );
-                                                                this.report_core_result(
-                                                                    res,
-                                                                    Some(format!(
-                                                                        "Confirmed: {confirm_title}"
-                                                                    )),
+                                                                let msg = format!(
+                                                                    "Confirmed: {confirm_title}"
+                                                                );
+                                                                this.spawn_repo_write(
+                                                                    "Discarding changes...",
+                                                                    move || {
+                                                                        gitrust_core::discard_paths(
+                                                                            &repo, &entries, true,
+                                                                        )
+                                                                    },
+                                                                    move |ws, res, cx| {
+                                                                        ws.report_core_result(
+                                                                            res,
+                                                                            Some(msg),
+                                                                            cx,
+                                                                        );
+                                                                        ws.refresh_active_repo(cx);
+                                                                    },
                                                                     cx,
                                                                 );
-                                                                this.refresh_active_repo(cx);
                                                             }
                                                         } else {
                                                             this.execute_command(
@@ -1847,6 +2185,156 @@ impl CockpitWorkspace {
                                                     })
                                                 })
                                                 .child(spec.confirm_label),
+                                        ),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            ActiveOverlay::UnsavedChangesDialog { file_path, pending } => {
+                let is_tr = active_locale() == Locale::Tr;
+                let pending_save = pending.clone();
+                let pending_discard = pending;
+                Some(
+                    div()
+                        .id("unsaved-changes-backdrop")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .bg(gpui::rgba(0x00_00_00_78))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.overlay = None;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("unsaved-changes-card")
+                                .w(px(430.0))
+                                .p(px(14.0))
+                                .rounded(px(8.0))
+                                .bg(palette.popup.gpui())
+                                .border_1()
+                                .border_color(palette.warning.gpui())
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(palette.warning.gpui())
+                                        .child(if is_tr {
+                                            "Kaydedilmemiş Değişiklikler"
+                                        } else {
+                                            "Unsaved Changes"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text.gpui())
+                                        .child(if is_tr {
+                                            format!(
+                                                "'{file_path}' dosyasında kaydedilmemiş değişiklikler var. Devam etmeden önce kaydetmek ister misiniz?"
+                                            )
+                                        } else {
+                                            format!(
+                                                "'{file_path}' has unsaved changes. Save before continuing?"
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .pt(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("unsaved-cancel-btn")
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.card.gpui())
+                                                .border_1()
+                                                .border_color(palette.border.gpui())
+                                                .text_xs()
+                                                .text_color(palette.text.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.overlay = None;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(if is_tr { "İptal" } else { "Cancel" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("unsaved-discard-btn")
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.danger.gpui())
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(palette.primary_text.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        this.overlay = None;
+                                                        this.execute_pending_dirty_action(
+                                                            pending_discard.clone(),
+                                                            Some(window),
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(if is_tr {
+                                                    "Kaydetmeden Geç"
+                                                } else {
+                                                    "Discard"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("unsaved-save-btn")
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.primary.gpui())
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(palette.primary_text.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.overlay = None;
+                                                        this.save_active_project_file_then(
+                                                            Some(pending_save.clone()),
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(if is_tr {
+                                                    "Kaydet ve Devam Et"
+                                                } else {
+                                                    "Save & Continue"
+                                                }),
                                         ),
                                 ),
                         )
@@ -1953,6 +2441,7 @@ impl Render for CockpitWorkspace {
         };
 
         let recovery_banner = self.render_in_progress_recovery_banner(cx);
+        let progress_banner = self.render_remote_progress_banner(cx);
         let overlay = self.render_active_overlay(window, cx);
 
         div()
@@ -2011,7 +2500,7 @@ impl Render for CockpitWorkspace {
                 this.execute_real_commit(true, Some(window), cx);
             }))
             .on_action(cx.listener(|this, _: &RenameSelected, window, cx| {
-                this.execute_command(CommandId::RenameBranch, window, cx);
+                this.execute_command(CommandId::RenameBranch(None), window, cx);
             }))
             .on_action(cx.listener(|this, _: &NavigatePrev, _, cx| {
                 if this.center_tab == CenterTab::CommitDiff {
@@ -2135,7 +2624,8 @@ impl Render for CockpitWorkspace {
                             .child(center_plus_inspector),
                     ),
             )
-            // 3. Isolated Bottom Status Bar (`HoveredHintBar` entity)
+            // 3. Live Remote Progress Banner + Isolated Bottom Status Bar (`HoveredHintBar` entity)
+            .when_some(progress_banner, ParentElement::child)
             .child(self.status_bar.clone())
             // 4. Floating overlays (Command Palette, Pickers, Context Menu, Confirm Dialog)
             .when_some(overlay, ParentElement::child)

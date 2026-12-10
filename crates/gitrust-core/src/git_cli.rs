@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::{CoreError, CoreResult};
 use crate::git_env::resolve_git_executable;
@@ -16,6 +16,123 @@ use crate::platform::{
     configure_background_command, diagnose_windows_max_path, normalize_path_for_git,
 };
 use crate::security::redact_sensitive_text;
+
+/// Maximum stderr bytes retained in memory for capped & progress commands (64 KiB).
+pub const DEFAULT_MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Maximum stdout bytes retained in memory for progress-streaming commands (4 MiB).
+const PROGRESS_MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Minimum interval between progress UI notifications for the same phase.
+const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Inherited `GIT_*` environment variables scrubbed from every child process so external hooks,
+/// shells, or parent repos can never redirect Git operations to the wrong repository or index.
+const INHERITED_GIT_ENV_VARS: &[&str] = &[
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_ATTR_SOURCE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_GRAFT_FILE",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NAMESPACE",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_QUARANTINE_PATH",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
+
+/// Default non-interactive SSH command used when the user has not set `GIT_SSH_COMMAND`.
+const DEFAULT_GIT_SSH_COMMAND: &str = "ssh -o BatchMode=yes -o ConnectTimeout=15";
+
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}
+
+/// Truncates a UTF-8 byte slice to at most `max_bytes` on a valid UTF-8 char boundary.
+fn truncate_utf8_cap(bytes: &mut Vec<u8>, max_bytes: usize) {
+    if bytes.len() <= max_bytes {
+        return;
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && (bytes[cut] & 0b1100_0000) == 0b1000_0000 {
+        cut -= 1;
+    }
+    bytes.truncate(cut);
+}
+
+/// Drains a reader in 8 KiB chunks while keeping at most `limit_bytes` in memory, updating a
+/// streaming FNV-1a 64-bit hash over *all* bytes produced by the child so pipes never stall.
+fn read_capped_with_fingerprint<R: Read>(
+    reader: &mut R,
+    limit_bytes: usize,
+) -> (Vec<u8>, bool, u64, u64) {
+    let mut buf = Vec::new();
+    let mut truncated = false;
+    let mut total_bytes: u64 = 0;
+    let mut fingerprint = FNV1A_OFFSET_BASIS;
+    let mut chunk = [0u8; 8192];
+
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let slice = &chunk[..n];
+                total_bytes = total_bytes.saturating_add(n as u64);
+                fingerprint = fnv1a_update(fingerprint, slice);
+                if buf.len() < limit_bytes {
+                    let remaining = limit_bytes - buf.len();
+                    let take = n.min(remaining);
+                    buf.extend_from_slice(&slice[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+
+    (buf, truncated, total_bytes, fingerprint)
+}
+
+/// Strips noisy `\r` progress carriage-return lines from stderr when formatting error messages.
+fn clean_progress_stderr(raw: &[u8]) -> String {
+    let lossy = String::from_utf8_lossy(raw);
+    let mut kept = Vec::new();
+    for line in lossy.split('\n') {
+        // Keep only the last segment after `\r` on each line so progress overwrites don't spam errors.
+        let tail = line.rsplit('\r').next().unwrap_or(line).trim();
+        if !tail.is_empty() && parse_git_progress_line(tail).is_none() {
+            kept.push(tail);
+        }
+    }
+    if kept.is_empty() {
+        lossy.trim().to_string()
+    } else {
+        kept.join("\n")
+    }
+}
 
 /// Cooperative cancellation token for long-running Git operations (`clone`, `fetch`, `pull`, `push`).
 #[derive(Debug, Clone, Default)]
@@ -139,14 +256,40 @@ impl GitOutput {
     }
 }
 
+/// Memory-bounded output captured from [`GitCommand::output_capped`] or
+/// [`GitCommand::run_stdout_capped`], including a full-stream FNV-1a fingerprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CappedGitOutput {
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_truncated: bool,
+    pub stdout_total_bytes: u64,
+    pub stdout_fingerprint: u64,
+}
+
+impl CappedGitOutput {
+    pub const fn success(&self) -> bool {
+        matches!(self.exit_code, Some(0))
+    }
+
+    pub fn stdout_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    pub fn stderr_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+}
+
 /// Hardened fluent builder for invoking the native system `git` binary.
 ///
 /// Automatically enforces:
-/// - `GIT_TERMINAL_PROMPT=0`
-/// - `GIT_ASKPASS=""`
-/// - `SSH_ASKPASS=""`
-/// - `SSH_ASKPASS_REQUIRE=never`
-/// - `GCM_INTERACTIVE=never`
+/// - Removal of 23 inherited `GIT_*` environment variables (preventing hook/shell leakage)
+/// - `--no-pager -c color.ui=false` and Windows `-c core.longpaths=true`
+/// - `GIT_LITERAL_PATHSPECS=1`, `GIT_NO_LAZY_FETCH=1`
+/// - `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=""`, `SSH_ASKPASS=""`, `SSH_ASKPASS_REQUIRE=never`,
+///   `GCM_INTERACTIVE=never`, default `GIT_SSH_COMMAND` with `BatchMode=yes` + `ConnectTimeout=15`
 /// - `LC_ALL=C` / `LANG=C`
 /// - `stdin(Stdio::null())` (unless [`Self::stdin_bytes`] is explicitly supplied)
 /// - Windows `CREATE_NO_WINDOW` flag
@@ -155,6 +298,10 @@ impl GitOutput {
 pub struct GitCommand {
     executable: PathBuf,
     repo_dir: Option<PathBuf>,
+    anchored_git_dir: Option<PathBuf>,
+    read_only_locks: bool,
+    network_timeouts: bool,
+    literal_pathspecs: bool,
     args: Vec<OsString>,
     extra_envs: Vec<(OsString, OsString)>,
     stdin_payload: Option<Vec<u8>>,
@@ -168,6 +315,10 @@ impl GitCommand {
         Self {
             executable,
             repo_dir: clean_dir,
+            anchored_git_dir: None,
+            read_only_locks: false,
+            network_timeouts: false,
+            literal_pathspecs: true,
             args: Vec::new(),
             extra_envs: Vec::new(),
             stdin_payload: None,
@@ -182,6 +333,34 @@ impl GitCommand {
     /// Overrides the Git executable for this specific invocation.
     pub fn executable(mut self, executable: impl Into<PathBuf>) -> Self {
         self.executable = executable.into();
+        self
+    }
+
+    /// Explicitly anchors Git to `git_dir` via `--git-dir` so Git never walks up into a parent
+    /// repository if `.git` disappears.
+    pub fn anchored_git_dir(mut self, git_dir: impl AsRef<Path>) -> Self {
+        self.anchored_git_dir = Some(normalize_path_for_git(git_dir.as_ref()));
+        self
+    }
+
+    /// Marks this invocation as read-only (`GIT_OPTIONAL_LOCKS=0`) so background refreshes never
+    /// contend on `.git/index.lock`.
+    pub const fn read_only(mut self) -> Self {
+        self.read_only_locks = true;
+        self
+    }
+
+    /// Applies HTTP low-speed transfer timeouts (`http.lowSpeedLimit=1000`,
+    /// `http.lowSpeedTime=30`) for network commands (`fetch`, `pull`, `push`, `clone`, `ls-remote`).
+    pub const fn network_timeouts(mut self) -> Self {
+        self.network_timeouts = true;
+        self
+    }
+
+    /// Disables `GIT_LITERAL_PATHSPECS=1` for commands such as `git stash push --include-untracked`
+    /// whose internal `git clean` invocation relies on magic pathspecs (`:/`).
+    pub const fn allow_magic_pathspecs(mut self) -> Self {
+        self.literal_pathspecs = false;
         self
     }
 
@@ -229,16 +408,66 @@ impl GitCommand {
         if let Some(dir) = &self.repo_dir {
             cmd.current_dir(dir);
         }
+
+        // Scrub inherited GIT_* environment variables before setting our explicit overrides.
+        for var in INHERITED_GIT_ENV_VARS {
+            cmd.env_remove(var);
+        }
+
+        // Global Git options (skip for bare top-level `--version` / `--help` invocations).
+        let is_meta_flag = self
+            .args
+            .first()
+            .and_then(|a| a.to_str())
+            .is_some_and(|s| matches!(s, "--version" | "-v" | "--help" | "-h"));
+
+        if !is_meta_flag {
+            cmd.args(["--no-pager", "-c", "color.ui=false"]);
+            #[cfg(windows)]
+            cmd.args(["-c", "core.longpaths=true"]);
+            if self.network_timeouts {
+                cmd.args([
+                    "-c",
+                    "http.lowSpeedLimit=1000",
+                    "-c",
+                    "http.lowSpeedTime=30",
+                ]);
+            }
+            if let Some(git_dir) = &self.anchored_git_dir {
+                cmd.arg("--git-dir").arg(git_dir);
+                if let Some(work_tree) = &self.repo_dir {
+                    cmd.arg("--work-tree").arg(work_tree);
+                }
+            }
+        }
         cmd.args(&self.args);
 
-        // Non-interactive safety environment
-        cmd.env("GIT_TERMINAL_PROMPT", "0")
+        // Non-interactive and deterministic safety environment.
+        if self.literal_pathspecs {
+            cmd.env("GIT_LITERAL_PATHSPECS", "1");
+        } else {
+            cmd.env_remove("GIT_LITERAL_PATHSPECS");
+        }
+        cmd.env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_ASKPASS", "")
             .env("SSH_ASKPASS", "")
             .env("SSH_ASKPASS_REQUIRE", "never")
             .env("GCM_INTERACTIVE", "never")
             .env("LC_ALL", "C")
             .env("LANG", "C");
+
+        if self.read_only_locks {
+            cmd.env("GIT_OPTIONAL_LOCKS", "0");
+        }
+
+        let has_explicit_ssh = self
+            .extra_envs
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("GIT_SSH_COMMAND"));
+        if !has_explicit_ssh && std::env::var_os("GIT_SSH_COMMAND").is_none() {
+            cmd.env("GIT_SSH_COMMAND", DEFAULT_GIT_SSH_COMMAND);
+        }
 
         for (k, v) in &self.extra_envs {
             cmd.env(k, v);
@@ -255,26 +484,162 @@ impl GitCommand {
     }
 
     /// Executes the command and returns raw [`GitOutput`] regardless of exit code.
+    ///
+    /// Uses scoped threads when `stdin_bytes` is provided so writing `stdin` and draining
+    /// `stdout`/`stderr` happen concurrently and can never deadlock on full OS pipe buffers.
     pub fn output(&self) -> CoreResult<GitOutput> {
         let mut cmd = self.build_std_command();
-        let output = if let Some(payload) = &self.stdin_payload {
+        if let Some(payload) = &self.stdin_payload {
             let mut child = cmd.spawn().map_err(|e| self.map_spawn_error(&e))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                stdin
-                    .write_all(payload)
-                    .map_err(|e| CoreError::io("writing stdin to git subprocess", e))?;
-            }
-            child
-                .wait_with_output()
-                .map_err(|e| CoreError::io("waiting for git subprocess", e))?
-        } else {
-            cmd.output().map_err(|e| self.map_spawn_error(&e))?
-        };
+            let stdin_pipe = child.stdin.take();
+            let mut stdout_pipe = child.stdout.take();
+            let mut stderr_pipe = child.stderr.take();
 
-        Ok(GitOutput {
-            exit_code: output.status.code(),
-            stdout: output.stdout,
-            stderr: output.stderr,
+            let (stdout, stderr, stdin_err) = thread::scope(|scope| {
+                let stdin_handle = scope.spawn(move || -> std::io::Result<()> {
+                    if let Some(mut pipe) = stdin_pipe {
+                        if let Err(err) = pipe.write_all(payload)
+                            && err.kind() != std::io::ErrorKind::BrokenPipe
+                        {
+                            return Err(err);
+                        }
+                    }
+                    Ok(())
+                });
+
+                let stderr_handle = scope.spawn(move || -> Vec<u8> {
+                    let mut buf = Vec::new();
+                    if let Some(ref mut pipe) = stderr_pipe {
+                        let _ = pipe.read_to_end(&mut buf);
+                    }
+                    buf
+                });
+
+                let mut stdout_buf = Vec::new();
+                if let Some(ref mut pipe) = stdout_pipe {
+                    let _ = pipe.read_to_end(&mut stdout_buf);
+                }
+
+                let stderr_buf = stderr_handle.join().unwrap_or_default();
+                let stdin_res = stdin_handle.join().unwrap_or(Ok(()));
+                (stdout_buf, stderr_buf, stdin_res)
+            });
+
+            let status = child
+                .wait()
+                .map_err(|e| CoreError::io("waiting for git subprocess", e))?;
+
+            if status.success()
+                && let Err(err) = stdin_err
+            {
+                return Err(CoreError::io("writing stdin to git subprocess", err));
+            }
+
+            Ok(GitOutput {
+                exit_code: status.code(),
+                stdout,
+                stderr,
+            })
+        } else {
+            let output = cmd.output().map_err(|e| self.map_spawn_error(&e))?;
+            Ok(GitOutput {
+                exit_code: output.status.code(),
+                stdout: output.stdout,
+                stderr: output.stderr,
+            })
+        }
+    }
+
+    /// Executes the command while bounding in-memory `stdout` to `stdout_limit_bytes` and
+    /// `stderr` to [`DEFAULT_MAX_STDERR_BYTES`], computing a full-stream FNV-1a fingerprint over
+    /// all stdout bytes without ever blocking pipes or OOM-ing on giant outputs.
+    pub fn output_capped(&self, stdout_limit_bytes: usize) -> CoreResult<CappedGitOutput> {
+        let mut cmd = self.build_std_command();
+        let mut child = cmd.spawn().map_err(|e| self.map_spawn_error(&e))?;
+        let stdin_pipe = child.stdin.take();
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let payload = self.stdin_payload.as_deref();
+
+        let (stdout, stdout_truncated, stdout_total_bytes, stdout_fingerprint, stderr, stdin_err) =
+            thread::scope(|scope| {
+                let stdin_handle = scope.spawn(move || -> std::io::Result<()> {
+                    if let (Some(bytes), Some(mut pipe)) = (payload, stdin_pipe)
+                        && let Err(err) = pipe.write_all(bytes)
+                        && err.kind() != std::io::ErrorKind::BrokenPipe
+                    {
+                        return Err(err);
+                    }
+                    Ok(())
+                });
+
+                let stderr_handle = scope.spawn(move || -> Vec<u8> {
+                    if let Some(ref mut pipe) = stderr_pipe {
+                        let (mut buf, _, _, _) =
+                            read_capped_with_fingerprint(pipe, DEFAULT_MAX_STDERR_BYTES);
+                        truncate_utf8_cap(&mut buf, DEFAULT_MAX_STDERR_BYTES);
+                        buf
+                    } else {
+                        Vec::new()
+                    }
+                });
+
+                let (stdout_buf, truncated, total_bytes, fingerprint) =
+                    if let Some(ref mut pipe) = stdout_pipe {
+                        read_capped_with_fingerprint(pipe, stdout_limit_bytes)
+                    } else {
+                        (Vec::new(), false, 0, FNV1A_OFFSET_BASIS)
+                    };
+
+                let stderr_buf = stderr_handle.join().unwrap_or_default();
+                let stdin_res = stdin_handle.join().unwrap_or(Ok(()));
+                (
+                    stdout_buf,
+                    truncated,
+                    total_bytes,
+                    fingerprint,
+                    stderr_buf,
+                    stdin_res,
+                )
+            });
+
+        let status = child
+            .wait()
+            .map_err(|e| CoreError::io("waiting for git subprocess", e))?;
+
+        if status.success()
+            && let Err(err) = stdin_err
+        {
+            return Err(CoreError::io("writing stdin to git subprocess", err));
+        }
+
+        Ok(CappedGitOutput {
+            exit_code: status.code(),
+            stdout,
+            stderr,
+            stdout_truncated,
+            stdout_total_bytes,
+            stdout_fingerprint,
+        })
+    }
+
+    /// Runs the command with capped stdout/stderr, verifying exit code 0 and diagnosing Windows
+    /// `MAX_PATH` failures.
+    pub fn run_stdout_capped(&self, stdout_limit_bytes: usize) -> CoreResult<CappedGitOutput> {
+        let out = self.output_capped(stdout_limit_bytes)?;
+        if out.success() {
+            return Ok(out);
+        }
+
+        let stderr = out.stderr_lossy();
+        if let Some(max_path_err) = diagnose_windows_max_path(self.repo_dir.as_deref(), &stderr) {
+            return Err(max_path_err);
+        }
+
+        Err(CoreError::GitCommandFailed {
+            command: self.summary_label(),
+            exit_code: out.exit_code,
+            stderr: redact_sensitive_text(stderr.trim()),
         })
     }
 
@@ -305,7 +670,9 @@ impl GitCommand {
     }
 
     /// Executes a long-running Git command (e.g., `clone`, `fetch`, `pull`, `push`) with
-    /// real-time stderr progress parsing and cooperative cancellation via [`CancellationToken`].
+    /// real-time stderr progress parsing, bounded stdout/stderr memory, concurrent stdin writing,
+    /// and cooperative cancellation via [`CancellationToken`].
+    #[allow(clippy::too_many_lines)]
     pub fn run_with_progress<F>(
         &self,
         cancel: Option<&CancellationToken>,
@@ -323,45 +690,69 @@ impl GitCommand {
         let mut cmd = self.build_std_command();
         let mut child = cmd.spawn().map_err(|e| self.map_spawn_error(&e))?;
 
-        if let Some(payload) = &self.stdin_payload
-            && let Some(mut stdin) = child.stdin.take()
-        {
-            stdin
-                .write_all(payload)
-                .map_err(|e| CoreError::io("writing stdin to git subprocess", e))?;
-        }
+        let stdin_handle = if let Some(payload) = self.stdin_payload.clone() {
+            let stdin_pipe = child.stdin.take();
+            Some(thread::spawn(move || {
+                if let Some(mut pipe) = stdin_pipe {
+                    let _ = pipe.write_all(&payload);
+                }
+            }))
+        } else {
+            None
+        };
 
         let mut stdout_pipe = child.stdout.take();
         let stdout_handle = thread::spawn(move || {
-            let mut buf = Vec::new();
             if let Some(ref mut pipe) = stdout_pipe {
-                let _ = pipe.read_to_end(&mut buf);
+                let (buf, _, _, _) = read_capped_with_fingerprint(pipe, PROGRESS_MAX_STDOUT_BYTES);
+                buf
+            } else {
+                Vec::new()
             }
-            buf
         });
 
         let mut stderr_pipe = child.stderr.take();
         let stderr_handle = thread::spawn(move || {
             let mut full = Vec::new();
             let mut line_buf = Vec::new();
+            let mut last_emit: Option<Instant> = None;
+            let mut last_phase: Option<ProgressPhase> = None;
+
+            let mut emit = |progress: GitProgress| {
+                let now = Instant::now();
+                let phase_changed = last_phase != Some(progress.phase);
+                let is_complete = progress.percent == Some(100);
+                let elapsed_ok = last_emit.is_none_or(|prev| {
+                    now.saturating_duration_since(prev) >= PROGRESS_THROTTLE_INTERVAL
+                });
+                if phase_changed || is_complete || elapsed_ok {
+                    last_phase = Some(progress.phase);
+                    last_emit = Some(now);
+                    on_progress(progress);
+                }
+            };
+
             if let Some(ref mut pipe) = stderr_pipe {
-                let mut chunk = [0u8; 512];
+                let mut chunk = [0u8; 4096];
                 loop {
                     match pipe.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             let slice = &chunk[..n];
-                            full.extend_from_slice(slice);
+                            if full.len() < DEFAULT_MAX_STDERR_BYTES {
+                                let take = n.min(DEFAULT_MAX_STDERR_BYTES - full.len());
+                                full.extend_from_slice(&slice[..take]);
+                            }
                             for &b in slice {
                                 if b == b'\r' || b == b'\n' {
                                     if !line_buf.is_empty() {
                                         let text = String::from_utf8_lossy(&line_buf);
                                         if let Some(progress) = parse_git_progress_line(&text) {
-                                            on_progress(progress);
+                                            emit(progress);
                                         }
                                         line_buf.clear();
                                     }
-                                } else {
+                                } else if line_buf.len() < 4096 {
                                     line_buf.push(b);
                                 }
                             }
@@ -375,6 +766,7 @@ impl GitCommand {
                     }
                 }
             }
+            truncate_utf8_cap(&mut full, DEFAULT_MAX_STDERR_BYTES);
             full
         });
 
@@ -382,6 +774,9 @@ impl GitCommand {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
                 return Err(CoreError::Cancelled {
@@ -398,6 +793,9 @@ impl GitCommand {
             }
         };
 
+        if let Some(h) = stdin_handle {
+            let _ = h.join();
+        }
         let stdout = stdout_handle.join().unwrap_or_default();
         let stderr = stderr_handle.join().unwrap_or_default();
         let out = GitOutput {
@@ -410,8 +808,9 @@ impl GitCommand {
             return Ok(out);
         }
 
-        let stderr_str = out.stderr_lossy();
-        if let Some(max_path_err) = diagnose_windows_max_path(self.repo_dir.as_deref(), &stderr_str)
+        let cleaned_stderr = clean_progress_stderr(&out.stderr);
+        if let Some(max_path_err) =
+            diagnose_windows_max_path(self.repo_dir.as_deref(), &cleaned_stderr)
         {
             return Err(max_path_err);
         }
@@ -419,7 +818,7 @@ impl GitCommand {
         Err(CoreError::GitCommandFailed {
             command: self.summary_label(),
             exit_code: out.exit_code,
-            stderr: redact_sensitive_text(stderr_str.trim()),
+            stderr: redact_sensitive_text(cleaned_stderr.trim()),
         })
     }
 
@@ -458,7 +857,11 @@ mod tests {
 
     #[test]
     fn configures_hardened_non_interactive_env() {
-        let cmd = GitCommand::new(None).arg("--version").build_std_command();
+        let cmd = GitCommand::new(None)
+            .read_only()
+            .network_timeouts()
+            .arg("status")
+            .build_std_command();
         let envs: Vec<(String, Option<String>)> = cmd
             .get_envs()
             .map(|(k, v)| {
@@ -473,6 +876,21 @@ mod tests {
         assert!(envs.contains(&("GIT_ASKPASS".to_string(), Some(String::new()))));
         assert!(envs.contains(&("SSH_ASKPASS_REQUIRE".to_string(), Some("never".to_string()))));
         assert!(envs.contains(&("LC_ALL".to_string(), Some("C".to_string()))));
+        assert!(envs.contains(&("GIT_LITERAL_PATHSPECS".to_string(), Some("1".to_string()))));
+        assert!(envs.contains(&("GIT_NO_LAZY_FETCH".to_string(), Some("1".to_string()))));
+        assert!(envs.contains(&("GIT_OPTIONAL_LOCKS".to_string(), Some("0".to_string()))));
+        // Verify inherited GIT_DIR / GIT_INDEX_FILE are scrubbed (`None`)
+        assert!(envs.contains(&("GIT_DIR".to_string(), None)));
+        assert!(envs.contains(&("GIT_INDEX_FILE".to_string(), None)));
+
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.contains(&"--no-pager".to_string()));
+        assert!(args.contains(&"color.ui=false".to_string()));
+        assert!(args.contains(&"http.lowSpeedLimit=1000".to_string()));
+        assert!(args.contains(&"http.lowSpeedTime=30".to_string()));
     }
 
     #[test]
@@ -485,12 +903,32 @@ mod tests {
     }
 
     #[test]
-    fn supports_stdin_bytes_for_hash_object() {
+    fn supports_large_stdin_bytes_without_pipe_deadlock() {
+        let payload = "hello gitrust pipe safety line\n".repeat(10_000);
         let oid = GitCommand::new(None)
             .args(["hash-object", "--stdin"])
-            .stdin_bytes("hello gitrust\n")
+            .stdin_bytes(payload)
             .run_stdout_string()
-            .expect("git hash-object --stdin");
+            .expect("git hash-object --stdin large payload");
         assert_eq!(oid.trim().len(), 40);
+    }
+
+    #[test]
+    fn caps_stdout_while_computing_full_stream_fingerprint() {
+        let full = GitCommand::new(None)
+            .arg("--version")
+            .run_checked()
+            .expect("git --version");
+        let capped = GitCommand::new(None)
+            .arg("--version")
+            .run_stdout_capped(5)
+            .expect("capped git --version");
+        assert!(capped.stdout_truncated);
+        assert_eq!(capped.stdout.len(), 5);
+        assert_eq!(capped.stdout_total_bytes, full.stdout.len() as u64);
+        assert_eq!(
+            capped.stdout_fingerprint,
+            crate::staging::fingerprint_bytes(&full.stdout)
+        );
     }
 }

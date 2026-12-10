@@ -2,7 +2,8 @@
 //! line-by-line Git Blame, Revision Compare, Project Files tree + inline gutter diff +
 //! single-hunk revert, and `pulldown-cmark` Markdown rendering AST.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
@@ -11,9 +12,17 @@ use crate::diff::{ComputedDiff, DiffOptions, parse_unified_diff};
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
 use crate::history::{CommitFileChange, CommitRecord, parse_nul_git_log};
-use crate::platform::is_reparse_or_symlink_dir;
+use crate::platform::{
+    is_reparse_or_symlink_dir, resolve_existing_inside_root, resolve_nofollow_leaf,
+};
 use crate::staging::{discard_hunk, load_raw_file_patch};
 use crate::status::FileStatusKind;
+
+/// Maximum stdout bytes buffered when running `git blame --porcelain` (16 MiB).
+const MAX_BLAME_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum lines parsed from `git blame` output to guard against huge generated files.
+const MAX_BLAME_LINES: usize = 15_000;
 
 /// Ignored directories when listing workspace project files.
 const IGNORED_PROJECT_DIRS: &[&str] = &[
@@ -290,23 +299,30 @@ pub fn load_file_history(
     Ok(parse_nul_git_log(&stdout))
 }
 
-/// Loads line-by-line Git Blame annotations via `git blame --line-porcelain`.
+/// Loads line-by-line Git Blame annotations via `git blame --porcelain` with streaming memory
+/// (16 MiB) and line-count (15,000 lines) caps.
 pub fn load_file_blame(
     repo_root: &Path,
     file_path: &str,
     rev: Option<&str>,
 ) -> CoreResult<Vec<BlameLine>> {
-    let mut cmd = GitCommand::in_repo(repo_root).args(["blame", "--line-porcelain"]);
+    let mut cmd = GitCommand::in_repo(repo_root)
+        .read_only()
+        .args(["blame", "--porcelain"]);
     if let Some(r) = rev.map(str::trim).filter(|s| !s.is_empty()) {
         cmd = cmd.arg(r);
     }
-    let stdout = cmd.args(["--", file_path]).run_stdout_string()?;
-    Ok(parse_blame_porcelain(&stdout))
+    let out = cmd
+        .args(["--", file_path])
+        .run_stdout_capped(MAX_BLAME_STDOUT_BYTES)?;
+    Ok(parse_blame_porcelain(&out.stdout_lossy()))
 }
 
-/// Parses `git blame --line-porcelain` output into [`BlameLine`] entries.
+/// Parses `git blame --porcelain` (and `--line-porcelain`) output into [`BlameLine`] entries,
+/// caching per-commit metadata so compact `--porcelain` output works without repeating headers.
 pub fn parse_blame_porcelain(stdout: &str) -> Vec<BlameLine> {
     let mut lines = Vec::new();
+    let mut commit_meta: HashMap<String, (String, i64, String)> = HashMap::new();
     let mut cur_sha = String::new();
     let mut cur_line_no = 0_usize;
     let mut cur_author = String::new();
@@ -316,6 +332,21 @@ pub fn parse_blame_porcelain(stdout: &str) -> Vec<BlameLine> {
 
     for raw in stdout.lines() {
         if let Some(content) = raw.strip_prefix('\t') {
+            if lines.len() >= MAX_BLAME_LINES {
+                break;
+            }
+            if !cur_sha.is_empty() {
+                if !cur_author.is_empty() || cur_time != 0 || !cur_summary.is_empty() {
+                    commit_meta.insert(
+                        cur_sha.clone(),
+                        (cur_author.clone(), cur_time, cur_summary.clone()),
+                    );
+                } else if let Some((a, t, s)) = commit_meta.get(&cur_sha) {
+                    cur_author.clone_from(a);
+                    cur_time = *t;
+                    cur_summary.clone_from(s);
+                }
+            }
             let short_sha: String = cur_sha.chars().take(7).collect();
             let is_group_start = cur_sha != prev_sha;
             prev_sha.clone_from(&cur_sha);
@@ -351,6 +382,15 @@ pub fn parse_blame_porcelain(stdout: &str) -> Vec<BlameLine> {
             {
                 cur_sha = sha.to_string();
                 cur_line_no = final_ln.parse::<usize>().unwrap_or(0);
+                if let Some((a, t, s)) = commit_meta.get(&cur_sha) {
+                    cur_author.clone_from(a);
+                    cur_time = *t;
+                    cur_summary.clone_from(s);
+                } else {
+                    cur_author.clear();
+                    cur_time = 0;
+                    cur_summary.clear();
+                }
             }
         }
     }
@@ -599,10 +639,16 @@ fn walk_project_dir(
     }
 }
 
-/// Reads a UTF-8 project file with a safe byte cap (default 2 MiB) for the built-in viewer/editor.
+/// Reads a UTF-8 project file with path-traversal/symlink-escape checks and a streaming byte cap
+/// (default 2 MiB) so huge files can never trigger OOM before the size check runs.
 pub fn read_project_file(repo_root: &Path, rel_path: &str, max_bytes: usize) -> CoreResult<String> {
-    let full = repo_root.join(rel_path);
-    let bytes = std::fs::read(&full)
+    let full = resolve_existing_inside_root(repo_root, rel_path)?;
+    let file = std::fs::File::open(&full)
+        .map_err(|e| CoreError::io(format!("reading project file '{rel_path}'"), e))?;
+    let cap = (max_bytes as u64).saturating_add(1);
+    let mut bytes = Vec::with_capacity(max_bytes.min(64 * 1024));
+    file.take(cap)
+        .read_to_end(&mut bytes)
         .map_err(|e| CoreError::io(format!("reading project file '{rel_path}'"), e))?;
     if bytes.len() > max_bytes {
         return Err(CoreError::invalid_input(format!(
@@ -618,9 +664,10 @@ pub fn read_project_file(repo_root: &Path, rel_path: &str, max_bytes: usize) -> 
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Saves edited content back to `rel_path` inside `repo_root`.
+/// Saves edited content back to `rel_path` inside `repo_root`, rejecting path traversal, `.git`
+/// writes, and symlink/junction targets.
 pub fn write_project_file(repo_root: &Path, rel_path: &str, content: &str) -> CoreResult<()> {
-    let full = repo_root.join(rel_path);
+    let full = resolve_nofollow_leaf(repo_root, rel_path)?;
     std::fs::write(&full, content.as_bytes())
         .map_err(|e| CoreError::io(format!("saving project file '{rel_path}'"), e))
 }

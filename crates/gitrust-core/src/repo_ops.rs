@@ -128,11 +128,14 @@ pub fn init_repository(
 /// can offer target branch selection before cloning.
 pub fn list_remote_branches(url: &str) -> CoreResult<Vec<String>> {
     let trimmed = url.trim();
-    if trimmed.is_empty() {
-        return Err(CoreError::invalid_input("repository URL cannot be empty"));
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(CoreError::invalid_input(
+            "repository URL cannot be empty or start with '-'",
+        ));
     }
     let stdout = GitCommand::new(None)
-        .args(["ls-remote", "--heads", trimmed])
+        .network_timeouts()
+        .args(["ls-remote", "--heads", "--", trimmed])
         .run_stdout_string()?;
 
     let mut branches = Vec::new();
@@ -158,8 +161,10 @@ where
     F: Fn(GitProgress) + Send + 'static,
 {
     let url = opts.url.trim();
-    if url.is_empty() {
-        return Err(CoreError::invalid_input("clone URL cannot be empty"));
+    if url.is_empty() || url.starts_with('-') {
+        return Err(CoreError::invalid_input(
+            "clone URL cannot be empty or start with '-'",
+        ));
     }
 
     let dest = strip_verbatim_prefix(&opts.destination);
@@ -170,19 +175,26 @@ where
             .map_err(|e| CoreError::io("creating clone parent directory", e))?;
     }
 
-    let mut cmd = GitCommand::new(None).args(["clone", "--progress"]);
+    let mut cmd = GitCommand::new(None)
+        .network_timeouts()
+        .args(["clone", "--progress"]);
     if let Some(branch) = opts
         .branch
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
+        if branch.starts_with('-') {
+            return Err(CoreError::invalid_input(
+                "clone branch cannot start with '-'",
+            ));
+        }
         cmd = cmd.args(["--branch", branch]);
     }
     if let Some(depth) = opts.shallow_depth.filter(|&d| d > 0) {
         cmd = cmd.args(["--depth", &depth.to_string()]);
     }
-    cmd = cmd.arg(url).arg(&dest);
+    cmd = cmd.arg("--").arg(url).arg(&dest);
 
     cmd.run_with_progress(cancel, on_progress)?;
     resolve_git_dirs_via_git(&dest)

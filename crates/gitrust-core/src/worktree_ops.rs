@@ -9,7 +9,9 @@ use crate::conflicts::{InProgressOpKind, detect_in_progress_op};
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
 use crate::platform::strip_verbatim_prefix;
+use crate::runtime::repo_write_lock;
 use crate::status::read_working_tree_status;
+use crate::worktree::resolve_git_dirs;
 
 /// Rich metadata for a Git worktree discovered via `git worktree list --porcelain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,9 +261,17 @@ pub fn create_worktree(
     start_point: Option<&str>,
 ) -> CoreResult<PathBuf> {
     let branch_trimmed = branch.trim();
-    if branch_trimmed.is_empty() {
-        return Err(CoreError::invalid_input("worktree branch cannot be empty"));
+    if branch_trimmed.is_empty() || branch_trimmed.starts_with('-') {
+        return Err(CoreError::invalid_input(
+            "worktree branch cannot be empty or start with '-'",
+        ));
     }
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
     let clean_target = strip_verbatim_prefix(target_path);
     if let Some(parent) = clean_target.parent()
         && !parent.as_os_str().is_empty()
@@ -270,14 +280,21 @@ pub fn create_worktree(
             .map_err(|e| CoreError::io("creating parent directory for worktree", e))?;
     }
 
-    let mut cmd = GitCommand::in_repo(repo_root).args(["worktree", "add"]);
+    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .args(["worktree", "add"]);
     if create_new_branch {
-        cmd = cmd.args(["-b", branch_trimmed]).arg(&clean_target);
+        cmd = cmd.args(["-b", branch_trimmed, "--"]).arg(&clean_target);
         if let Some(sp) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
+            if sp.starts_with('-') {
+                return Err(CoreError::invalid_input(
+                    "worktree start point cannot start with '-'",
+                ));
+            }
             cmd = cmd.arg(sp);
         }
     } else {
-        cmd = cmd.arg(&clean_target).arg(branch_trimmed);
+        cmd = cmd.arg("--").arg(&clean_target).arg(branch_trimmed);
     }
     cmd.run_checked()?;
     Ok(clean_target)
@@ -289,18 +306,33 @@ pub fn lock_worktree(
     worktree_path: &Path,
     reason: Option<&str>,
 ) -> CoreResult<()> {
-    let mut cmd = GitCommand::in_repo(repo_root).args(["worktree", "lock"]);
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .args(["worktree", "lock"]);
     if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
         cmd = cmd.args(["--reason", r]);
     }
-    cmd.arg(worktree_path).run_checked()?;
+    cmd.arg("--").arg(worktree_path).run_checked()?;
     Ok(())
 }
 
 /// Unlocks a previously locked linked worktree.
 pub fn unlock_worktree(repo_root: &Path, worktree_path: &Path) -> CoreResult<()> {
-    GitCommand::in_repo(repo_root)
-        .args(["worktree", "unlock"])
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .args(["worktree", "unlock", "--"])
         .arg(worktree_path)
         .run_checked()?;
     Ok(())
@@ -308,7 +340,14 @@ pub fn unlock_worktree(repo_root: &Path, worktree_path: &Path) -> CoreResult<()>
 
 /// Prunes stale worktree administrative entries (`git worktree prune`).
 pub fn prune_worktrees(repo_root: &Path) -> CoreResult<()> {
-    GitCommand::in_repo(repo_root)
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
         .args(["worktree", "prune"])
         .run_checked()?;
     Ok(())
@@ -321,19 +360,33 @@ pub fn remove_worktree(
     force: bool,
     delete_branch: Option<&str>,
 ) -> CoreResult<()> {
-    let mut cmd = GitCommand::in_repo(repo_root).args(["worktree", "remove"]);
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .args(["worktree", "remove"]);
     if force {
         cmd = cmd.arg("--force");
     }
-    cmd.arg(worktree_path).run_checked()?;
+    cmd.arg("--").arg(worktree_path).run_checked()?;
 
     if let Some(branch) = delete_branch
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.starts_with("HEAD") && *s != "(bare)")
     {
+        if branch.starts_with('-') {
+            return Err(CoreError::invalid_input(
+                "branch name cannot start with '-'",
+            ));
+        }
         let flag = if force { "-D" } else { "-d" };
-        GitCommand::in_repo(repo_root)
-            .args(["branch", flag, branch])
+        GitCommand::in_repo(&dirs.worktree_root)
+            .anchored_git_dir(&dirs.git_dir)
+            .args(["branch", flag, "--", branch])
             .run_checked()?;
     }
     Ok(())
@@ -401,22 +454,31 @@ pub fn execute_sync_with_main_worktree(
     strategy: WorktreeSyncStrategy,
 ) -> CoreResult<WorktreeSyncOutcome> {
     let target = target_ref.trim();
-    if target.is_empty() {
-        return Err(CoreError::invalid_input("sync target ref cannot be empty"));
+    if target.is_empty() || target.starts_with('-') {
+        return Err(CoreError::invalid_input(
+            "sync target ref cannot be empty or start with '-'",
+        ));
     }
 
-    let (behind, _) = rev_list_left_right(worktree_path, target, "HEAD").unwrap_or((1, 0));
+    let dirs = resolve_git_dirs(worktree_path)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let (behind, _) = rev_list_left_right(&dirs.worktree_root, target, "HEAD").unwrap_or((1, 0));
     if behind == 0 {
         return Ok(WorktreeSyncOutcome::UpToDate);
     }
 
     let args: Vec<&str> = match strategy {
-        WorktreeSyncStrategy::FastForward => vec!["merge", "--ff-only", target],
+        WorktreeSyncStrategy::FastForward => vec!["merge", "--ff-only", "--", target],
         WorktreeSyncStrategy::RebaseAutostash => vec!["rebase", "--autostash", target],
-        WorktreeSyncStrategy::Merge => vec!["merge", "--no-edit", target],
+        WorktreeSyncStrategy::Merge => vec!["merge", "--no-edit", "--", target],
     };
 
-    let out = GitCommand::in_repo(worktree_path)
+    let out = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
         .env("GIT_EDITOR", "true")
         .args(&args)
         .output()?;

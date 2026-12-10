@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::diff::{ComputedDiff, DiffOptions, parse_unified_diff};
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
+use crate::platform::{
+    resolve_nofollow_leaf, validate_safe_single_segment, validate_worktree_relative_path,
+};
+use crate::runtime::repo_write_lock;
 use crate::status::{FileStatusKind, read_working_tree_status};
 use crate::worktree::resolve_git_dirs;
 
@@ -19,9 +23,18 @@ pub struct DetailedStashEntry {
     pub index: usize,
     pub reference: String,
     pub oid: String,
+    pub base_oid: String,
     pub short_oid: String,
     pub message: String,
     pub timestamp: i64,
+}
+
+/// Detected working-tree obstruction (existing ignored/untracked file or directory/file collision)
+/// that would block or be clobbered by applying a stash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashObstruction {
+    pub path: String,
+    pub reason: String,
 }
 
 /// Which logical layer inside a stash commit is being inspected.
@@ -75,7 +88,16 @@ pub fn save_stash(
     include_untracked: bool,
     keep_index: bool,
 ) -> CoreResult<()> {
-    let mut cmd = GitCommand::in_repo(repo_root).args(["stash", "push"]);
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .allow_magic_pathspecs()
+        .args(["stash", "push"]);
     if include_untracked {
         cmd = cmd.arg("--include-untracked");
     }
@@ -89,10 +111,39 @@ pub fn save_stash(
     Ok(())
 }
 
-/// Lists all Git stash entries with OID, reference (`stash@{N}`), timestamp, and subject.
+/// Zero-subprocess check: returns `false` immediately on classic (non-reftable) repos when
+/// neither `<common_dir>/refs/stash` nor a `refs/stash` entry in `packed-refs` exists.
+pub fn has_any_stash_fast(repo_root: &Path) -> CoreResult<bool> {
+    let dirs = resolve_git_dirs(repo_root)?;
+    if crate::conflicts::is_reftable_repo(&dirs.git_dir) {
+        return Ok(true);
+    }
+    if dirs.common_dir.join("refs").join("stash").is_file() {
+        return Ok(true);
+    }
+    let packed = dirs.common_dir.join("packed-refs");
+    if packed.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&packed)
+        && raw.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.starts_with('#')
+                && !trimmed.starts_with('^')
+                && trimmed.split_whitespace().nth(1) == Some("refs/stash")
+        })
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+/// Lists all Git stash entries with OID, base parent OID, reference (`stash@{N}`), timestamp, and subject.
+/// Uses a zero-subprocess fast path when `refs/stash` does not exist on classic ref storage.
 pub fn list_stashes_detailed(repo_root: &Path) -> CoreResult<Vec<DetailedStashEntry>> {
+    if !has_any_stash_fast(repo_root)? {
+        return Ok(Vec::new());
+    }
     let out = GitCommand::in_repo(repo_root)
-        .args(["stash", "list", "--format=%gd%x00%H%x00%at%x00%gs"])
+        .args(["stash", "list", "--format=%gd%x00%H%x00%P%x00%at%x00%gs"])
         .run_stdout_string()?;
 
     let mut items = Vec::new();
@@ -100,9 +151,11 @@ pub fn list_stashes_detailed(repo_root: &Path) -> CoreResult<Vec<DetailedStashEn
         if line.trim().is_empty() {
             continue;
         }
-        let mut parts = line.splitn(4, '\0');
+        let mut parts = line.splitn(5, '\0');
         let reference = parts.next().unwrap_or("").trim().to_string();
         let oid = parts.next().unwrap_or("").trim().to_string();
+        let parents = parts.next().unwrap_or("").trim();
+        let base_oid = parents.split_whitespace().next().unwrap_or("").to_string();
         let timestamp = parts
             .next()
             .and_then(|s| s.trim().parse::<i64>().ok())
@@ -116,6 +169,7 @@ pub fn list_stashes_detailed(repo_root: &Path) -> CoreResult<Vec<DetailedStashEn
             index,
             reference,
             oid,
+            base_oid,
             short_oid,
             message,
             timestamp,
@@ -226,38 +280,276 @@ pub fn load_stash_layer_file_diff(
     Ok(parse_unified_diff(file_path, raw_diff.as_bytes(), *opts))
 }
 
-/// Applies a stash entry (`git stash apply --index` with fallback to `git stash apply`).
-pub fn apply_stash(repo_root: &Path, stash_ref: &str) -> CoreResult<()> {
-    let with_index = GitCommand::in_repo(repo_root)
-        .args(["stash", "apply", "--index", stash_ref])
-        .output()?;
-    if with_index.success() {
-        return Ok(());
+fn is_hex_oid(s: &str) -> bool {
+    (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_stash_oid(
+    worktree_root: &Path,
+    git_dir: &Path,
+    stash_ref_or_oid: &str,
+) -> CoreResult<String> {
+    let trimmed = stash_ref_or_oid.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::invalid_input("stash reference cannot be empty"));
     }
-    GitCommand::in_repo(repo_root)
-        .args(["stash", "apply", stash_ref])
+    let out = GitCommand::in_repo(worktree_root)
+        .anchored_git_dir(git_dir)
+        .read_only()
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{trimmed}^{{commit}}"),
+        ])
+        .run_checked()?;
+    Ok(out.stdout_lossy().trim().to_string())
+}
+
+/// Checks for local working-tree obstructions (existing untracked/ignored files or directory/file
+/// collisions) before applying or popping a stash.
+pub fn check_stash_obstructions(
+    repo_root: &Path,
+    stash_ref_or_oid: &str,
+) -> CoreResult<Vec<StashObstruction>> {
+    let dirs = resolve_git_dirs(repo_root)?;
+    let oid = resolve_stash_oid(&dirs.worktree_root, &dirs.git_dir, stash_ref_or_oid)?;
+    let mut obstructions = Vec::new();
+    let mut candidate_paths = Vec::<(String, bool)>::new();
+
+    // 1) Untracked files saved in the 3rd parent (`<oid>^3`)
+    if let Ok(out) = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only()
+        .args(["ls-tree", "-r", "-z", "--name-only", &format!("{oid}^3")])
+        .output()
+        && out.success()
+    {
+        for slice in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            candidate_paths.push((String::from_utf8_lossy(slice).into_owned(), true));
+        }
+    }
+
+    // 2) Newly added tracked files (`<oid>^1..<oid>`)
+    if let Ok(out) = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only()
+        .args([
+            "diff",
+            "--name-only",
+            "--diff-filter=A",
+            "-z",
+            &format!("{oid}^1"),
+            &oid,
+        ])
+        .output()
+        && out.success()
+    {
+        for slice in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+            candidate_paths.push((String::from_utf8_lossy(slice).into_owned(), false));
+        }
+    }
+
+    for (rel, from_untracked_layer) in candidate_paths {
+        let abs = dirs.worktree_root.join(&rel);
+        // Directory/File collision: incoming file path is currently a directory on disk
+        if abs.is_dir() {
+            obstructions.push(StashObstruction {
+                path: rel,
+                reason: "directory exists at incoming file path (D/F collision)".to_string(),
+            });
+            continue;
+        }
+        // Directory/File collision: an ancestor component of incoming path is an existing regular file
+        let mut parent_cursor = Path::new(&rel).parent();
+        let mut hit_parent_file = false;
+        while let Some(parent) = parent_cursor {
+            if parent.as_os_str().is_empty() {
+                break;
+            }
+            if dirs.worktree_root.join(parent).is_file() {
+                obstructions.push(StashObstruction {
+                    path: rel.clone(),
+                    reason: format!(
+                        "file `{}` blocks directory creation for incoming path (D/F collision)",
+                        parent.display()
+                    ),
+                });
+                hit_parent_file = true;
+                break;
+            }
+            parent_cursor = parent.parent();
+        }
+        if hit_parent_file {
+            continue;
+        }
+
+        // Existing local untracked or ignored file would be clobbered
+        if abs.is_file() {
+            let tracked = GitCommand::in_repo(&dirs.worktree_root)
+                .anchored_git_dir(&dirs.git_dir)
+                .read_only()
+                .args(["ls-files", "--error-unmatch", "--", &rel])
+                .output()
+                .is_ok_and(|o| o.success());
+            if !tracked {
+                let ignored = GitCommand::in_repo(&dirs.worktree_root)
+                    .anchored_git_dir(&dirs.git_dir)
+                    .read_only()
+                    .args(["check-ignore", "-q", "--", &rel])
+                    .output()
+                    .is_ok_and(|o| o.success());
+                let kind = if ignored { "ignored" } else { "untracked" };
+                let layer_tag = if from_untracked_layer {
+                    "untracked stash layer"
+                } else {
+                    "added file in stash"
+                };
+                obstructions.push(StashObstruction {
+                    path: rel,
+                    reason: format!("existing local {kind} file conflicts with {layer_tag}"),
+                });
+            }
+        }
+    }
+
+    Ok(obstructions)
+}
+
+fn find_stash_reflog_for_oid(
+    worktree_root: &Path,
+    git_dir: &Path,
+    target_oid: &str,
+) -> CoreResult<String> {
+    let out = GitCommand::in_repo(worktree_root)
+        .anchored_git_dir(git_dir)
+        .read_only()
+        .args(["stash", "list", "--format=%gd%x00%H"])
+        .run_stdout_string()?;
+    for line in out.lines() {
+        let mut parts = line.splitn(2, '\0');
+        let gd = parts.next().unwrap_or("").trim();
+        let oid = parts.next().unwrap_or("").trim();
+        if !gd.is_empty() && (oid == target_oid || oid.starts_with(target_oid)) {
+            return Ok(gd.to_string());
+        }
+    }
+    Err(CoreError::invalid_input(format!(
+        "stash commit `{target_oid}` was not found in refs/stash (it may have been dropped or shifted)"
+    )))
+}
+
+/// Applies a stash entry pinned by OID with an explicit `restore_index` (`--index`) toggle.
+/// Performs an obstruction pre-check and NEVER silently retries without `--index` on failure.
+pub fn apply_stash_with_options(
+    repo_root: &Path,
+    stash_ref_or_oid: &str,
+    restore_index: bool,
+) -> CoreResult<()> {
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let oid = resolve_stash_oid(&dirs.worktree_root, &dirs.git_dir, stash_ref_or_oid)?;
+    let obstructions = check_stash_obstructions(&dirs.worktree_root, &oid)?;
+    if !obstructions.is_empty() {
+        let detail = obstructions
+            .iter()
+            .take(5)
+            .map(|o| format!("`{}` ({})", o.path, o.reason))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(CoreError::invalid_input(format!(
+            "cannot apply stash due to local working-tree obstruction(s): {detail}"
+        )));
+    }
+
+    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .args(["stash", "apply"]);
+    if restore_index {
+        cmd = cmd.arg("--index");
+    }
+    cmd.arg(&oid).run_checked()?;
+    Ok(())
+}
+
+/// Applies a stash entry (defaults to `restore_index = false`; use [`apply_stash_with_options`]
+/// when the user explicitly requests `--index`).
+pub fn apply_stash(repo_root: &Path, stash_ref_or_oid: &str) -> CoreResult<()> {
+    apply_stash_with_options(repo_root, stash_ref_or_oid, false)
+}
+
+/// Applies a stash entry pinned by OID with explicit `restore_index` (`--index`) and drops ONLY
+/// the verified matching reflog entry upon clean success (never drops on conflict/failure and
+/// never blindly retries without `--index`).
+pub fn pop_stash_with_options(
+    repo_root: &Path,
+    stash_ref_or_oid: &str,
+    restore_index: bool,
+) -> CoreResult<()> {
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let oid = resolve_stash_oid(&dirs.worktree_root, &dirs.git_dir, stash_ref_or_oid)?;
+    let obstructions = check_stash_obstructions(&dirs.worktree_root, &oid)?;
+    if !obstructions.is_empty() {
+        let detail = obstructions
+            .iter()
+            .take(5)
+            .map(|o| format!("`{}` ({})", o.path, o.reason))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(CoreError::invalid_input(format!(
+            "cannot pop stash due to local working-tree obstruction(s): {detail}"
+        )));
+    }
+
+    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .args(["stash", "apply"]);
+    if restore_index {
+        cmd = cmd.arg("--index");
+    }
+    cmd.arg(&oid).run_checked()?;
+
+    let reflog_ref = find_stash_reflog_for_oid(&dirs.worktree_root, &dirs.git_dir, &oid)?;
+    GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .args(["stash", "drop", &reflog_ref])
         .run_checked()?;
     Ok(())
 }
 
-/// Pops a stash entry (`git stash pop --index` with fallback to `git stash pop`).
-pub fn pop_stash(repo_root: &Path, stash_ref: &str) -> CoreResult<()> {
-    let with_index = GitCommand::in_repo(repo_root)
-        .args(["stash", "pop", "--index", stash_ref])
-        .output()?;
-    if with_index.success() {
-        return Ok(());
-    }
-    GitCommand::in_repo(repo_root)
-        .args(["stash", "pop", stash_ref])
-        .run_checked()?;
-    Ok(())
+/// Pops a stash entry (defaults to `restore_index = false`; use [`pop_stash_with_options`]
+/// when the user explicitly requests `--index`).
+pub fn pop_stash(repo_root: &Path, stash_ref_or_oid: &str) -> CoreResult<()> {
+    pop_stash_with_options(repo_root, stash_ref_or_oid, false)
 }
 
-/// Drops a stash entry permanently (`git stash drop`).
-pub fn drop_stash(repo_root: &Path, stash_ref: &str) -> CoreResult<()> {
-    GitCommand::in_repo(repo_root)
-        .args(["stash", "drop", stash_ref])
+/// Drops a stash entry permanently by verifying its commit OID against the current reflog under
+/// the repository write lock (preventing positional `stash@{N}` index-shift accidents).
+pub fn drop_stash(repo_root: &Path, stash_ref_or_oid: &str) -> CoreResult<()> {
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let reflog_ref = if is_hex_oid(stash_ref_or_oid.trim()) {
+        find_stash_reflog_for_oid(&dirs.worktree_root, &dirs.git_dir, stash_ref_or_oid.trim())?
+    } else {
+        let oid = resolve_stash_oid(&dirs.worktree_root, &dirs.git_dir, stash_ref_or_oid)?;
+        find_stash_reflog_for_oid(&dirs.worktree_root, &dirs.git_dir, &oid)?
+    };
+    GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .args(["stash", "drop", &reflog_ref])
         .run_checked()?;
     Ok(())
 }
@@ -270,10 +562,19 @@ pub fn branch_from_stash(
     new_branch_name: &str,
 ) -> CoreResult<()> {
     let branch = new_branch_name.trim();
-    if branch.is_empty() {
-        return Err(CoreError::invalid_input("branch name cannot be empty"));
+    if branch.is_empty() || branch.starts_with('-') {
+        return Err(CoreError::invalid_input(
+            "branch name cannot be empty or start with '-'",
+        ));
     }
-    GitCommand::in_repo(repo_root)
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
         .args(["stash", "branch", branch, stash_ref])
         .run_checked()?;
     Ok(())
@@ -304,14 +605,27 @@ pub fn shelve_selected_files(
         ));
     }
 
-    let status = read_working_tree_status(repo_root)?;
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    // Validate all requested paths upfront before creating the shelf directory.
+    for rel_path in paths {
+        let _ = validate_worktree_relative_path(rel_path)?;
+    }
+
+    let status = read_working_tree_status(&dirs.worktree_root)?;
     let status_map: std::collections::HashMap<&str, FileStatusKind> = status
         .entries
         .iter()
         .map(|e| (e.path.as_str(), e.primary_status()))
         .collect();
 
-    let branch = GitCommand::in_repo(repo_root)
+    let branch = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only()
         .args(["symbolic-ref", "--short", "HEAD"])
         .run_stdout_string()
         .map_or_else(|_| "HEAD".to_string(), |s| s.trim().to_string());
@@ -324,7 +638,7 @@ pub fn shelve_selected_files(
         .map_or(0, |d| d.subsec_nanos());
     let id = format!("shelf-{now}-{nanos:09}");
 
-    let shelf_dir = shelf_root_dir(repo_root)?.join(&id);
+    let shelf_dir = dirs.common_dir.join("gitrust-shelf").join(&id);
     let patches_dir = shelf_dir.join("patches");
     let untracked_dir = shelf_dir.join("untracked");
     std::fs::create_dir_all(&patches_dir)
@@ -337,14 +651,15 @@ pub fn shelve_selected_files(
     let mut file_records = Vec::new();
 
     for (idx, rel_path) in paths.iter().enumerate() {
+        let clean_rel = validate_worktree_relative_path(rel_path)?;
         let kind = status_map
             .get(rel_path.as_str())
             .copied()
             .unwrap_or(FileStatusKind::Modified);
         let is_untracked = kind == FileStatusKind::Untracked;
         if is_untracked {
-            let src = repo_root.join(rel_path);
-            let dst = untracked_dir.join(rel_path);
+            let src = resolve_nofollow_leaf(&dirs.worktree_root, rel_path)?;
+            let dst = untracked_dir.join(&clean_rel);
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| CoreError::io("creating untracked shelf parent dir", e))?;
@@ -355,7 +670,9 @@ pub fn shelve_selected_files(
             }
             untracked_paths.push(rel_path.clone());
         } else {
-            let patch = GitCommand::in_repo(repo_root)
+            let patch = GitCommand::in_repo(&dirs.worktree_root)
+                .anchored_git_dir(&dirs.git_dir)
+                .read_only()
                 .args(["diff", "--binary", "HEAD", "--", rel_path])
                 .run_stdout_string()?;
             std::fs::write(patches_dir.join(format!("{idx}.patch")), &patch)
@@ -370,7 +687,10 @@ pub fn shelve_selected_files(
     }
 
     if !tracked_paths.is_empty() {
-        let mut cmd = GitCommand::in_repo(repo_root).args(["diff", "--binary", "HEAD", "--"]);
+        let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+            .anchored_git_dir(&dirs.git_dir)
+            .read_only()
+            .args(["diff", "--binary", "HEAD", "--"]);
         for p in &tracked_paths {
             cmd = cmd.arg(p);
         }
@@ -400,14 +720,24 @@ pub fn shelve_selected_files(
 
     if revert_working_tree {
         if !tracked_paths.is_empty() {
-            let mut cmd = GitCommand::in_repo(repo_root).args(["checkout", "HEAD", "--"]);
+            let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+                .anchored_git_dir(&dirs.git_dir)
+                .args(["checkout", "HEAD", "--"]);
             for p in &tracked_paths {
                 cmd = cmd.arg(p);
             }
-            let _ = cmd.output();
+            cmd.run_checked()?;
         }
         for p in &untracked_paths {
-            let _ = std::fs::remove_file(repo_root.join(p));
+            let target = resolve_nofollow_leaf(&dirs.worktree_root, p)?;
+            if let Err(err) = std::fs::remove_file(&target)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(CoreError::io(
+                    format!("removing shelved untracked file `{p}`"),
+                    err,
+                ));
+            }
         }
     }
 
@@ -450,7 +780,8 @@ pub fn load_shelf_file_diff(
     file_path: &str,
     opts: &DiffOptions,
 ) -> CoreResult<ComputedDiff> {
-    let shelf_dir = shelf_root_dir(repo_root)?.join(shelf_id);
+    let safe_id = validate_safe_single_segment(shelf_id, "shelf_id")?;
+    let shelf_dir = shelf_root_dir(repo_root)?.join(safe_id);
     let meta_raw = std::fs::read_to_string(shelf_dir.join("meta.json"))
         .map_err(|e| CoreError::io("reading shelf meta.json", e))?;
     let entry: ShelfEntry = serde_json::from_str(&meta_raw)
@@ -463,12 +794,13 @@ pub fn load_shelf_file_diff(
         .find(|(_, f)| f.path == file_path)
     else {
         return Err(CoreError::invalid_input(format!(
-            "file '{file_path}' not found in shelf '{shelf_id}'"
+            "file '{file_path}' not found in shelf '{safe_id}'"
         )));
     };
 
     let raw_diff = if rec.is_untracked {
-        let stored = shelf_dir.join("untracked").join(&rec.path);
+        let clean_rel = validate_worktree_relative_path(&rec.path)?;
+        let stored = shelf_dir.join("untracked").join(&clean_rel);
         let content = std::fs::read_to_string(&stored)
             .map_err(|e| CoreError::io("reading shelved untracked file", e))?;
         synthesize_added_file_diff(&rec.path, &content)
@@ -484,23 +816,39 @@ pub fn load_shelf_file_diff(
 /// Restores a Patch Shelf bundle back into the working tree (`git apply --3way` for tracked
 /// patches + copying untracked files back). Removes the shelf when `keep_shelf` is `false`.
 pub fn restore_shelf(repo_root: &Path, shelf_id: &str, keep_shelf: bool) -> CoreResult<()> {
-    let shelf_dir = shelf_root_dir(repo_root)?.join(shelf_id);
+    let safe_id = validate_safe_single_segment(shelf_id, "shelf_id")?;
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let shelf_dir = dirs.common_dir.join("gitrust-shelf").join(safe_id);
     let meta_raw = std::fs::read_to_string(shelf_dir.join("meta.json"))
         .map_err(|e| CoreError::io("reading shelf meta.json", e))?;
     let entry: ShelfEntry = serde_json::from_str(&meta_raw)
         .map_err(|e| CoreError::persistence("parsing shelf meta.json", e.to_string()))?;
+
+    // Validate all untracked target paths upfront before mutating the worktree.
+    for rec in &entry.files {
+        if rec.is_untracked {
+            let _ = resolve_nofollow_leaf(&dirs.worktree_root, &rec.path)?;
+        }
+    }
 
     let combined_patch = shelf_dir.join("combined.patch");
     if combined_patch.is_file() {
         let meta = std::fs::metadata(&combined_patch)
             .map_err(|e| CoreError::io("stat combined shelf patch", e))?;
         if meta.len() > 0 {
-            let three_way = GitCommand::in_repo(repo_root)
+            let three_way = GitCommand::in_repo(&dirs.worktree_root)
+                .anchored_git_dir(&dirs.git_dir)
                 .args(["apply", "--3way"])
                 .arg(&combined_patch)
                 .output()?;
             if !three_way.success() {
-                GitCommand::in_repo(repo_root)
+                GitCommand::in_repo(&dirs.worktree_root)
+                    .anchored_git_dir(&dirs.git_dir)
                     .args(["apply"])
                     .arg(&combined_patch)
                     .run_checked()?;
@@ -510,8 +858,9 @@ pub fn restore_shelf(repo_root: &Path, shelf_id: &str, keep_shelf: bool) -> Core
 
     for rec in &entry.files {
         if rec.is_untracked {
-            let src = shelf_dir.join("untracked").join(&rec.path);
-            let dst = repo_root.join(&rec.path);
+            let clean_rel = validate_worktree_relative_path(&rec.path)?;
+            let src = shelf_dir.join("untracked").join(&clean_rel);
+            let dst = resolve_nofollow_leaf(&dirs.worktree_root, &rec.path)?;
             if src.is_file() {
                 if let Some(parent) = dst.parent() {
                     std::fs::create_dir_all(parent)
@@ -523,15 +872,114 @@ pub fn restore_shelf(repo_root: &Path, shelf_id: &str, keep_shelf: bool) -> Core
         }
     }
 
-    if !keep_shelf {
-        delete_shelf(repo_root, shelf_id)?;
+    if !keep_shelf && shelf_dir.exists() {
+        std::fs::remove_dir_all(&shelf_dir)
+            .map_err(|e| CoreError::io("deleting shelf directory", e))?;
     }
     Ok(())
 }
 
+/// Selectively restores only `selected_paths` from a Patch Shelf bundle into the working tree.
+/// Automatically keeps the shelf intact when a partial subset of files is restored.
+pub fn restore_shelf_files(
+    repo_root: &Path,
+    shelf_id: &str,
+    selected_paths: &[String],
+    keep_shelf: bool,
+) -> CoreResult<usize> {
+    if selected_paths.is_empty() {
+        return Err(CoreError::invalid_input(
+            "select at least one file to unshelve",
+        ));
+    }
+    let safe_id = validate_safe_single_segment(shelf_id, "shelf_id")?;
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let shelf_dir = dirs.common_dir.join("gitrust-shelf").join(safe_id);
+    let meta_raw = std::fs::read_to_string(shelf_dir.join("meta.json"))
+        .map_err(|e| CoreError::io("reading shelf meta.json", e))?;
+    let entry: ShelfEntry = serde_json::from_str(&meta_raw)
+        .map_err(|e| CoreError::persistence("parsing shelf meta.json", e.to_string()))?;
+
+    let wanted: std::collections::BTreeSet<&str> =
+        selected_paths.iter().map(String::as_str).collect();
+    let matched: Vec<(usize, &ShelfFileRecord)> = entry
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(_, rec)| wanted.contains(rec.path.as_str()))
+        .collect();
+    if matched.is_empty() {
+        return Err(CoreError::invalid_input(
+            "none of the selected paths exist in this shelf",
+        ));
+    }
+
+    // Validate all untracked destinations upfront before mutating disk.
+    for (_, rec) in &matched {
+        if rec.is_untracked {
+            let _ = resolve_nofollow_leaf(&dirs.worktree_root, &rec.path)?;
+        }
+    }
+
+    let mut restored_count = 0usize;
+    for (idx, rec) in &matched {
+        if rec.is_untracked {
+            let clean_rel = validate_worktree_relative_path(&rec.path)?;
+            let src = shelf_dir.join("untracked").join(&clean_rel);
+            let dst = resolve_nofollow_leaf(&dirs.worktree_root, &rec.path)?;
+            if src.is_file() {
+                if let Some(parent) = dst.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| CoreError::io("creating parent dir for restored file", e))?;
+                }
+                std::fs::copy(&src, &dst)
+                    .map_err(|e| CoreError::io("restoring shelved untracked file", e))?;
+                restored_count += 1;
+            }
+        } else {
+            let patch_path = shelf_dir.join("patches").join(format!("{idx}.patch"));
+            if patch_path.is_file() && std::fs::metadata(&patch_path).is_ok_and(|m| m.len() > 0) {
+                let three_way = GitCommand::in_repo(&dirs.worktree_root)
+                    .anchored_git_dir(&dirs.git_dir)
+                    .args(["apply", "--3way"])
+                    .arg(&patch_path)
+                    .output()?;
+                if !three_way.success() {
+                    GitCommand::in_repo(&dirs.worktree_root)
+                        .anchored_git_dir(&dirs.git_dir)
+                        .args(["apply"])
+                        .arg(&patch_path)
+                        .run_checked()?;
+                }
+                restored_count += 1;
+            }
+        }
+    }
+
+    let is_partial = matched.len() < entry.files.len();
+    if !keep_shelf && !is_partial && shelf_dir.exists() {
+        std::fs::remove_dir_all(&shelf_dir)
+            .map_err(|e| CoreError::io("deleting shelf directory", e))?;
+    }
+
+    Ok(restored_count)
+}
+
 /// Permanently deletes an independent Patch Shelf bundle.
 pub fn delete_shelf(repo_root: &Path, shelf_id: &str) -> CoreResult<()> {
-    let shelf_dir = shelf_root_dir(repo_root)?.join(shelf_id);
+    let safe_id = validate_safe_single_segment(shelf_id, "shelf_id")?;
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let shelf_dir = dirs.common_dir.join("gitrust-shelf").join(safe_id);
     if shelf_dir.exists() {
         std::fs::remove_dir_all(&shelf_dir)
             .map_err(|e| CoreError::io("deleting shelf directory", e))?;
@@ -590,12 +1038,128 @@ fn synthesize_added_file_diff(path: &str, content: &str) -> String {
 }
 
 const fn status_code(kind: FileStatusKind) -> &'static str {
-    match kind {
-        FileStatusKind::Added => "A",
-        FileStatusKind::Deleted => "D",
-        FileStatusKind::Renamed => "R",
-        FileStatusKind::Untracked => "U",
-        FileStatusKind::Conflicted => "!",
-        FileStatusKind::Modified => "M",
+    kind.badge()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        GitCommand::in_repo(dir)
+            .args(args.iter().copied())
+            .run_checked()
+            .expect("git command should succeed")
+            .stdout_lossy()
+            .trim()
+            .to_string()
+    }
+
+    fn mk_repo(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("gitrust_p19_{tag}_{}_{nanos}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-b", "main"]);
+        git(&dir, &["config", "user.name", "Tester"]);
+        git(&dir, &["config", "user.email", "tester@example.com"]);
+        git(&dir, &["config", "core.autocrlf", "false"]);
+        fs::write(dir.join("a.txt"), "a1\n").unwrap();
+        fs::write(dir.join("b.txt"), "b1\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-m", "init"]);
+        dir
+    }
+
+    #[test]
+    fn fast_empty_probe_oid_pinning_obstructions_and_selective_unshelve_work() {
+        let root = mk_repo("hardening");
+        let base_head = git(&root, &["rev-parse", "HEAD"]);
+
+        // 1. Zero-subprocess empty stash probe
+        assert!(!has_any_stash_fast(&root).unwrap());
+        assert!(list_stashes_detailed(&root).unwrap().is_empty());
+
+        // 2. Save stash #1 (including an untracked file) and stash #2
+        fs::write(root.join("a.txt"), "a1\na_stash1\n").unwrap();
+        fs::write(root.join("new_untracked.txt"), "untracked_from_stash1\n").unwrap();
+        save_stash(&root, Some("first stash"), true, false).unwrap();
+        assert!(has_any_stash_fast(&root).unwrap());
+
+        let list1 = list_stashes_detailed(&root).unwrap();
+        assert_eq!(list1.len(), 1);
+        assert_eq!(list1[0].base_oid, base_head);
+        let stash1_oid = list1[0].oid.clone();
+
+        // Push stash #2 so stash #1 shifts from stash@{0} -> stash@{1}
+        fs::write(root.join("b.txt"), "b1\nb_stash2\n").unwrap();
+        save_stash(&root, Some("second stash"), false, false).unwrap();
+        let list2 = list_stashes_detailed(&root).unwrap();
+        assert_eq!(list2.len(), 2);
+        assert_eq!(list2[1].oid, stash1_oid);
+
+        // 3. Obstruction pre-check catches local untracked file blocking stash1 apply
+        fs::write(root.join("new_untracked.txt"), "local blocker\n").unwrap();
+        let obstructions = check_stash_obstructions(&root, &stash1_oid).unwrap();
+        assert!(
+            obstructions.iter().any(|o| o.path == "new_untracked.txt"),
+            "expected obstruction on new_untracked.txt, got {obstructions:?}"
+        );
+        assert!(
+            apply_stash_with_options(&root, &stash1_oid, false).is_err(),
+            "apply must refuse when obstructed"
+        );
+        fs::remove_file(root.join("new_untracked.txt")).unwrap();
+
+        // 4. OID-pinned drop deletes stash #1 specifically (leaving stash #2 intact!)
+        drop_stash(&root, &stash1_oid).unwrap();
+        let list_after_drop = list_stashes_detailed(&root).unwrap();
+        assert_eq!(list_after_drop.len(), 1);
+        assert!(list_after_drop[0].message.contains("second stash"));
+
+        // 5. Selective per-file unshelve keeps shelf intact when partial subset restored
+        fs::write(root.join("a.txt"), "a1\nshelved_a\n").unwrap();
+        fs::write(root.join("b.txt"), "b1\nshelved_b\n").unwrap();
+        let shelf = shelve_selected_files(
+            &root,
+            "two files",
+            &["a.txt".to_string(), "b.txt".to_string()],
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "a1\n");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "b1\n");
+
+        // Restore ONLY a.txt with keep_shelf = false -> shelf MUST stay because b.txt wasn't restored!
+        let count = restore_shelf_files(&root, &shelf.id, &["a.txt".to_string()], false).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(
+            fs::read_to_string(root.join("a.txt")).unwrap(),
+            "a1\nshelved_a\n"
+        );
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "b1\n");
+        assert_eq!(
+            list_shelves(&root).unwrap().len(),
+            1,
+            "partial unshelve must keep shelf entry"
+        );
+
+        // Restoring both files with keep_shelf = false removes the shelf cleanly.
+        git(&root, &["checkout", "HEAD", "--", "a.txt"]);
+        let count_all = restore_shelf_files(
+            &root,
+            &shelf.id,
+            &["a.txt".to_string(), "b.txt".to_string()],
+            false,
+        )
+        .unwrap();
+        assert_eq!(count_all, 2);
+        assert!(list_shelves(&root).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

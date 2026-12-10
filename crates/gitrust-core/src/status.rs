@@ -7,7 +7,10 @@ use std::path::Path;
 
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
-use crate::platform::strip_verbatim_prefix;
+use crate::platform::{
+    contains_nested_git, is_reparse_or_symlink_dir, resolve_nofollow_leaf,
+    resolve_path_no_symlink_ancestors, strip_verbatim_prefix, validate_worktree_relative_path,
+};
 use crate::runtime::repo_write_lock;
 use crate::worktree::{SyncCounts, resolve_git_dirs};
 
@@ -18,6 +21,8 @@ pub enum FileStatusKind {
     Added,
     Deleted,
     Renamed,
+    Copied,
+    TypeChanged,
     Untracked,
     Conflicted,
 }
@@ -29,6 +34,8 @@ impl FileStatusKind {
             Self::Added => "A",
             Self::Deleted => "D",
             Self::Renamed => "R",
+            Self::Copied => "C",
+            Self::TypeChanged => "T",
             Self::Untracked => "U",
             Self::Conflicted => "!",
         }
@@ -384,10 +391,12 @@ fn parse_xy(xy: &str) -> (Option<FileStatusKind>, Option<FileStatusKind>) {
 
 const fn map_porcelain_code(ch: char) -> Option<FileStatusKind> {
     match ch {
-        'M' | 'T' => Some(FileStatusKind::Modified),
+        'M' => Some(FileStatusKind::Modified),
+        'T' => Some(FileStatusKind::TypeChanged),
         'A' => Some(FileStatusKind::Added),
         'D' => Some(FileStatusKind::Deleted),
-        'R' | 'C' => Some(FileStatusKind::Renamed),
+        'R' => Some(FileStatusKind::Renamed),
+        'C' => Some(FileStatusKind::Copied),
         'U' => Some(FileStatusKind::Conflicted),
         _ => None,
     }
@@ -469,6 +478,90 @@ where
     }
 
     root.build("").0
+}
+
+/// Compacts single-child directory chains (`a` -> `b` -> `c`) into combined nodes (`a/b/c`).
+pub fn compact_status_tree(nodes: Vec<StatusTreeNode>) -> Vec<StatusTreeNode> {
+    nodes
+        .into_iter()
+        .map(|node| match node {
+            StatusTreeNode::File { .. } => node,
+            StatusTreeNode::Directory {
+                mut name,
+                mut full_path,
+                mut check_state,
+                mut children,
+            } => {
+                children = compact_status_tree(children);
+                while children.len() == 1 {
+                    if let Some(StatusTreeNode::Directory {
+                        name: child_name,
+                        full_path: child_full,
+                        check_state: child_state,
+                        children: grand_children,
+                    }) = children.first().cloned()
+                    {
+                        name = format!("{name}/{child_name}");
+                        full_path = child_full;
+                        check_state = child_state;
+                        children = grand_children;
+                    } else {
+                        break;
+                    }
+                }
+                StatusTreeNode::Directory {
+                    name,
+                    full_path,
+                    check_state,
+                    children,
+                }
+            }
+        })
+        .collect()
+}
+
+/// Builds a compacted hierarchical status tree over a filtered subset of `(original_index, &StatusEntry)`
+/// pairs (used for Classic mode separate Staged / Unstaged sections while preserving original indices).
+pub fn build_filtered_compacted_status_tree<F>(
+    indexed_entries: &[(usize, &StatusEntry)],
+    file_check_state: F,
+) -> Vec<StatusTreeNode>
+where
+    F: Fn(&StatusEntry) -> TriCheckState,
+{
+    fn remap_indices(
+        nodes: Vec<StatusTreeNode>,
+        map: &[(usize, &StatusEntry)],
+    ) -> Vec<StatusTreeNode> {
+        nodes
+            .into_iter()
+            .map(|n| match n {
+                StatusTreeNode::Directory {
+                    name,
+                    full_path,
+                    check_state,
+                    children,
+                } => StatusTreeNode::Directory {
+                    name,
+                    full_path,
+                    check_state,
+                    children: remap_indices(children, map),
+                },
+                StatusTreeNode::File {
+                    name,
+                    entry_index,
+                    check_state,
+                } => StatusTreeNode::File {
+                    name,
+                    entry_index: map.get(entry_index).map_or(entry_index, |(orig, _)| *orig),
+                    check_state,
+                },
+            })
+            .collect()
+    }
+    let subset: Vec<StatusEntry> = indexed_entries.iter().map(|(_, e)| (*e).clone()).collect();
+    let raw = build_status_tree(&subset, file_check_state);
+    compact_status_tree(remap_indices(raw, indexed_entries))
 }
 
 const fn record_state(
@@ -585,11 +678,36 @@ pub fn discard_paths(
 
     if remove_untracked {
         for rel in untracked_paths {
-            let full = dirs.worktree_root.join(&rel);
-            if full.is_dir() {
+            let full = resolve_path_no_symlink_ancestors(&dirs.worktree_root, &rel)?;
+            let Ok(meta) = std::fs::symlink_metadata(&full) else {
+                continue;
+            };
+            if is_reparse_or_symlink_dir(&full) {
+                // Unlink the directory symlink/junction itself without recursing into its target.
+                #[cfg(windows)]
+                {
+                    std::fs::remove_dir(&full).map_err(|e| {
+                        CoreError::io(format!("removing untracked symlink {rel}"), e)
+                    })?;
+                }
+                #[cfg(not(windows))]
+                {
+                    std::fs::remove_file(&full).map_err(|e| {
+                        CoreError::io(format!("removing untracked symlink {rel}"), e)
+                    })?;
+                }
+            } else if meta.file_type().is_symlink() {
+                std::fs::remove_file(&full)
+                    .map_err(|e| CoreError::io(format!("removing untracked symlink {rel}"), e))?;
+            } else if meta.is_dir() {
+                if contains_nested_git(&full) {
+                    return Err(CoreError::invalid_input(format!(
+                        "refusing to delete untracked directory `{rel}` because it contains a nested `.git` repository"
+                    )));
+                }
                 std::fs::remove_dir_all(&full)
                     .map_err(|e| CoreError::io(format!("removing untracked dir {rel}"), e))?;
-            } else if full.exists() {
+            } else if meta.is_file() {
                 std::fs::remove_file(&full)
                     .map_err(|e| CoreError::io(format!("removing untracked file {rel}"), e))?;
             }
@@ -613,9 +731,12 @@ pub fn add_to_gitignore(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     let normalized = relative_path.trim().replace('\\', "/");
-    if normalized.is_empty() {
-        return Err(CoreError::invalid_input("path for .gitignore is empty"));
+    if normalized.is_empty() || normalized.contains('\n') || normalized.contains('\r') {
+        return Err(CoreError::invalid_input(
+            "path for .gitignore is empty or contains newlines",
+        ));
     }
+    let _ = validate_worktree_relative_path(&normalized)?;
 
     let pattern = if by_extension {
         let ext = Path::new(&normalized)
@@ -625,12 +746,12 @@ pub fn add_to_gitignore(
             .ok_or_else(|| {
                 CoreError::invalid_input(format!("`{normalized}` has no file extension"))
             })?;
-        format!("*.{ext}")
+        format!("*.{}", escape_gitignore_glob_chars(ext))
     } else {
-        normalized
+        escape_gitignore_pattern(&normalized)
     };
 
-    let gitignore_path = dirs.worktree_root.join(".gitignore");
+    let gitignore_path = resolve_nofollow_leaf(&dirs.worktree_root, ".gitignore")?;
     let mut existing = if gitignore_path.is_file() {
         std::fs::read_to_string(&gitignore_path)
             .map_err(|e| CoreError::io("reading .gitignore", e))?
@@ -656,6 +777,34 @@ pub fn add_to_gitignore(
     std::fs::write(&gitignore_path, existing)
         .map_err(|e| CoreError::io("writing .gitignore", e))?;
     Ok(pattern)
+}
+
+fn escape_gitignore_glob_chars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn escape_gitignore_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    let mut chars = raw.chars().peekable();
+    if let Some(&first) = chars.peek()
+        && matches!(first, '#' | '!')
+    {
+        out.push('\\');
+    }
+    while let Some(ch) = chars.next() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']') || (ch == ' ' && chars.peek().is_none()) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 #[cfg(test)]

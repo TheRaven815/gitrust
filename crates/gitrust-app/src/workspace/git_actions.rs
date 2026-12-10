@@ -15,26 +15,27 @@ use std::time::Duration;
 
 #[cfg(feature = "gui")]
 use gpui::{
-    ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled,
-    Window, div, prelude::FluentBuilder, px,
+    ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
 #[cfg(feature = "gui")]
 use gitrust_core::{
-    AutoFetchInterval, AutoFetchScope, CancellationToken, CheckoutDirtyStrategy, CloneOptions,
-    CommitDraft, CommitRequest, DEFAULT_HISTORY_PAGE_SIZE, FocusRefreshDecision, GitCommand,
-    GitProgress, HistoryQuery, Locale, PullOutcome, PullStrategy, PushPlan, RepoFileWatcher,
-    StagingMode, SyntaxHighlightConfig, UnifiedSelection, active_locale, add_local_repo,
-    add_to_gitignore, audit_registered_repos, checkout_branch, clone_repository, create_branch,
-    create_commit, create_tag, delete_branch, delete_tag, discard_block, discard_hunk,
-    discard_paths, execute_push, fetch_remote, highlight_computed_diff, import_dropped_paths,
-    init_repository, list_branches_and_tags, load_commit_detail, load_commit_file_diff,
-    load_commit_history, load_working_diff,
+    AutoFetchInterval, AutoFetchScope, BlockApplyMode, CancellationToken, CheckoutDirtyStrategy,
+    CloneOptions, CommitDraft, CommitRequest, CommitScope, DEFAULT_HISTORY_PAGE_SIZE,
+    FocusRefreshDecision, GitCommand, GitProgress, HistoryQuery, Locale, PullOutcome, PullStrategy,
+    PushPlan, RepoFileWatcher, StagingMode, SyntaxHighlightConfig, UnifiedSelection, active_locale,
+    add_local_repo, add_to_gitignore, apply_working_tree_block, audit_registered_repos,
+    checkout_branch, clone_repository, configured_remotes, create_branch, create_commit,
+    create_tag, delete_branch, delete_remote_branch, delete_tag, discard_block, discard_hunk,
+    discard_paths, execute_push, fast_forward_branch_in_place, fetch_remote,
+    highlight_computed_diff, import_dropped_paths, init_repository, list_branches_and_tags,
+    load_commit_detail, load_commit_file_diff, load_commit_history, load_working_diff,
     platform::{open_in_external_editor, open_in_terminal, reveal_in_file_manager},
-    prepare_push_plan, pull_with_strategy, push_tag, read_working_tree_status,
-    recent_commit_messages, remove_registered_repo, rename_branch, repair_missing_repo,
-    stage_block, stage_hunk, stage_paths, undo_last_commit, unstage_block, unstage_hunk,
-    unstage_paths,
+    prepare_commit_preview, prepare_push_plan, pull_with_strategy, push_branch_in_place, push_tag,
+    read_working_tree_status, recent_commit_messages, remove_registered_repo, rename_branch,
+    repair_missing_repo, restore_working_tree_bytes, set_branch_upstream, stage_block, stage_hunk,
+    stage_paths, undo_last_commit, unstage_block, unstage_hunk, unstage_paths, update_index_hunks,
 };
 
 #[cfg(feature = "gui")]
@@ -177,13 +178,29 @@ impl CockpitWorkspace {
         self.refresh_pending = false;
         let generation = self.refresh_generation;
         let search_raw = self.history_search_input.read(cx).text().to_string();
+        let history_scope = self.history_scope.clone();
         let locale = active_locale();
-        let favs: BTreeSet<String> = self
-            .branches
-            .iter()
-            .filter(|b| b.favorite)
-            .map(|b| b.name.clone())
+        let persisted_favs: BTreeSet<String> = self
+            .active_repo()
+            .and_then(|r| {
+                self.prefs_store
+                    .snapshot()
+                    .favorite_refs
+                    .get(&r.path)
+                    .cloned()
+            })
+            .unwrap_or_default()
+            .into_iter()
             .collect();
+        let favs: BTreeSet<String> = if persisted_favs.is_empty() {
+            self.branches
+                .iter()
+                .filter(|b| b.favorite)
+                .map(|b| b.name.clone())
+                .collect()
+        } else {
+            persisted_favs
+        };
         let target_path = repo_path.clone();
         let target_path_extra = repo_path.clone();
 
@@ -195,9 +212,10 @@ impl CockpitWorkspace {
                 .spawn(async move {
                     let status = read_working_tree_status(&target_path);
                     let refs = list_branches_and_tags(&target_path);
-                    let recent = recent_commit_messages(&target_path, 8).unwrap_or_default();
+                    let recent = recent_commit_messages(&target_path, 15).unwrap_or_default();
 
                     let mut query = HistoryQuery::parse_search_bar(&search_raw);
+                    query.scope = history_scope;
                     query.limit = DEFAULT_HISTORY_PAGE_SIZE;
                     query.skip = 0;
                     let history = load_commit_history(&target_path, &query);
@@ -239,6 +257,7 @@ impl CockpitWorkspace {
                                 .map(ChangedFileEntry::from_status_entry)
                                 .collect();
                             ws.status_entries = status.entries;
+                            ws.active_head_oid = status.head_oid;
 
                             if let Some(repo) = ws.repos.get_mut(ws.active_repo_idx) {
                                 if let Some(b) = status.branch.clone() {
@@ -275,6 +294,9 @@ impl CockpitWorkspace {
                                     name: b.name,
                                     ahead: b.ahead,
                                     behind: b.behind,
+                                    upstream: b.upstream,
+                                    upstream_gone: b.upstream_gone,
+                                    worktree_path: b.worktree_path,
                                 });
                             }
                             for b in refs.remote_branches {
@@ -284,6 +306,9 @@ impl CockpitWorkspace {
                                     name: b.name,
                                     ahead: 0,
                                     behind: 0,
+                                    upstream: None,
+                                    upstream_gone: false,
+                                    worktree_path: None,
                                 });
                             }
                             for t in refs.tags {
@@ -293,6 +318,9 @@ impl CockpitWorkspace {
                                     name: t.name,
                                     ahead: 0,
                                     behind: 0,
+                                    upstream: None,
+                                    upstream_gone: false,
+                                    worktree_path: None,
                                 });
                             }
                             ws.branches = list;
@@ -322,8 +350,22 @@ impl CockpitWorkspace {
                                     .iter()
                                     .map(ChangedFileEntry::from_commit_file)
                                     .collect();
+                                first.parent_diffs = detail
+                                    .parent_diffs
+                                    .iter()
+                                    .map(|(p, files)| {
+                                        (
+                                            p.clone(),
+                                            files
+                                                .iter()
+                                                .map(ChangedFileEntry::from_commit_file)
+                                                .collect(),
+                                        )
+                                    })
+                                    .collect();
                             }
                             ws.commits = mapped;
+                            ws.commit_records = page.commits;
                             ws.log_list_state.selected_index =
                                 if ws.commits.is_empty() { None } else { Some(0) };
                             ws.history_has_more = page.has_more;
@@ -332,6 +374,7 @@ impl CockpitWorkspace {
                         Err(err) => {
                             first_error.get_or_insert(err);
                             ws.commits.clear();
+                            ws.commit_records.clear();
                             ws.log_list_state.selected_index = None;
                             ws.history_has_more = false;
                             ws.history_next_skip = 0;
@@ -498,75 +541,263 @@ impl CockpitWorkspace {
             .collect()
     }
 
-    /// Loads or appends a 200-commit page of history honoring the structured search bar query.
+    /// Runs a mutating repository operation on a background thread with `write_in_flight`
+    /// serialization so the GPUI main thread never blocks on Git CLI, hooks, or disk I/O.
+    pub(crate) fn spawn_repo_write<T, F, C>(
+        &mut self,
+        status_label: impl Into<String>,
+        work: F,
+        on_done: C,
+        cx: &mut Context<Self>,
+    ) where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+        C: FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    {
+        if self.write_in_flight {
+            let msg = if active_locale() == Locale::Tr {
+                "Başka bir Git yazma işlemi devam ediyor — lütfen tamamlanmasını bekleyin."
+            } else {
+                "Another Git write operation is already in progress — please wait."
+            };
+            self.status_bar
+                .update(cx, |bar, cx| bar.push_notice(NoticeLevel::Warning, msg, cx));
+            return;
+        }
+        self.write_in_flight = true;
+        let label = status_label.into();
+        if !label.is_empty() {
+            self.status_bar
+                .update(cx, |bar, cx| bar.push_notice(NoticeLevel::Info, label, cx));
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_executor().spawn(async move { work() }).await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.write_in_flight = false;
+                on_done(ws, result, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Opens the Smart Push confirmation dialog asynchronously by preparing `PushPlan` off the UI
+    /// thread (usable from both buttons and Commit & Push without requiring `&mut Window`).
+    pub(crate) fn open_smart_push_dialog(
+        &mut self,
+        up_to_commit: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.active_real_repo_path() else {
+            self.status_bar.update(cx, |bar, cx| {
+                bar.push_notice(
+                    NoticeLevel::Info,
+                    "Smart Push ready (add a local Git repo first)",
+                    cx,
+                );
+            });
+            return;
+        };
+        let up_to_for_bg = up_to_commit.clone();
+        cx.spawn(async move |this, cx| {
+            let plan_res = cx
+                .background_executor()
+                .spawn(async move { prepare_push_plan(&repo, up_to_for_bg.as_deref()) })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                match plan_res {
+                    Ok(plan) => {
+                        let needs_lease = plan.behind_remote > 0;
+                        ws.overlay = Some(ActiveOverlay::SmartPushDialog {
+                            plan,
+                            force_with_lease: needs_lease,
+                            up_to_commit,
+                        });
+                    }
+                    Err(err) => ws.report_core_error(&err, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Loads or appends a 200-commit page of history asynchronously on a background thread.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn reload_commit_history(&mut self, append: bool, cx: &mut Context<Self>) {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
         let search_raw = self.history_search_input.read(cx).text().to_string();
         let mut query = HistoryQuery::parse_search_bar(&search_raw);
+        query.scope = self.history_scope.clone();
         query.limit = DEFAULT_HISTORY_PAGE_SIZE;
         query.skip = if append { self.history_next_skip } else { 0 };
 
-        match load_commit_history(&repo_path, &query) {
-            Ok(page) => {
-                let locale = active_locale();
-                let mapped: Vec<CommitEntry> = page
-                    .commits
-                    .iter()
-                    .zip(page.graph_rows)
-                    .map(|(rec, graph)| CommitEntry::from_core(rec, graph, locale))
-                    .collect();
+        self.history_load_seq = self.history_load_seq.wrapping_add(1);
+        let seq = self.history_load_seq;
+        let repo_for_bg = repo_path.clone();
 
-                if append {
-                    self.commits.extend(mapped);
-                } else {
-                    self.commits = mapped;
-                    if self.commits.is_empty() {
-                        self.log_list_state.selected_index = None;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let page = load_commit_history(&repo_for_bg, &query)?;
+                    let first_detail = if append {
+                        None
                     } else {
-                        self.log_list_state.selected_index = Some(0);
-                        let first_sha = self.commits[0].sha.clone();
-                        self.load_commit_detail_into_slot(0, &first_sha);
-                    }
+                        page.commits
+                            .first()
+                            .and_then(|c| load_commit_detail(&repo_for_bg, &c.sha).ok())
+                    };
+                    Ok::<_, gitrust_core::CoreError>((page, first_detail))
+                })
+                .await;
+
+            let _ = this.update(cx, |ws, cx| {
+                if ws.history_load_seq != seq
+                    || ws.active_real_repo_path().as_deref() != Some(repo_path.as_path())
+                {
+                    return;
                 }
-                self.history_has_more = page.has_more;
-                self.history_next_skip = page.next_skip;
-            }
-            Err(_) if !append => {
-                self.commits.clear();
-                self.log_list_state.selected_index = None;
-                self.history_has_more = false;
-                self.history_next_skip = 0;
-            }
-            Err(_) => {}
-        }
-        cx.notify();
+                match res {
+                    Ok((page, first_detail)) => {
+                        let locale = active_locale();
+                        let mut mapped: Vec<CommitEntry> = page
+                            .commits
+                            .iter()
+                            .zip(page.graph_rows)
+                            .map(|(rec, graph)| CommitEntry::from_core(rec, graph, locale))
+                            .collect();
+
+                        if let Some(detail) = first_detail
+                            && let Some(first) = mapped.first_mut()
+                        {
+                            first.body = detail.body;
+                            first.containing_branches = detail.containing_branches;
+                            first.containing_tags = detail.containing_tags;
+                            first.changed_files = detail
+                                .changed_files
+                                .iter()
+                                .map(ChangedFileEntry::from_commit_file)
+                                .collect();
+                            first.parent_diffs = detail
+                                .parent_diffs
+                                .iter()
+                                .map(|(p, files)| {
+                                    (
+                                        p.clone(),
+                                        files
+                                            .iter()
+                                            .map(ChangedFileEntry::from_commit_file)
+                                            .collect(),
+                                    )
+                                })
+                                .collect();
+                        }
+
+                        if append {
+                            let existing_len = ws.commits.len();
+                            ws.commit_records.extend(page.commits);
+                            let full_graph = gitrust_core::compute_commit_graph(&ws.commit_records);
+                            // Rebind existing commits to their continuous graph rows across the page seam.
+                            for (commit, graph) in ws
+                                .commits
+                                .iter_mut()
+                                .zip(full_graph.iter().take(existing_len))
+                            {
+                                commit.lane = graph.lane;
+                                commit.graph = Some(graph.clone());
+                            }
+                            let appended: Vec<CommitEntry> = ws.commit_records[existing_len..]
+                                .iter()
+                                .zip(full_graph.into_iter().skip(existing_len))
+                                .map(|(rec, graph)| CommitEntry::from_core(rec, graph, locale))
+                                .collect();
+                            ws.commits.extend(appended);
+                        } else {
+                            ws.commit_records = page.commits;
+                            ws.commits = mapped;
+                            ws.log_list_state.selected_index =
+                                (!ws.commits.is_empty()).then_some(0);
+                        }
+                        ws.history_has_more = page.has_more;
+                        ws.history_next_skip = page.next_skip;
+                    }
+                    Err(_) if !append => {
+                        ws.commits.clear();
+                        ws.commit_records.clear();
+                        ws.log_list_state.selected_index = None;
+                        ws.history_has_more = false;
+                        ws.history_next_skip = 0;
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn select_commit_row(&mut self, idx: usize, sha: &str, cx: &mut Context<Self>) {
         self.log_list_state.select(idx, self.commits.len());
         self.selected_commit_file_idx = 0;
-        self.load_commit_detail_into_slot(idx, sha);
+        self.selected_commit_parent_idx = None;
+        self.load_commit_detail_into_slot(idx, sha, cx);
         cx.notify();
     }
 
-    fn load_commit_detail_into_slot(&mut self, idx: usize, sha: &str) {
+    fn load_commit_detail_into_slot(&mut self, idx: usize, sha: &str, cx: &mut Context<Self>) {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
-        if let Ok(detail) = load_commit_detail(&repo_path, sha)
-            && let Some(commit) = self.commits.get_mut(idx)
-        {
-            commit.body = detail.body;
-            commit.containing_branches = detail.containing_branches;
-            commit.containing_tags = detail.containing_tags;
-            commit.changed_files = detail
-                .changed_files
-                .iter()
-                .map(ChangedFileEntry::from_commit_file)
-                .collect();
-        }
+        self.commit_detail_seq = self.commit_detail_seq.wrapping_add(1);
+        let seq = self.commit_detail_seq;
+        let sha_owned = sha.to_string();
+        let repo_for_bg = repo_path.clone();
+
+        cx.spawn(async move |this, cx| {
+            let detail_opt = cx
+                .background_executor()
+                .spawn(async move { load_commit_detail(&repo_for_bg, &sha_owned).ok() })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.commit_detail_seq != seq
+                    || ws.active_real_repo_path().as_deref() != Some(repo_path.as_path())
+                {
+                    return;
+                }
+                if let Some(detail) = detail_opt
+                    && let Some(commit) = ws.commits.get_mut(idx)
+                    && commit.sha == detail.sha
+                {
+                    commit.body = detail.body;
+                    commit.containing_branches = detail.containing_branches;
+                    commit.containing_tags = detail.containing_tags;
+                    commit.changed_files = detail
+                        .changed_files
+                        .iter()
+                        .map(ChangedFileEntry::from_commit_file)
+                        .collect();
+                    commit.parent_diffs = detail
+                        .parent_diffs
+                        .iter()
+                        .map(|(p, files)| {
+                            (
+                                p.clone(),
+                                files
+                                    .iter()
+                                    .map(ChangedFileEntry::from_commit_file)
+                                    .collect(),
+                            )
+                        })
+                        .collect();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn open_commit_file_diff(
@@ -592,17 +823,86 @@ impl CockpitWorkspace {
     }
 
     pub(crate) fn select_working_change(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.select_working_change_side(idx, None, cx);
+    }
+
+    /// Selects a working-tree file and optionally forces viewing its Staged (`Some(true)`) or
+    /// Unstaged (`Some(false)`) diff side (clearing any previous multi-hunk selection).
+    pub(crate) fn select_working_change_side(
+        &mut self,
+        idx: usize,
+        staged_override: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
         self.selected_change_idx = idx;
+        self.selected_hunks.clear();
         self.center_tab = CenterTab::Changes;
         if let Some(file) = self.working_files.get(idx) {
-            self.viewing_staged_diff = file.staged && !file.unstaged;
+            self.viewing_staged_diff = match staged_override {
+                Some(true) if file.staged => true,
+                Some(false) if file.unstaged => false,
+                _ => file.staged && !file.unstaged,
+            };
         }
         self.reload_active_diff(false, cx);
+    }
+
+    pub(crate) fn apply_selected_hunks(&mut self, stage: bool, cx: &mut Context<Self>) {
+        if self.diff_options.ignore_whitespace {
+            self.status_bar.update(cx, |bar, cx| {
+                bar.push_notice(
+                    NoticeLevel::Warning,
+                    "Disable Ignore Whitespace (-w) before staging/unstaging selected hunks",
+                    cx,
+                );
+            });
+            return;
+        }
+        let (Some(repo_path), Some(diff)) = (
+            self.active_real_repo_path(),
+            self.active_working_diff.clone(),
+        ) else {
+            return;
+        };
+        let hunk_indices: Vec<usize> = self.selected_hunks.iter().copied().collect();
+        if hunk_indices.is_empty() {
+            return;
+        }
+        let path = diff.path;
+        let expected_head = self.active_head_oid.clone();
+        let expected_fp = (!self.diff_options.full_context).then_some(diff.raw_diff_fingerprint);
+        let label = if stage {
+            format!("Staging {} hunk(s) in {path}...", hunk_indices.len())
+        } else {
+            format!("Unstaging {} hunk(s) in {path}...", hunk_indices.len())
+        };
+        self.spawn_repo_write(
+            label,
+            move || {
+                update_index_hunks(
+                    &repo_path,
+                    &path,
+                    &hunk_indices,
+                    stage,
+                    expected_head.as_deref(),
+                    expected_fp,
+                )
+            },
+            |ws, res, cx| {
+                if res.is_ok() {
+                    ws.selected_hunks.clear();
+                }
+                ws.report_core_result(res, None, cx);
+                ws.refresh_active_repo(cx);
+            },
+            cx,
+        );
     }
 
     /// Loads diff asynchronously on the background executor (never blocking the UI message loop).
     /// Standard diffs (`<= 1,500` rows) arrive with `syntect` syntax highlighting in a single UI
     /// update (zero pop-in), while huge diffs render immediately and stream colors afterward.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn reload_active_diff(&mut self, is_commit_diff: bool, cx: &mut Context<Self>) {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
@@ -614,12 +914,22 @@ impl CockpitWorkspace {
             let Some(commit) = self.selected_commit().cloned() else {
                 return;
             };
-            let Some(file) = commit.changed_files.get(self.selected_commit_file_idx) else {
+            let parent_idx = self
+                .selected_commit_parent_idx
+                .filter(|&i| i < commit.parent_diffs.len());
+            let (parent_sha, files_slice) = match parent_idx {
+                Some(i) => (
+                    Some(commit.parent_diffs[i].0.clone()),
+                    commit.parent_diffs[i].1.as_slice(),
+                ),
+                None => (None, commit.changed_files.as_slice()),
+            };
+            let Some(file) = files_slice.get(self.selected_commit_file_idx) else {
                 return;
             };
             let sha = commit.sha;
             let path = file.path.clone();
-            Ok((sha, path))
+            Ok((sha, parent_sha, path))
         } else {
             let Some(file) = self.working_files.get(self.selected_change_idx).cloned() else {
                 self.active_working_diff = None;
@@ -639,7 +949,17 @@ impl CockpitWorkspace {
                 .background_executor()
                 .spawn(async move {
                     let diff = match job {
-                        Ok((sha, path)) => {
+                        Ok((sha, Some(parent_sha), path)) => {
+                            gitrust_core::load_commit_file_diff_against_parent(
+                                &repo_path,
+                                &parent_sha,
+                                &sha,
+                                &path,
+                                diff_options,
+                            )
+                            .ok()
+                        }
+                        Ok((sha, None, path)) => {
                             load_commit_file_diff(&repo_path, &sha, &path, diff_options).ok()
                         }
                         Err((path, status, staged)) => {
@@ -679,6 +999,9 @@ impl CockpitWorkspace {
                 }
                 ws.active_diff_highlight = inline_hl;
                 ws.diff_list_state.selected_index = Some(0);
+                ws.diff_selection_anchor = None;
+                ws.diff_selection_end = None;
+                ws.diff_scroll_x = 0.0;
                 cx.notify();
             });
             if updated.is_err() || !applied {
@@ -775,21 +1098,54 @@ impl CockpitWorkspace {
         discard: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.diff_options.ignore_whitespace {
+            let msg = if active_locale() == Locale::Tr {
+                "Boşlukları yoksay (-w) açıkken hunk işlemi devre dışı — önce boşlukları gösterin."
+            } else {
+                "Ignore whitespace (-w) is active — disable it before staging or discarding hunks."
+            };
+            self.status_bar
+                .update(cx, |bar, cx| bar.push_notice(NoticeLevel::Warning, msg, cx));
+            return;
+        }
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
         let Some(diff) = self.active_working_diff.clone() else {
             return;
         };
-        let res = if discard {
-            discard_hunk(&repo_path, &diff.path, hunk_index, None)
-        } else if is_staged_view {
-            unstage_hunk(&repo_path, &diff.path, hunk_index, None, None)
-        } else {
-            stage_hunk(&repo_path, &diff.path, hunk_index, None, None)
-        };
-        self.report_core_result(res, None, cx);
-        self.refresh_active_repo(cx);
+        let expected_head = self.active_head_oid.clone();
+        let expected_fp = (!self.diff_options.full_context).then_some(diff.raw_diff_fingerprint);
+        let path = diff.path;
+        self.spawn_repo_write(
+            "",
+            move || {
+                if discard {
+                    discard_hunk(&repo_path, &path, hunk_index, expected_fp)
+                } else if is_staged_view {
+                    unstage_hunk(
+                        &repo_path,
+                        &path,
+                        hunk_index,
+                        expected_head.as_deref(),
+                        expected_fp,
+                    )
+                } else {
+                    stage_hunk(
+                        &repo_path,
+                        &path,
+                        hunk_index,
+                        expected_head.as_deref(),
+                        expected_fp,
+                    )
+                }
+            },
+            |ws, res, cx| {
+                ws.report_core_result(res, None, cx);
+                ws.refresh_active_repo(cx);
+            },
+            cx,
+        );
     }
 
     pub(crate) fn apply_block_action(
@@ -800,34 +1156,220 @@ impl CockpitWorkspace {
         discard: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.diff_options.ignore_whitespace {
+            let msg = if active_locale() == Locale::Tr {
+                "Boşlukları yoksay (-w) açıkken blok işlemi devre dışı — önce boşlukları gösterin."
+            } else {
+                "Ignore whitespace (-w) is active — disable it before staging or discarding blocks."
+            };
+            self.status_bar
+                .update(cx, |bar, cx| bar.push_notice(NoticeLevel::Warning, msg, cx));
+            return;
+        }
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
         let Some(diff) = self.active_working_diff.clone() else {
             return;
         };
-        let res = if discard {
-            discard_block(&repo_path, &diff.path, hunk_index, block_index, None)
-        } else if is_staged_view {
-            unstage_block(&repo_path, &diff.path, hunk_index, block_index, None, None)
-        } else {
-            stage_block(&repo_path, &diff.path, hunk_index, block_index, None, None)
-        };
-        self.report_core_result(res, None, cx);
-        self.refresh_active_repo(cx);
+        let expected_head = self.active_head_oid.clone();
+        let expected_fp = (!self.diff_options.full_context).then_some(diff.raw_diff_fingerprint);
+        let path = diff.path;
+        self.spawn_repo_write(
+            "",
+            move || {
+                if discard {
+                    discard_block(&repo_path, &path, hunk_index, block_index, expected_fp)
+                } else if is_staged_view {
+                    unstage_block(
+                        &repo_path,
+                        &path,
+                        hunk_index,
+                        block_index,
+                        expected_head.as_deref(),
+                        expected_fp,
+                    )
+                } else {
+                    stage_block(
+                        &repo_path,
+                        &path,
+                        hunk_index,
+                        block_index,
+                        expected_head.as_deref(),
+                        expected_fp,
+                    )
+                }
+            },
+            |ws, res, cx| {
+                ws.report_core_result(res, None, cx);
+                ws.refresh_active_repo(cx);
+            },
+            cx,
+        );
     }
 
-    /// Executes a real `git commit` (atomic Unified scratch-index commit or Classic staged commit)
-    /// and optionally opens the Smart Push confirmation dialog if `and_push` is `true`.
+    /// Applies a working-tree change block (`Replace` discard or `Ctrl/Alt` `Append`) with
+    /// byte-exact postimage verification and pushes the pre-edit snapshot onto `block_undo_stack`.
+    pub(crate) fn apply_working_block_with_undo(
+        &mut self,
+        hunk_index: usize,
+        block_index: usize,
+        mode: BlockApplyMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.diff_options.ignore_whitespace {
+            self.status_bar.update(cx, |bar, cx| {
+                bar.push_notice(
+                    NoticeLevel::Warning,
+                    "Disable Ignore Whitespace (-w) before applying block edits",
+                    cx,
+                );
+            });
+            return;
+        }
+        let (Some(repo_path), Some(diff)) = (
+            self.active_real_repo_path(),
+            self.active_working_diff.clone(),
+        ) else {
+            return;
+        };
+        let path = diff.path;
+        let path_for_undo = path.clone();
+        let expected_fp = (!self.diff_options.full_context).then_some(diff.raw_diff_fingerprint);
+        let label = match mode {
+            BlockApplyMode::Replace => format!("Discarding block in {path}..."),
+            BlockApplyMode::Append => format!("Appending old block into {path}..."),
+        };
+        self.spawn_repo_write(
+            label,
+            move || {
+                apply_working_tree_block(
+                    &repo_path,
+                    &path,
+                    hunk_index,
+                    block_index,
+                    mode,
+                    expected_fp,
+                )
+            },
+            move |ws, res, cx| match res {
+                Ok(snapshot) => {
+                    ws.block_undo_stack.push(path_for_undo.clone(), snapshot);
+                    let msg = match mode {
+                        BlockApplyMode::Replace => {
+                            format!("Reverted block in {path_for_undo} (Undo available)")
+                        }
+                        BlockApplyMode::Append => {
+                            format!("Appended block in {path_for_undo} (Undo available)")
+                        }
+                    };
+                    ws.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(NoticeLevel::Success, msg, cx);
+                    });
+                    ws.refresh_active_repo(cx);
+                }
+                Err(err) => ws.report_core_error(&err, cx),
+            },
+            cx,
+        );
+    }
+
+    /// Restores the last byte-exact block edit snapshot for the active working-tree diff file.
+    pub(crate) fn undo_last_block_edit(&mut self, cx: &mut Context<Self>) {
+        let (Some(repo_path), Some(path)) = (
+            self.active_real_repo_path(),
+            self.active_working_diff.as_ref().map(|d| d.path.clone()),
+        ) else {
+            return;
+        };
+        let Some(snapshot) = self.block_undo_stack.pop(&path) else {
+            return;
+        };
+        let path_done = path.clone();
+        self.spawn_repo_write(
+            format!("Undoing block edit in {path}..."),
+            move || restore_working_tree_bytes(&repo_path, &path, &snapshot),
+            move |ws, res, cx| {
+                ws.report_core_result(
+                    res,
+                    Some(format!("Restored previous block edit in {path_done}")),
+                    cx,
+                );
+                ws.refresh_active_repo(cx);
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn build_commit_request(
+        &self,
+        scope_override: Option<CommitScope>,
+        cx: &Context<Self>,
+    ) -> CommitRequest {
+        let summary = self.commit_summary_input.read(cx).text().trim().to_string();
+        let description = self.commit_body_input.read(cx).text().to_string();
+        let co_author = self.co_author_input.read(cx).text().trim().to_string();
+        let co_authors = if co_author.is_empty() {
+            Vec::new()
+        } else {
+            vec![co_author]
+        };
+        let scope = scope_override.unwrap_or_else(|| match self.staging_mode {
+            StagingMode::Classic => CommitScope::AllStaged,
+            StagingMode::Unified => {
+                let selected = self.unified_selection.selected_paths();
+                let mut include_full = Vec::new();
+                let mut include_staged_only = Vec::new();
+                for path in selected {
+                    let is_partial = self
+                        .status_entries
+                        .iter()
+                        .find(|e| e.path == path)
+                        .is_some_and(|e| e.has_staged() && e.has_unstaged());
+                    if is_partial {
+                        include_staged_only.push(path);
+                    } else {
+                        include_full.push(path);
+                    }
+                }
+                CommitScope::Unified {
+                    include_full,
+                    include_staged_only,
+                }
+            }
+        });
+        CommitRequest {
+            summary,
+            description,
+            amend: self.commit_amend,
+            signoff: self.commit_signoff,
+            no_verify: self.commit_no_verify,
+            co_authors,
+            unified_selected_paths: None,
+            scope: Some(scope),
+        }
+    }
+
+    /// Executes a real `git commit` asynchronously off the UI thread (protecting against slow
+    /// pre-commit hooks), optionally opening the Pre-Commit Review dialog when enabled.
     pub(crate) fn execute_real_commit(
         &mut self,
         and_push: bool,
-        window: Option<&mut Window>,
+        _window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.execute_commit_with_scope(None, and_push, cx);
+    }
+
+    pub(crate) fn execute_commit_with_scope(
+        &mut self,
+        scope_override: Option<CommitScope>,
+        and_push: bool,
         cx: &mut Context<Self>,
     ) {
         let locale = active_locale();
-        let summary = self.commit_summary_input.read(cx).text().trim().to_string();
-        if summary.is_empty() {
+        let req = self.build_commit_request(scope_override, cx);
+        if req.summary.is_empty() {
             let msg = if locale == Locale::Tr {
                 "Commit özeti boş — lütfen özet girin."
             } else {
@@ -839,59 +1381,86 @@ impl CockpitWorkspace {
         }
 
         let Some(repo_path) = self.active_real_repo_path() else {
+            let sum = req.summary;
             self.status_bar.update(cx, |bar, cx| {
                 bar.push_notice(
                     NoticeLevel::Info,
-                    format!("Preview mode — add a local Git repo to commit: {summary}"),
+                    format!("Preview mode — add a local Git repo to commit: {sum}"),
                     cx,
                 );
             });
             return;
         };
 
-        let description = self.commit_body_input.read(cx).text().to_string();
-        let co_author = self.co_author_input.read(cx).text().trim().to_string();
-        let co_authors = if co_author.is_empty() {
-            Vec::new()
-        } else {
-            vec![co_author]
-        };
-        let unified_selected_paths = match self.staging_mode {
-            StagingMode::Unified => Some(self.unified_selection.selected_paths()),
-            StagingMode::Classic => None,
-        };
-
-        let req = CommitRequest {
-            summary,
-            description,
-            amend: self.commit_amend,
-            signoff: self.commit_signoff,
-            no_verify: self.commit_no_verify,
-            co_authors,
-            unified_selected_paths,
-        };
-
-        match create_commit(&repo_path, &req) {
-            Ok(res) => {
-                self.commit_summary_input
-                    .update(cx, crate::text_field::TextField::clear);
-                self.commit_body_input
-                    .update(cx, crate::text_field::TextField::clear);
-                self.commit_amend = false;
-                if let Some(wt_id) = self.active_repo().and_then(|r| r.worktree_id) {
-                    self.draft_store.clear(wt_id);
-                }
-                let ok_msg = format!("Committed {} — {}", res.short_sha, res.summary);
-                self.status_bar.update(cx, |bar, cx| {
-                    bar.push_notice(NoticeLevel::Success, ok_msg, cx);
+        if self.confirm_before_commit {
+            let req_for_bg = req.clone();
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { prepare_commit_preview(&repo_path, &req_for_bg) })
+                    .await;
+                let _ = this.update(cx, |ws, cx| match res {
+                    Ok(preview) => {
+                        ws.overlay = Some(ActiveOverlay::CommitReviewDialog {
+                            preview,
+                            request: Box::new(req),
+                            and_push,
+                        });
+                        cx.notify();
+                    }
+                    Err(err) => ws.report_core_error(&err, cx),
                 });
-                self.refresh_active_repo(cx);
-                if and_push && let Some(win) = window {
-                    self.execute_command(CommandId::OpenSmartPushDialog(None), win, cx);
-                }
-            }
-            Err(err) => self.report_core_error(&err, cx),
+            })
+            .detach();
+            return;
         }
+
+        self.execute_commit_request_now(req, and_push, cx);
+    }
+
+    pub(crate) fn execute_commit_request_now(
+        &mut self,
+        req: CommitRequest,
+        and_push: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo_path) = self.active_real_repo_path() else {
+            return;
+        };
+        let status_label = if active_locale() == Locale::Tr {
+            "Commit oluşturuluyor..."
+        } else {
+            "Creating commit..."
+        };
+
+        self.spawn_repo_write(
+            status_label,
+            move || create_commit(&repo_path, &req),
+            move |ws, res, cx| match res {
+                Ok(committed) => {
+                    ws.commit_summary_input
+                        .update(cx, crate::text_field::TextField::clear);
+                    ws.commit_body_input
+                        .update(cx, crate::text_field::TextField::clear);
+                    ws.commit_amend = false;
+                    ws.selected_hunks.clear();
+                    if let Some(wt_id) = ws.active_repo().and_then(|r| r.worktree_id) {
+                        ws.draft_store.clear(wt_id);
+                    }
+                    let ok_msg =
+                        format!("Committed {} — {}", committed.short_sha, committed.summary);
+                    ws.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(NoticeLevel::Success, ok_msg, cx);
+                    });
+                    ws.refresh_active_repo(cx);
+                    if and_push {
+                        ws.open_smart_push_dialog(None, cx);
+                    }
+                }
+                Err(err) => ws.report_core_error(&err, cx),
+            },
+            cx,
+        );
     }
 
     /// 1-click Undo Last Commit (`git reset --soft HEAD^`) restoring the commit message into the box.
@@ -899,33 +1468,38 @@ impl CockpitWorkspace {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
-        match undo_last_commit(&repo_path) {
-            Ok(undone) => {
-                self.commit_summary_input
-                    .update(cx, |f, cx| f.set_text(undone.summary.clone(), cx));
-                self.commit_body_input
-                    .update(cx, |f, cx| f.set_text(undone.description.clone(), cx));
-                self.persist_active_commit_draft(cx);
-                let msg = if active_locale() == Locale::Tr {
-                    format!(
-                        "Son commit geri alındı ({}) — mesaj kutuya dolduruldu",
-                        &undone.sha[..7.min(undone.sha.len())]
-                    )
-                } else {
-                    format!(
-                        "Undid last commit ({}) — message restored to commit box",
-                        &undone.sha[..7.min(undone.sha.len())]
-                    )
-                };
-                self.status_bar
-                    .update(cx, |bar, cx| bar.push_notice(NoticeLevel::Success, msg, cx));
-                self.refresh_active_repo(cx);
-            }
-            Err(err) => self.report_core_error(&err, cx),
-        }
+        self.spawn_repo_write(
+            "Undoing last commit...",
+            move || undo_last_commit(&repo_path),
+            |ws, res, cx| match res {
+                Ok(undone) => {
+                    ws.commit_summary_input
+                        .update(cx, |f, cx| f.set_text(undone.summary.clone(), cx));
+                    ws.commit_body_input
+                        .update(cx, |f, cx| f.set_text(undone.description.clone(), cx));
+                    ws.persist_active_commit_draft(cx);
+                    let msg = if active_locale() == Locale::Tr {
+                        format!(
+                            "Son commit geri alındı ({}) — mesaj kutuya dolduruldu",
+                            &undone.sha[..7.min(undone.sha.len())]
+                        )
+                    } else {
+                        format!(
+                            "Undid last commit ({}) — message restored to commit box",
+                            &undone.sha[..7.min(undone.sha.len())]
+                        )
+                    };
+                    ws.status_bar
+                        .update(cx, |bar, cx| bar.push_notice(NoticeLevel::Success, msg, cx));
+                    ws.refresh_active_repo(cx);
+                }
+                Err(err) => ws.report_core_error(&err, cx),
+            },
+            cx,
+        );
     }
 
-    /// Handles OS Explorer / Finder drag-and-drop onto the application window.
+    /// Handles OS Explorer / Finder drag-and-drop onto the application window asynchronously.
     pub(crate) fn handle_external_paths_drop(
         &mut self,
         paths: &[PathBuf],
@@ -935,28 +1509,35 @@ impl CockpitWorkspace {
         if paths.is_empty() {
             return;
         }
-        match import_dropped_paths(&self.registry, paths) {
-            Ok(report) => {
-                let first_path = report.registered.first().map(|r| r.path.clone());
-                let msg = if active_locale() == Locale::Tr {
-                    format!(
-                        "{} depo eklendi ({} grup oluşturuldu)",
-                        report.registered.len(),
-                        report.created_groups.len()
-                    )
-                } else {
-                    format!(
-                        "Imported {} repository(ies) ({} group(s) created)",
-                        report.registered.len(),
-                        report.created_groups.len()
-                    )
-                };
-                self.status_bar
-                    .update(cx, |bar, cx| bar.push_notice(NoticeLevel::Success, msg, cx));
-                self.reload_registered_repos(first_path.as_deref(), cx);
-            }
-            Err(err) => self.report_core_error(&err, cx),
-        }
+        let registry = self.registry.clone();
+        let owned_paths = paths.to_vec();
+        self.spawn_repo_write(
+            "Importing dropped folder(s)...",
+            move || import_dropped_paths(&registry, &owned_paths),
+            |ws, res, cx| match res {
+                Ok(report) => {
+                    let first_path = report.registered.first().map(|r| r.path.clone());
+                    let msg = if active_locale() == Locale::Tr {
+                        format!(
+                            "{} depo eklendi ({} grup oluşturuldu)",
+                            report.registered.len(),
+                            report.created_groups.len()
+                        )
+                    } else {
+                        format!(
+                            "Imported {} repository(ies) ({} group(s) created)",
+                            report.registered.len(),
+                            report.created_groups.len()
+                        )
+                    };
+                    ws.status_bar
+                        .update(cx, |bar, cx| bar.push_notice(NoticeLevel::Success, msg, cx));
+                    ws.reload_registered_repos(first_path.as_deref(), cx);
+                }
+                Err(err) => ws.report_core_error(&err, cx),
+            },
+            cx,
+        );
     }
 
     /// Silent stale-while-revalidate refresh triggered when window regains OS focus.
@@ -1028,27 +1609,28 @@ impl CockpitWorkspace {
         }
     }
 
-    /// Starts an asynchronous `git fetch --prune --porcelain --progress` with live % and cancel.
-    pub(crate) fn start_async_fetch(&mut self, cx: &mut Context<Self>) {
-        let Some(repo_path) = self.active_real_repo_path() else {
-            self.status_bar.update(cx, |bar, cx| {
-                bar.push_notice(
-                    NoticeLevel::Info,
-                    "Fetch ready (add a local repo first)",
-                    cx,
-                );
-            });
-            return;
-        };
-
+    /// Runs a cancellable network Git operation (`fetch`, `pull`, `push`, `clone`) on a background
+    /// thread while streaming live `--progress` updates into `sync_activity` and `status_bar`.
+    pub(crate) fn run_progress_git_op<T, Work, MakeActivity, OnDone>(
+        &mut self,
+        initial: SyncActivity,
+        work: Work,
+        make_activity: MakeActivity,
+        on_done: OnDone,
+        cx: &mut Context<Self>,
+    ) where
+        T: Send + 'static,
+        Work: FnOnce(CancellationToken, Box<dyn Fn(GitProgress) + Send + 'static>) -> T
+            + Send
+            + 'static,
+        MakeActivity: Fn(u8, String) -> SyncActivity + 'static,
+        OnDone: FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    {
         let cancel = CancellationToken::new();
         self.active_cancel = Some(cancel.clone());
         let progress_slot: Arc<Mutex<Option<GitProgress>>> = Arc::new(Mutex::new(None));
         let progress_writer = Arc::clone(&progress_slot);
-        self.sync_activity = SyncActivity::Fetching {
-            percent: 0,
-            detail: "Fetching...".to_string(),
-        };
+        self.sync_activity = initial;
         cx.notify();
 
         let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1056,11 +1638,13 @@ impl CockpitWorkspace {
 
         cx.spawn(async move |this, cx| {
             let task = cx.background_executor().spawn(async move {
-                let res = fetch_remote(&repo_path, None, Some(&cancel), move |p| {
-                    if let Ok(mut g) = progress_writer.lock() {
-                        *g = Some(p);
-                    }
-                });
+                let on_progress: Box<dyn Fn(GitProgress) + Send + 'static> =
+                    Box::new(move |p: GitProgress| {
+                        if let Ok(mut g) = progress_writer.lock() {
+                            *g = Some(p);
+                        }
+                    });
+                let res = work(cancel, on_progress);
                 done_writer.store(true, Ordering::Release);
                 res
             });
@@ -1074,11 +1658,9 @@ impl CockpitWorkspace {
                 {
                     let pct = p.percent.unwrap_or(50);
                     let msg = p.message.clone();
+                    let next_activity = make_activity(pct, msg.clone());
                     let _ = this.update(cx, |ws, cx| {
-                        ws.sync_activity = SyncActivity::Fetching {
-                            percent: pct,
-                            detail: msg.clone(),
-                        };
+                        ws.sync_activity = next_activity;
                         ws.status_bar.update(cx, |bar, cx| {
                             bar.set_background_activity(1, Some(msg), cx);
                         });
@@ -1093,95 +1675,109 @@ impl CockpitWorkspace {
                 ws.active_cancel = None;
                 ws.status_bar
                     .update(cx, |bar, cx| bar.set_background_activity(0, None, cx));
-                match result {
-                    Ok(summary) => {
-                        let msg = format!(
-                            "Fetch: +{} / ~{} / -{} branches, +{} tags",
-                            summary.new_branches,
-                            summary.updated_branches,
-                            summary.pruned_branches,
-                            summary.new_tags
-                        );
-                        if let Some(r) = ws.repos.get_mut(ws.active_repo_idx) {
-                            r.last_fetched = Some(if active_locale() == Locale::Tr {
-                                "Az önce".to_string()
-                            } else {
-                                "Just now".to_string()
-                            });
-                        }
-                        ws.status_bar.update(cx, |bar, cx| {
-                            bar.push_notice(NoticeLevel::Success, msg, cx);
-                        });
-                        ws.refresh_active_repo(cx);
-                    }
-                    Err(err) => ws.report_core_error(&err, cx),
-                }
+                on_done(ws, result, cx);
                 cx.notify();
             });
         })
         .detach();
     }
 
+    /// Starts an asynchronous `git fetch --prune --porcelain --progress` with live % and cancel.
+    pub(crate) fn start_async_fetch(&mut self, cx: &mut Context<Self>) {
+        let Some(repo_path) = self.active_real_repo_path() else {
+            self.status_bar.update(cx, |bar, cx| {
+                bar.push_notice(
+                    NoticeLevel::Info,
+                    "Fetch ready (add a local repo first)",
+                    cx,
+                );
+            });
+            return;
+        };
+
+        self.run_progress_git_op(
+            SyncActivity::Fetching {
+                percent: 0,
+                detail: "Fetching...".to_string(),
+            },
+            move |cancel, on_progress| fetch_remote(&repo_path, None, Some(&cancel), on_progress),
+            |percent, detail| SyncActivity::Fetching { percent, detail },
+            |ws, result, cx| match result {
+                Ok(summary) => {
+                    let msg = format!(
+                        "Fetch: +{} / ~{} / -{} branches, +{} tags",
+                        summary.new_branches,
+                        summary.updated_branches,
+                        summary.pruned_branches,
+                        summary.new_tags
+                    );
+                    if let Some(r) = ws.repos.get_mut(ws.active_repo_idx) {
+                        r.last_fetched = Some(if active_locale() == Locale::Tr {
+                            "Az önce".to_string()
+                        } else {
+                            "Just now".to_string()
+                        });
+                    }
+                    ws.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(NoticeLevel::Success, msg, cx);
+                    });
+                    ws.refresh_active_repo(cx);
+                }
+                Err(err) => ws.report_core_error(&err, cx),
+            },
+            cx,
+        );
+    }
+
     pub(crate) fn start_async_pull(&mut self, strategy: PullStrategy, cx: &mut Context<Self>) {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
-        let cancel = CancellationToken::new();
-        self.active_cancel = Some(cancel.clone());
-        self.sync_activity = SyncActivity::Pulling {
-            percent: 0,
-            detail: "Pulling...".to_string(),
-        };
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(
-                    async move { pull_with_strategy(&repo_path, strategy, Some(&cancel), |_| {}) },
-                )
-                .await;
-            let _ = this.update(cx, |ws, cx| {
-                ws.sync_activity = SyncActivity::Idle;
-                ws.active_cancel = None;
-                match result {
-                    Ok(PullOutcome::UpToDate) => {
-                        ws.status_bar.update(cx, |bar, cx| {
-                            bar.push_notice(NoticeLevel::Info, "Already up to date", cx);
-                        });
-                    }
-                    Ok(PullOutcome::Updated { summary }) => {
-                        ws.status_bar.update(cx, |bar, cx| {
-                            bar.push_notice(
-                                NoticeLevel::Success,
-                                if summary.is_empty() {
-                                    "Pull completed".to_string()
-                                } else {
-                                    summary
-                                },
-                                cx,
-                            );
-                        });
-                        ws.refresh_active_repo(cx);
-                    }
-                    Ok(PullOutcome::Conflicts { conflicted_files }) => {
-                        let msg = format!(
-                            "Pull produced {} conflict(s): {}",
-                            conflicted_files.len(),
-                            conflicted_files.join(", ")
-                        );
-                        ws.status_bar.update(cx, |bar, cx| {
-                            bar.push_notice(NoticeLevel::Warning, msg, cx);
-                        });
-                        ws.center_tab = CenterTab::Conflicts;
-                        ws.refresh_active_repo(cx);
-                    }
-                    Err(err) => ws.report_core_error(&err, cx),
+        self.run_progress_git_op(
+            SyncActivity::Pulling {
+                percent: 0,
+                detail: "Pulling...".to_string(),
+            },
+            move |cancel, on_progress| {
+                pull_with_strategy(&repo_path, strategy, Some(&cancel), on_progress)
+            },
+            |percent, detail| SyncActivity::Pulling { percent, detail },
+            |ws, result, cx| match result {
+                Ok(PullOutcome::UpToDate) => {
+                    ws.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(NoticeLevel::Info, "Already up to date", cx);
+                    });
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+                Ok(PullOutcome::Updated { summary }) => {
+                    ws.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(
+                            NoticeLevel::Success,
+                            if summary.is_empty() {
+                                "Pull completed".to_string()
+                            } else {
+                                summary
+                            },
+                            cx,
+                        );
+                    });
+                    ws.refresh_active_repo(cx);
+                }
+                Ok(PullOutcome::Conflicts { conflicted_files }) => {
+                    let msg = format!(
+                        "Pull produced {} conflict(s): {}",
+                        conflicted_files.len(),
+                        conflicted_files.join(", ")
+                    );
+                    ws.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(NoticeLevel::Warning, msg, cx);
+                    });
+                    ws.center_tab = CenterTab::Conflicts;
+                    ws.refresh_active_repo(cx);
+                }
+                Err(err) => ws.report_core_error(&err, cx),
+            },
+            cx,
+        );
     }
 
     pub(crate) fn start_async_push(
@@ -1194,49 +1790,38 @@ impl CockpitWorkspace {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
-        let cancel = CancellationToken::new();
-        self.active_cancel = Some(cancel.clone());
-        self.sync_activity = SyncActivity::Pushing {
-            percent: 0,
-            detail: format!("Pushing to {}/{}...", plan.push_remote, plan.target_branch),
-        };
-        cx.notify();
-
         let target_label = format!("{}/{}", plan.push_remote, plan.target_branch);
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    execute_push(
-                        &repo_path,
-                        &plan,
-                        force_with_lease,
-                        up_to_commit.as_deref(),
-                        Some(&cancel),
-                        |_| {},
-                    )
-                })
-                .await;
-            let _ = this.update(cx, |ws, cx| {
-                ws.sync_activity = SyncActivity::Idle;
-                ws.active_cancel = None;
-                match result {
-                    Ok(()) => {
-                        ws.status_bar.update(cx, |bar, cx| {
-                            bar.push_notice(
-                                NoticeLevel::Success,
-                                format!("Pushed → {target_label}"),
-                                cx,
-                            );
-                        });
-                        ws.refresh_active_repo(cx);
-                    }
-                    Err(err) => ws.report_core_error(&err, cx),
+        self.run_progress_git_op(
+            SyncActivity::Pushing {
+                percent: 0,
+                detail: format!("Pushing to {target_label}..."),
+            },
+            move |cancel, on_progress| {
+                execute_push(
+                    &repo_path,
+                    &plan,
+                    force_with_lease,
+                    up_to_commit.as_deref(),
+                    Some(&cancel),
+                    on_progress,
+                )
+            },
+            |percent, detail| SyncActivity::Pushing { percent, detail },
+            move |ws, result, cx| match result {
+                Ok(()) => {
+                    ws.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(
+                            NoticeLevel::Success,
+                            format!("Pushed → {target_label}"),
+                            cx,
+                        );
+                    });
+                    ws.refresh_active_repo(cx);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+                Err(err) => ws.report_core_error(&err, cx),
+            },
+            cx,
+        );
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1553,42 +2138,33 @@ impl CockpitWorkspace {
             branch,
             shallow_depth: None,
         };
-        let cancel = CancellationToken::new();
-        self.active_cancel = Some(cancel.clone());
-        self.sync_activity = SyncActivity::Cloning {
-            percent: 0,
-            detail: "Cloning...".to_string(),
-        };
         let reg = self.registry.clone();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    let dirs = clone_repository(&opts, Some(&cancel), |_| {})?;
-                    add_local_repo(&reg, &dirs.worktree_root)
-                })
-                .await;
-            let _ = this.update(cx, |ws, cx| {
-                ws.sync_activity = SyncActivity::Idle;
-                ws.active_cancel = None;
-                match res {
-                    Ok(rec) => {
-                        ws.status_bar.update(cx, |bar, cx| {
-                            bar.push_notice(
-                                NoticeLevel::Success,
-                                format!("Cloned → {}", rec.display_name),
-                                cx,
-                            );
-                        });
-                        ws.reload_registered_repos(Some(&rec.path), cx);
-                        ws.refresh_github_context(cx);
-                    }
-                    Err(err) => ws.report_core_error(&err, cx),
+        self.run_progress_git_op(
+            SyncActivity::Cloning {
+                percent: 0,
+                detail: "Cloning...".to_string(),
+            },
+            move |cancel, on_progress| {
+                let dirs = clone_repository(&opts, Some(&cancel), on_progress)?;
+                add_local_repo(&reg, &dirs.worktree_root)
+            },
+            |percent, detail| SyncActivity::Cloning { percent, detail },
+            |ws, res, cx| match res {
+                Ok(rec) => {
+                    ws.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(
+                            NoticeLevel::Success,
+                            format!("Cloned → {}", rec.display_name),
+                            cx,
+                        );
+                    });
+                    ws.reload_registered_repos(Some(&rec.path), cx);
+                    ws.refresh_github_context(cx);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+                Err(err) => ws.report_core_error(&err, cx),
+            },
+            cx,
+        );
     }
 
     pub(crate) fn open_branch_dialog(
@@ -1764,17 +2340,102 @@ impl CockpitWorkspace {
             }
             CommandId::StageFile(path) => {
                 if let Some(repo) = self.active_real_repo_path() {
-                    let res = stage_paths(&repo, &[path]);
-                    self.report_core_result(res, None, cx);
-                    self.refresh_active_repo(cx);
+                    self.spawn_repo_write(
+                        format!("Staging {path}..."),
+                        move || stage_paths(&repo, &[path]),
+                        |ws, res, cx| {
+                            ws.report_core_result(res, None, cx);
+                            ws.refresh_active_repo(cx);
+                        },
+                        cx,
+                    );
                 }
             }
             CommandId::UnstageFile(path) => {
                 if let Some(repo) = self.active_real_repo_path() {
-                    let res = unstage_paths(&repo, &[path]);
-                    self.report_core_result(res, None, cx);
-                    self.refresh_active_repo(cx);
+                    self.spawn_repo_write(
+                        format!("Unstaging {path}..."),
+                        move || unstage_paths(&repo, &[path]),
+                        |ws, res, cx| {
+                            ws.report_core_result(res, None, cx);
+                            ws.refresh_active_repo(cx);
+                        },
+                        cx,
+                    );
                 }
+            }
+            CommandId::StageAllUnstaged => {
+                if let Some(repo) = self.active_real_repo_path() {
+                    let paths: Vec<String> = self
+                        .status_entries
+                        .iter()
+                        .filter(|e| e.has_unstaged() || e.is_untracked)
+                        .map(|e| e.path.clone())
+                        .collect();
+                    if !paths.is_empty() {
+                        self.spawn_repo_write(
+                            "Staging all changes...",
+                            move || stage_paths(&repo, &paths),
+                            |ws, res, cx| {
+                                ws.report_core_result(res, None, cx);
+                                ws.refresh_active_repo(cx);
+                            },
+                            cx,
+                        );
+                    }
+                }
+            }
+            CommandId::UnstageAllStaged => {
+                if let Some(repo) = self.active_real_repo_path() {
+                    let paths: Vec<String> = self
+                        .status_entries
+                        .iter()
+                        .filter(|e| e.has_staged())
+                        .map(|e| e.path.clone())
+                        .collect();
+                    if !paths.is_empty() {
+                        self.spawn_repo_write(
+                            "Unstaging all changes...",
+                            move || unstage_paths(&repo, &paths),
+                            |ws, res, cx| {
+                                ws.report_core_result(res, None, cx);
+                                ws.refresh_active_repo(cx);
+                            },
+                            cx,
+                        );
+                    }
+                }
+            }
+            CommandId::CommitOnlyFile(path) => {
+                self.execute_commit_with_scope(
+                    Some(CommitScope::Unified {
+                        include_full: vec![path],
+                        include_staged_only: Vec::new(),
+                    }),
+                    false,
+                    cx,
+                );
+            }
+            CommandId::CommitSelectedHunks => {
+                if let Some(diff) = self.active_working_diff.clone() {
+                    let hunk_indices: Vec<usize> = self.selected_hunks.iter().copied().collect();
+                    if !hunk_indices.is_empty() {
+                        self.execute_commit_with_scope(
+                            Some(CommitScope::SelectedHunks {
+                                path: diff.path,
+                                hunk_indices,
+                            }),
+                            false,
+                            cx,
+                        );
+                    }
+                }
+            }
+            CommandId::StageSelectedHunks => {
+                self.apply_selected_hunks(true, cx);
+            }
+            CommandId::UnstageSelectedHunks => {
+                self.apply_selected_hunks(false, cx);
             }
             CommandId::DiscardFileConfirm(path) => {
                 let locale = active_locale();
@@ -1809,9 +2470,16 @@ impl CockpitWorkspace {
                     && let Some(entry) =
                         self.status_entries.iter().find(|e| e.path == path).cloned()
                 {
-                    let res = discard_paths(&repo, &[entry], true);
-                    self.report_core_result(res, Some(format!("Discarded {path}")), cx);
-                    self.refresh_active_repo(cx);
+                    let msg = format!("Discarded {path}");
+                    self.spawn_repo_write(
+                        format!("Discarding {path}..."),
+                        move || discard_paths(&repo, &[entry], true),
+                        move |ws, res, cx| {
+                            ws.report_core_result(res, Some(msg), cx);
+                            ws.refresh_active_repo(cx);
+                        },
+                        cx,
+                    );
                 }
             }
             CommandId::AddFileToGitignore { path, by_extension } => {
@@ -1872,6 +2540,16 @@ impl CockpitWorkspace {
                     cx,
                 );
             }
+            CommandId::OpenCreateBranchAtCommit(sha) => {
+                self.open_branch_dialog(
+                    BranchDialogMode::CreateBranch {
+                        initial_name: None,
+                        start_point: Some(sha),
+                    },
+                    window,
+                    cx,
+                );
+            }
             CommandId::OpenCreateBranchFromRemote(remote_ref) => {
                 let suggested = remote_ref
                     .split_once('/')
@@ -1890,15 +2568,84 @@ impl CockpitWorkspace {
                 let target_sha = self.selected_commit().map(|c| c.sha.clone());
                 self.open_branch_dialog(BranchDialogMode::CreateTag { target_sha }, window, cx);
             }
+            CommandId::OpenCreateTagAtCommit(sha) => {
+                self.open_branch_dialog(
+                    BranchDialogMode::CreateTag {
+                        target_sha: Some(sha),
+                    },
+                    window,
+                    cx,
+                );
+            }
+            CommandId::SetBranchUpstream { branch, upstream } => {
+                if let Some(repo) = self.active_real_repo_path() {
+                    let msg = match &upstream {
+                        Some(u) => format!("Upstream for `{branch}` → {u}"),
+                        None => format!("Unset upstream for `{branch}`"),
+                    };
+                    self.spawn_repo_write(
+                        format!("Updating upstream for {branch}..."),
+                        move || set_branch_upstream(&repo, &branch, upstream.as_deref()),
+                        move |ws, res, cx| {
+                            ws.report_core_result(res, Some(msg), cx);
+                            ws.refresh_active_repo(cx);
+                        },
+                        cx,
+                    );
+                }
+            }
+            CommandId::FastForwardBranchInPlace(branch) => {
+                if let Some(repo) = self.active_real_repo_path() {
+                    self.spawn_repo_write(
+                        format!("Fast-forwarding {branch}..."),
+                        move || fast_forward_branch_in_place(&repo, &branch),
+                        |ws, res, cx| match res {
+                            Ok(msg) => {
+                                ws.status_bar.update(cx, |bar, cx| {
+                                    bar.push_notice(NoticeLevel::Success, msg, cx);
+                                });
+                                ws.refresh_active_repo(cx);
+                            }
+                            Err(err) => ws.report_core_error(&err, cx),
+                        },
+                        cx,
+                    );
+                }
+            }
+            CommandId::PushBranchInPlace(branch) => {
+                if let Some(repo) = self.active_real_repo_path() {
+                    let label = branch.clone();
+                    self.run_progress_git_op(
+                        SyncActivity::Pushing {
+                            percent: 0,
+                            detail: format!("Pushing {label}..."),
+                        },
+                        move |cancel, on_progress| {
+                            push_branch_in_place(&repo, &branch, None, Some(&cancel), on_progress)
+                        },
+                        |percent, detail| SyncActivity::Pushing { percent, detail },
+                        |ws, res, cx| match res {
+                            Ok(msg) => {
+                                ws.status_bar.update(cx, |bar, cx| {
+                                    bar.push_notice(NoticeLevel::Success, msg, cx);
+                                });
+                                ws.refresh_active_repo(cx);
+                            }
+                            Err(err) => ws.report_core_error(&err, cx),
+                        },
+                        cx,
+                    );
+                }
+            }
             CommandId::DeleteBranchConfirm(name) => {
                 let locale = active_locale();
                 self.overlay = Some(ActiveOverlay::ConfirmDialog(
                     crate::components::overlays::ConfirmDialogSpec {
                         severity: crate::components::overlays::ConfirmSeverity::Danger,
                         title: if locale == Locale::Tr {
-                            "Branch Sil".to_string()
+                            "Branch Sil (-d)".to_string()
                         } else {
-                            "Delete Branch".to_string()
+                            "Delete Branch (-d)".to_string()
                         },
                         message: format!("Delete local branch `{name}`?"),
                         target_summary: Some(name.clone()),
@@ -1908,15 +2655,94 @@ impl CockpitWorkspace {
                         } else {
                             "Delete".to_string()
                         },
-                        on_confirm: CommandId::ExecuteDeleteBranch(name),
+                        on_confirm: CommandId::ExecuteDeleteBranch { name, force: false },
                     },
                 ));
             }
-            CommandId::ExecuteDeleteBranch(name) => {
+            CommandId::DeleteBranchForceConfirm(name) => {
+                let locale = active_locale();
+                self.overlay = Some(ActiveOverlay::ConfirmDialog(
+                    crate::components::overlays::ConfirmDialogSpec {
+                        severity: crate::components::overlays::ConfirmSeverity::Danger,
+                        title: if locale == Locale::Tr {
+                            "Branch Zorla Sil (-D)".to_string()
+                        } else {
+                            "Force Delete Branch (-D)".to_string()
+                        },
+                        message: if locale == Locale::Tr {
+                            format!(
+                                "Birleştirilmemiş olsa bile `{name}` yerel dalı zorla silinecek."
+                            )
+                        } else {
+                            format!("Force delete local branch `{name}` even if unmerged?")
+                        },
+                        target_summary: Some(name.clone()),
+                        safety_note: None,
+                        confirm_label: if locale == Locale::Tr {
+                            "Zorla Sil (-D)".to_string()
+                        } else {
+                            "Force Delete".to_string()
+                        },
+                        on_confirm: CommandId::ExecuteDeleteBranch { name, force: true },
+                    },
+                ));
+            }
+            CommandId::ExecuteDeleteBranch { name, force } => {
                 if let Some(repo) = self.active_real_repo_path() {
-                    let res = delete_branch(&repo, &name, false, None);
-                    self.report_core_result(res, Some(format!("Deleted branch {name}")), cx);
-                    self.refresh_active_repo(cx);
+                    let msg = format!("Deleted branch {name}");
+                    self.spawn_repo_write(
+                        format!("Deleting branch {name}..."),
+                        move || delete_branch(&repo, &name, force, None),
+                        move |ws, res, cx| {
+                            ws.report_core_result(res, Some(msg), cx);
+                            ws.refresh_active_repo(cx);
+                        },
+                        cx,
+                    );
+                }
+            }
+            CommandId::DeleteRemoteBranchConfirm(remote_ref) => {
+                let locale = active_locale();
+                self.overlay = Some(ActiveOverlay::ConfirmDialog(
+                    crate::components::overlays::ConfirmDialogSpec {
+                        severity: crate::components::overlays::ConfirmSeverity::Danger,
+                        title: if locale == Locale::Tr {
+                            "Uzak Branch'i Sil".to_string()
+                        } else {
+                            "Delete Remote Branch".to_string()
+                        },
+                        message: if locale == Locale::Tr {
+                            format!("`{remote_ref}` uzak sunucudan kalıcı olarak silinecek.")
+                        } else {
+                            format!("Permanently delete `{remote_ref}` from the remote server?")
+                        },
+                        target_summary: Some(remote_ref.clone()),
+                        safety_note: None,
+                        confirm_label: if locale == Locale::Tr {
+                            "Uzaktan Sil".to_string()
+                        } else {
+                            "Delete Remote".to_string()
+                        },
+                        on_confirm: CommandId::ExecuteDeleteRemoteBranch(remote_ref),
+                    },
+                ));
+            }
+            CommandId::ExecuteDeleteRemoteBranch(remote_ref) => {
+                if let Some(repo) = self.active_real_repo_path() {
+                    self.spawn_repo_write(
+                        format!("Deleting remote branch {remote_ref}..."),
+                        move || delete_remote_branch(&repo, &remote_ref),
+                        |ws, res, cx| match res {
+                            Ok(msg) => {
+                                ws.status_bar.update(cx, |bar, cx| {
+                                    bar.push_notice(NoticeLevel::Success, msg, cx);
+                                });
+                                ws.refresh_active_repo(cx);
+                            }
+                            Err(err) => ws.report_core_error(&err, cx),
+                        },
+                        cx,
+                    );
                 }
             }
             CommandId::DeleteTagConfirm(name) => {
@@ -1934,16 +2760,69 @@ impl CockpitWorkspace {
             }
             CommandId::ExecuteDeleteTag(name) => {
                 if let Some(repo) = self.active_real_repo_path() {
-                    let res = delete_tag(&repo, &name, None);
-                    self.report_core_result(res, Some(format!("Deleted tag {name}")), cx);
-                    self.refresh_active_repo(cx);
+                    let msg = format!("Deleted tag {name}");
+                    self.spawn_repo_write(
+                        format!("Deleting tag {name}..."),
+                        move || delete_tag(&repo, &name, None),
+                        move |ws, res, cx| {
+                            ws.report_core_result(res, Some(msg), cx);
+                            ws.refresh_active_repo(cx);
+                        },
+                        cx,
+                    );
                 }
             }
             CommandId::PushTag(name) => {
                 if let Some(repo) = self.active_real_repo_path() {
-                    let res = push_tag(&repo, "origin", &name);
-                    self.report_core_result(res, Some(format!("Pushed tag {name}")), cx);
+                    let remote_names: Vec<String> = if self.remotes.is_empty() {
+                        configured_remotes(&repo)
+                    } else {
+                        self.remotes.iter().map(|r| r.name.clone()).collect()
+                    };
+                    if remote_names.is_empty() {
+                        self.status_bar.update(cx, |bar, cx| {
+                            bar.push_notice(
+                                NoticeLevel::Warning,
+                                "No configured Git remote found to push tag",
+                                cx,
+                            );
+                        });
+                    } else if remote_names.len() == 1 {
+                        let remote = remote_names[0].clone();
+                        self.execute_command(
+                            CommandId::ExecutePushTag { tag: name, remote },
+                            window,
+                            cx,
+                        );
+                    } else {
+                        let default_remote = remote_names
+                            .iter()
+                            .find(|r| r.as_str() == "origin")
+                            .cloned()
+                            .unwrap_or_else(|| remote_names[0].clone());
+                        self.overlay = Some(ActiveOverlay::PushTagDialog {
+                            tag: name,
+                            selected_remote: default_remote,
+                        });
+                    }
                 }
+            }
+            CommandId::ExecutePushTag { tag, remote } => {
+                if let Some(repo) = self.active_real_repo_path() {
+                    let msg = format!("Pushed tag `{tag}` → {remote}");
+                    self.spawn_repo_write(
+                        format!("Pushing tag {tag} to {remote}..."),
+                        move || push_tag(&repo, &remote, &tag),
+                        move |ws, res, cx| {
+                            ws.report_core_result(res, Some(msg), cx);
+                        },
+                        cx,
+                    );
+                }
+            }
+            CommandId::SetHistoryScope(scope) => {
+                self.history_scope = scope;
+                self.reload_commit_history(false, cx);
             }
             CommandId::OpenPullStrategyDialog => {
                 let behind = self.active_repo().map_or(0, |r| r.behind);
@@ -1960,37 +2839,14 @@ impl CockpitWorkspace {
                 self.start_async_pull(strategy, cx);
             }
             CommandId::OpenSmartPushDialog(up_to_commit) => {
-                if let Some(repo) = self.active_real_repo_path() {
-                    match prepare_push_plan(&repo, up_to_commit.as_deref()) {
-                        Ok(plan) => {
-                            let needs_lease = plan.behind_remote > 0;
-                            self.overlay = Some(ActiveOverlay::SmartPushDialog {
-                                plan,
-                                force_with_lease: needs_lease,
-                                up_to_commit,
-                            });
-                        }
-                        Err(err) => self.report_core_error(&err, cx),
-                    }
-                } else {
-                    self.status_bar.update(cx, |bar, cx| {
-                        bar.push_notice(
-                            NoticeLevel::Info,
-                            "Smart Push ready (add a local Git repo first)",
-                            cx,
-                        );
-                    });
-                }
+                self.open_smart_push_dialog(up_to_commit, cx);
             }
             CommandId::ExecuteSmartPush {
+                plan,
                 force_with_lease,
                 up_to_commit,
             } => {
-                if let Some(repo) = self.active_real_repo_path()
-                    && let Ok(plan) = prepare_push_plan(&repo, up_to_commit.as_deref())
-                {
-                    self.start_async_push(plan, force_with_lease, up_to_commit, cx);
-                }
+                self.start_async_push(*plan, force_with_lease, up_to_commit, cx);
             }
             CommandId::CancelActiveSync => {
                 if let Some(cancel) = self.active_cancel.take() {
@@ -2334,6 +3190,7 @@ impl CockpitWorkspace {
                 }
 
                 let plan_toggle = plan.clone();
+                let plan_exec = plan.clone();
                 let up_to_toggle = up_to_commit.clone();
                 let up_to_exec = up_to_commit.clone();
 
@@ -2450,6 +3307,7 @@ impl CockpitWorkspace {
                                                     cx.listener(move |this, _, window, cx| {
                                                         this.execute_command(
                                                             CommandId::ExecuteSmartPush {
+                                                                plan: Box::new(plan_exec.clone()),
                                                                 force_with_lease,
                                                                 up_to_commit: up_to_exec.clone(),
                                                             },
@@ -2646,6 +3504,349 @@ impl CockpitWorkspace {
                             .into_any_element(),
                     )
                 }
+            }
+            ActiveOverlay::CommitReviewDialog {
+                preview,
+                request,
+                and_push,
+            } => {
+                let is_tr = locale == Locale::Tr;
+                let mut files_col = div()
+                    .id("commit-review-files")
+                    .max_h(px(180.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0));
+                if preview.files.is_empty() {
+                    files_col =
+                        files_col.child(div().text_xs().text_color(palette.subtle.gpui()).child(
+                            if is_tr {
+                                "Dosya değişikliği yok (yalnızca mesaj güncellemesi)"
+                            } else {
+                                "No file changes (message-only update)"
+                            },
+                        ));
+                } else {
+                    for f in &preview.files {
+                        files_col = files_col.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(palette.card.gpui())
+                                .font_family(crate::theme::active_code_font())
+                                .text_xs()
+                                .text_color(palette.text.gpui())
+                                .truncate()
+                                .child(f.clone()),
+                        );
+                    }
+                }
+                let req_submit = (*request).clone();
+                Some(
+                    modal_backdrop(cx)
+                        .child(
+                            modal_card(460.0)
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(palette.text.gpui())
+                                        .child(if is_tr {
+                                            "Commit Önizleme ve Onay"
+                                        } else {
+                                            "Pre-Commit Review"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .text_xs()
+                                        .font_family(crate::theme::active_code_font())
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(palette.select_soft.gpui())
+                                                .text_color(palette.primary.gpui())
+                                                .child(format!("⎇ {}", preview.branch)),
+                                        )
+                                        .child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(palette.card.gpui())
+                                                .text_color(palette.muted.gpui())
+                                                .child(preview.scope_label),
+                                        )
+                                        .when_some(preview.amend_target_short, |el, sha| {
+                                            el.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(palette.card.gpui())
+                                                    .text_color(palette.warning.gpui())
+                                                    .child(format!("Amend {sha}")),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .p(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.chrome.gpui())
+                                        .border_1()
+                                        .border_color(palette.border.gpui())
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(palette.text.gpui())
+                                        .child(preview.summary),
+                                )
+                                .child(files_col)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_end()
+                                        .gap(px(8.0))
+                                        .pt(px(4.0))
+                                        .child(modal_cancel_btn(cx))
+                                        .child(
+                                            div()
+                                                .id("commit-review-confirm")
+                                                .px(px(12.0))
+                                                .py(px(5.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.primary.gpui())
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(palette.primary_text.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.overlay = None;
+                                                        this.execute_commit_request_now(
+                                                            req_submit.clone(),
+                                                            and_push,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(if and_push {
+                                                    "Commit & Push"
+                                                } else if is_tr {
+                                                    "Commit Oluştur"
+                                                } else {
+                                                    "Create Commit"
+                                                }),
+                                        ),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            ActiveOverlay::ExtractCommitFileDialog { commit_sha, path } => {
+                let is_tr = locale == Locale::Tr;
+                let short_sha: String = commit_sha.chars().take(7).collect();
+                let sha_submit = commit_sha.clone();
+                let path_submit = path.clone();
+                Some(
+                    modal_backdrop(cx)
+                        .child(
+                            modal_card(440.0)
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(palette.text.gpui())
+                                        .child(if is_tr {
+                                            "Değişikliği Ayrı Commit'e Ayır"
+                                        } else {
+                                            "Extract Selected Changes to Separate Commit"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(crate::theme::active_code_font())
+                                        .text_color(palette.muted.gpui())
+                                        .child(format!("{short_sha} · {path}")),
+                                )
+                                .child(self.dialog_primary_input.clone())
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_end()
+                                        .gap(px(8.0))
+                                        .pt(px(4.0))
+                                        .child(modal_cancel_btn(cx))
+                                        .child(
+                                            div()
+                                                .id("extract-commit-file-confirm")
+                                                .px(px(12.0))
+                                                .py(px(5.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.primary.gpui())
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(palette.primary_text.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        let msg = this
+                                                            .dialog_primary_input
+                                                            .read(cx)
+                                                            .text()
+                                                            .trim()
+                                                            .to_string();
+                                                        if msg.is_empty() {
+                                                            return;
+                                                        }
+                                                        this.overlay = None;
+                                                        let Some(repo) =
+                                                            this.active_real_repo_path()
+                                                        else {
+                                                            return;
+                                                        };
+                                                        let sha = sha_submit.clone();
+                                                        let p = path_submit.clone();
+                                                        this.run_repo_mutation(
+                                                            "Extract commit file",
+                                                            move || {
+                                                                let out = gitrust_core::extract_commit_files_to_new_commit(
+                                                                    &repo,
+                                                                    &sha,
+                                                                    &[p],
+                                                                    &msg,
+                                                                )?;
+                                                                Ok(format!(
+                                                                    "Extracted into commit {}",
+                                                                    out.extracted_commit_oid
+                                                                        .chars()
+                                                                        .take(7)
+                                                                        .collect::<String>()
+                                                                ))
+                                                            },
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(if is_tr { "Ayır" } else { "Extract" }),
+                                        ),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            ActiveOverlay::PushTagDialog {
+                tag,
+                selected_remote,
+            } => {
+                let remote_names: Vec<String> =
+                    self.remotes.iter().map(|r| r.name.clone()).collect();
+                let mut rows = div().flex().flex_col().gap(px(4.0));
+                for (i, rname) in remote_names.iter().enumerate() {
+                    let active = *rname == selected_remote;
+                    let r_click = rname.clone();
+                    rows = rows.child(
+                        div()
+                            .id(("push-tag-remote-opt", i))
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .bg(if active {
+                                palette.select_soft.gpui()
+                            } else {
+                                palette.card.gpui()
+                            })
+                            .border_1()
+                            .border_color(if active {
+                                palette.active_border.gpui()
+                            } else {
+                                palette.border.gpui()
+                            })
+                            .text_xs()
+                            .font_family(crate::theme::active_code_font())
+                            .text_color(palette.text.gpui())
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(ActiveOverlay::PushTagDialog {
+                                        selected_remote,
+                                        ..
+                                    }) = &mut this.overlay
+                                    {
+                                        selected_remote.clone_from(&r_click);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(rname.clone()),
+                    );
+                }
+                let tag_submit = tag.clone();
+                let remote_submit = selected_remote;
+                Some(
+                    modal_backdrop(cx)
+                        .child(
+                            modal_card(380.0)
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(palette.text.gpui())
+                                        .child(if locale == Locale::Tr {
+                                            format!("Etiketi Push Et: {tag}")
+                                        } else {
+                                            format!("Push Tag: {tag}")
+                                        }),
+                                )
+                                .child(rows)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .justify_end()
+                                        .gap(px(8.0))
+                                        .pt(px(4.0))
+                                        .child(modal_cancel_btn(cx))
+                                        .child(
+                                            div()
+                                                .id("push-tag-confirm-btn")
+                                                .px(px(12.0))
+                                                .py(px(5.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.primary.gpui())
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(palette.primary_text.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        this.execute_command(
+                                                            CommandId::ExecutePushTag {
+                                                                tag: tag_submit.clone(),
+                                                                remote: remote_submit.clone(),
+                                                            },
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child("Push"),
+                                        ),
+                                ),
+                        )
+                        .into_any_element(),
+                )
             }
             _ => None,
         }

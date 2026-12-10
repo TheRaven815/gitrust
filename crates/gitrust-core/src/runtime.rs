@@ -2,7 +2,8 @@
 //! per-repository (`git-common-dir`) write locking, request deduplication, debouncing, and
 //! generation-based stale-task skipping.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::cmp::{Ordering as CmpOrdering, Reverse};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -66,17 +67,29 @@ pub struct RuntimeConfig {
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
+        let cores = thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
         Self {
-            status_workers: 2,
-            dirty_workers: 1,
-            detail_workers: 2,
-            prefetch_workers: 1,
-            fetch_workers: 2,
-            auto_fetch_workers: 1,
-            write_workers: 3,
-            scan_workers: 2,
+            status_workers: (cores / 2).clamp(4, 8),
+            dirty_workers: (cores / 4).clamp(2, 3),
+            detail_workers: (cores / 3).clamp(3, 4),
+            prefetch_workers: (cores / 4).clamp(1, 2),
+            fetch_workers: (cores / 2).clamp(4, 6),
+            auto_fetch_workers: 2,
+            write_workers: (cores / 2).clamp(3, 4),
+            scan_workers: (cores / 4).clamp(2, 3),
         }
     }
+}
+
+/// Strategy used when a task with the same `dedup_key` arrives while one is already in-flight.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum CoalesceMode {
+    /// Skip the incoming duplicate while an identical task is already in-flight.
+    #[default]
+    DropDuplicate,
+    /// Retain the newest incoming task and automatically run it once the in-flight task finishes,
+    /// ensuring trailing filesystem/status updates are never dropped.
+    RerunLatest,
 }
 
 /// Outcome returned when submitting a task into [`CoreRuntime`].
@@ -86,6 +99,9 @@ pub enum SubmitOutcome {
     Queued,
     /// An identical in-flight or queued task already exists; skipped cleanly.
     Deduplicated,
+    /// An identical task is in-flight; this newest submission was coalesced to run immediately
+    /// after the current execution completes (`CoalesceMode::RerunLatest`).
+    Coalesced,
     /// Task's ownership token was already stale at submission time.
     SkippedStale,
     /// Runtime is shutting down and no longer accepting work.
@@ -97,6 +113,8 @@ pub enum SubmitOutcome {
 pub struct TaskOptions {
     /// Deduplication key: prevents queueing duplicate identical read/scan requests.
     pub dedup_key: Option<String>,
+    /// Coalescing behavior when `dedup_key` is already in-flight.
+    pub coalesce_mode: CoalesceMode,
     /// Debounce key + window: rapid repeated submissions with the same key supersede older ones.
     pub debounce: Option<(String, Duration)>,
     /// Ownership guard: if superseded before execution, the task is skipped without running.
@@ -107,6 +125,7 @@ impl std::fmt::Debug for TaskOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TaskOptions")
             .field("dedup_key", &self.dedup_key)
+            .field("coalesce_mode", &self.coalesce_mode)
             .field("debounce", &self.debounce)
             .field("has_ownership", &self.ownership.is_some())
             .finish()
@@ -118,6 +137,27 @@ type BoxedTask = Box<dyn FnOnce() + Send + 'static>;
 struct PoolQueue {
     tasks: VecDeque<BoxedTask>,
     closed: bool,
+}
+
+#[derive(Clone)]
+struct PoolHandle {
+    state: Arc<(Mutex<PoolQueue>, Condvar)>,
+}
+
+impl PoolHandle {
+    fn enqueue(&self, task: BoxedTask) -> bool {
+        let (lock, cvar) = &*self.state;
+        let mut queue = match lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if queue.closed {
+            return false;
+        }
+        queue.tasks.push_back(task);
+        cvar.notify_one();
+        true
+    }
 }
 
 struct WorkerPool {
@@ -150,18 +190,10 @@ impl WorkerPool {
         Self { state, handles }
     }
 
-    fn enqueue(&self, task: BoxedTask) -> bool {
-        let (lock, cvar) = &*self.state;
-        let mut queue = match lock.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if queue.closed {
-            return false;
+    fn handle(&self) -> PoolHandle {
+        PoolHandle {
+            state: Arc::clone(&self.state),
         }
-        queue.tasks.push_back(task);
-        cvar.notify_one();
-        true
     }
 
     fn shutdown(&mut self) {
@@ -242,18 +274,219 @@ pub fn repo_write_lock(repo_or_common_dir: &Path) -> Arc<Mutex<()>> {
     global_repo_locks().lock_for(repo_or_common_dir)
 }
 
+#[derive(Default)]
+struct DedupState {
+    in_flight: HashSet<(PoolKind, String)>,
+    pending_rerun: HashMap<(PoolKind, String), (PoolHandle, BoxedTask)>,
+}
+
 struct DedupGuard {
-    in_flight: Arc<Mutex<HashSet<(PoolKind, String)>>>,
+    state: Arc<Mutex<DedupState>>,
     entry: (PoolKind, String),
 }
 
 impl Drop for DedupGuard {
     fn drop(&mut self) {
-        let mut set = match self.in_flight.lock() {
+        let next = {
+            let mut state = match self.state.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some((pool, task)) = state.pending_rerun.remove(&self.entry) {
+                Some((pool, task))
+            } else {
+                state.in_flight.remove(&self.entry);
+                None
+            }
+        };
+
+        if let Some((pool, task)) = next {
+            let next_guard = Self {
+                state: Arc::clone(&self.state),
+                entry: self.entry.clone(),
+            };
+            let enqueued = pool.enqueue(Box::new(move || {
+                let _guard = next_guard;
+                task();
+            }));
+            if !enqueued {
+                let mut state = match self.state.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                state.in_flight.remove(&self.entry);
+            }
+        }
+    }
+}
+
+struct ScheduledDebounce {
+    deadline: Instant,
+    seq: u64,
+    key: String,
+    pool: PoolHandle,
+    task: BoxedTask,
+    ownership: Option<(Arc<OwnershipTracker>, OwnershipToken)>,
+}
+
+impl PartialEq for ScheduledDebounce {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+
+impl Eq for ScheduledDebounce {}
+
+impl PartialOrd for ScheduledDebounce {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ScheduledDebounce {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.deadline
+            .cmp(&other.deadline)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+struct DebounceState {
+    heap: BinaryHeap<Reverse<ScheduledDebounce>>,
+    latest_seq: HashMap<String, u64>,
+    draining: bool,
+}
+
+/// Dedicated single-thread timer wheel for debounced tasks so worker pool threads are never
+/// occupied by sleep loops.
+struct DebounceScheduler {
+    state: Arc<(Mutex<DebounceState>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl DebounceScheduler {
+    fn new() -> Self {
+        let state = Arc::new((
+            Mutex::new(DebounceState {
+                heap: BinaryHeap::new(),
+                latest_seq: HashMap::new(),
+                draining: false,
+            }),
+            Condvar::new(),
+        ));
+        let shared = Arc::clone(&state);
+        let handle = thread::Builder::new()
+            .name("gitrust-debounce".to_string())
+            .spawn(move || debounce_loop(&shared))
+            .expect("failed to spawn runtime debounce thread");
+
+        Self {
+            state,
+            handle: Some(handle),
+        }
+    }
+
+    fn schedule(
+        &self,
+        key: String,
+        seq: u64,
+        delay: Duration,
+        pool: PoolHandle,
+        ownership: Option<(Arc<OwnershipTracker>, OwnershipToken)>,
+        task: BoxedTask,
+    ) -> bool {
+        let (lock, cvar) = &*self.state;
+        let mut st = match lock.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        set.remove(&self.entry);
+        if st.draining {
+            return false;
+        }
+        st.latest_seq.insert(key.clone(), seq);
+        st.heap.push(Reverse(ScheduledDebounce {
+            deadline: Instant::now() + delay,
+            seq,
+            key,
+            pool,
+            task,
+            ownership,
+        }));
+        cvar.notify_one();
+        true
+    }
+
+    fn shutdown(&mut self) {
+        let (lock, cvar) = &*self.state;
+        {
+            let mut st = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            st.draining = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn debounce_loop(shared: &(Mutex<DebounceState>, Condvar)) {
+    let (lock, cvar) = shared;
+    loop {
+        let ready: Option<ScheduledDebounce> = {
+            let mut st = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            loop {
+                // Pop any superseded entries eagerly so they don't delay shutdown or leak memory.
+                while let Some(Reverse(top)) = st.heap.peek() {
+                    if st.latest_seq.get(&top.key) == Some(&top.seq) {
+                        break;
+                    }
+                    let _ = st.heap.pop();
+                }
+
+                let Some(Reverse(top)) = st.heap.peek() else {
+                    if st.draining {
+                        return;
+                    }
+                    st = match cvar.wait(st) {
+                        Ok(g) => g,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    continue;
+                };
+
+                let now = Instant::now();
+                if top.deadline <= now {
+                    let Reverse(entry) = st.heap.pop().expect("peeked entry exists");
+                    // Evict completed key so `latest_seq` never grows unboundedly.
+                    if st.latest_seq.get(&entry.key) == Some(&entry.seq) {
+                        st.latest_seq.remove(&entry.key);
+                        break Some(entry);
+                    }
+                    continue;
+                }
+
+                let wait = top.deadline.saturating_duration_since(now);
+                st = match cvar.wait_timeout(st, wait) {
+                    Ok((g, _)) => g,
+                    Err(poisoned) => poisoned.into_inner().0,
+                };
+            }
+        };
+
+        if let Some(entry) = ready {
+            if let Some((tracker, token)) = &entry.ownership
+                && !tracker.is_current(token)
+            {
+                continue;
+            }
+            let _ = entry.pool.enqueue(entry.task);
+        }
     }
 }
 
@@ -269,9 +502,9 @@ pub struct CoreRuntime {
     file_io: WorkerPool,
     scan: WorkerPool,
 
+    debounce: DebounceScheduler,
     repo_locks: Arc<RepoLockTable>,
-    in_flight_dedup: Arc<Mutex<HashSet<(PoolKind, String)>>>,
-    debounce_seqs: Arc<Mutex<HashMap<String, u64>>>,
+    dedup: Arc<Mutex<DedupState>>,
     next_debounce_seq: AtomicU64,
     shutting_down: AtomicBool,
 }
@@ -298,9 +531,9 @@ impl CoreRuntime {
             // File I/O is strictly single-threaded FIFO to preserve save/rename/delete ordering.
             file_io: WorkerPool::new(PoolKind::FileIo, 1),
             scan: WorkerPool::new(PoolKind::Scan, config.scan_workers),
+            debounce: DebounceScheduler::new(),
             repo_locks: Arc::clone(global_repo_locks()),
-            in_flight_dedup: Arc::new(Mutex::new(HashSet::new())),
-            debounce_seqs: Arc::new(Mutex::new(HashMap::new())),
+            dedup: Arc::new(Mutex::new(DedupState::default())),
             next_debounce_seq: AtomicU64::new(1),
             shutting_down: AtomicBool::new(false),
         }
@@ -326,86 +559,65 @@ impl CoreRuntime {
             return SubmitOutcome::SkippedStale;
         }
 
+        let ownership = options.ownership;
+        let pool_handle = self.pool_ref(pool).handle();
+
         let dedup_guard = if let Some(key) = options.dedup_key {
             let entry = (pool, key);
-            let mut set = match self.in_flight_dedup.lock() {
+            let mut state = match self.dedup.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            if !set.insert(entry.clone()) {
-                return SubmitOutcome::Deduplicated;
+            if !state.in_flight.insert(entry.clone()) {
+                match options.coalesce_mode {
+                    CoalesceMode::DropDuplicate => return SubmitOutcome::Deduplicated,
+                    CoalesceMode::RerunLatest => {
+                        let own = ownership;
+                        let coalesced_task: BoxedTask = Box::new(move || {
+                            if let Some((tracker, token)) = &own
+                                && !tracker.is_current(token)
+                            {
+                                return;
+                            }
+                            task();
+                        });
+                        state
+                            .pending_rerun
+                            .insert(entry, (pool_handle, coalesced_task));
+                        return SubmitOutcome::Coalesced;
+                    }
+                }
             }
             Some(DedupGuard {
-                in_flight: Arc::clone(&self.in_flight_dedup),
+                state: Arc::clone(&self.dedup),
                 entry,
             })
         } else {
             None
         };
 
-        let debounce_spec = options.debounce.map(|(key, delay)| {
-            let seq = self.next_debounce_seq.fetch_add(1, Ordering::AcqRel);
-            {
-                let mut map = match self.debounce_seqs.lock() {
-                    Ok(g) => g,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                map.insert(key.clone(), seq);
-            }
-            (key, seq, delay, Arc::clone(&self.debounce_seqs))
-        });
-
-        let ownership = options.ownership;
-
+        let ownership_for_exec = ownership.clone();
         let wrapped: BoxedTask = Box::new(move || {
             let _dedup = dedup_guard;
-
-            if let Some((key, seq, delay, seqs)) = debounce_spec {
-                let deadline = Instant::now() + delay;
-                while Instant::now() < deadline {
-                    // Check early whether a newer submission already superseded us.
-                    let current_seq = {
-                        let map = match seqs.lock() {
-                            Ok(g) => g,
-                            Err(poisoned) => poisoned.into_inner(),
-                        };
-                        map.get(&key).copied()
-                    };
-                    if current_seq != Some(seq) {
-                        return;
-                    }
-                    if let Some((tracker, token)) = &ownership
-                        && !tracker.is_current(token)
-                    {
-                        return;
-                    }
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    thread::sleep(remaining.min(Duration::from_millis(10)));
-                }
-
-                // Final check right before running
-                let latest = {
-                    let map = match seqs.lock() {
-                        Ok(g) => g,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    map.get(&key).copied()
-                };
-                if latest != Some(seq) {
-                    return;
-                }
-            }
-
-            if let Some((tracker, token)) = &ownership
+            if let Some((tracker, token)) = &ownership_for_exec
                 && !tracker.is_current(token)
             {
                 return;
             }
-
             task();
         });
 
-        if self.pool_ref(pool).enqueue(wrapped) {
+        if let Some((key, delay)) = options.debounce {
+            let seq = self.next_debounce_seq.fetch_add(1, Ordering::AcqRel);
+            if self
+                .debounce
+                .schedule(key, seq, delay, pool_handle, ownership, wrapped)
+            {
+                SubmitOutcome::Queued
+            } else {
+                SubmitOutcome::Shutdown
+            }
+        } else if pool_handle.enqueue(wrapped) {
             SubmitOutcome::Queued
         } else {
             SubmitOutcome::Shutdown
@@ -446,11 +658,13 @@ impl CoreRuntime {
         self.submit(PoolKind::FileIo, TaskOptions::default(), task)
     }
 
-    /// Gracefully drains and stops all worker pools.
+    /// Gracefully drains and stops the debounce scheduler and all worker pools.
     pub fn shutdown(&mut self) {
         if self.shutting_down.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Drain due debounced tasks first so winning tasks get dispatched before pools close.
+        self.debounce.shutdown();
         self.status.shutdown();
         self.dirty.shutdown();
         self.detail.shutdown();
@@ -630,5 +844,117 @@ mod tests {
         runtime.shutdown();
         let executed = ran_values.lock().unwrap().clone();
         assert_eq!(executed, vec![3]);
+    }
+
+    #[test]
+    fn debounce_does_not_starve_single_worker_pool() {
+        let cfg = RuntimeConfig {
+            detail_workers: 1,
+            ..RuntimeConfig::default()
+        };
+        let mut runtime = CoreRuntime::new(cfg);
+
+        // Schedule 5 long-debounced tasks on a 1-worker Detail pool.
+        for idx in 0..5 {
+            runtime.submit(
+                PoolKind::Detail,
+                TaskOptions {
+                    debounce: Some((format!("slow_{idx}"), Duration::from_millis(120))),
+                    ..TaskOptions::default()
+                },
+                || {},
+            );
+        }
+
+        // An immediate task on the same 1-worker pool must run promptly without waiting 120ms.
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_worker = Arc::clone(&done);
+        let start = Instant::now();
+        runtime.submit(PoolKind::Detail, TaskOptions::default(), move || {
+            let (lock, cvar) = &*done_worker;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        });
+
+        let (lock, cvar) = &*done;
+        let mut finished = lock.lock().unwrap();
+        while !*finished {
+            let (g, timeout) = cvar
+                .wait_timeout(finished, Duration::from_millis(80))
+                .unwrap();
+            finished = g;
+            assert!(
+                !timeout.timed_out(),
+                "immediate task was starved by pending debounced tasks"
+            );
+        }
+        assert!(start.elapsed() < Duration::from_millis(100));
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn rerun_latest_coalesces_trailing_updates_without_dropping_them() {
+        let mut runtime = CoreRuntime::with_defaults();
+        let gate = Arc::new(Barrier::new(2));
+        let gate_worker = Arc::clone(&gate);
+        let log = Arc::new(Mutex::new(Vec::new()));
+
+        let log1 = Arc::clone(&log);
+        let first = runtime.submit(
+            PoolKind::Status,
+            TaskOptions {
+                dedup_key: Some("status:wt#9".into()),
+                coalesce_mode: CoalesceMode::RerunLatest,
+                ..TaskOptions::default()
+            },
+            move || {
+                log1.lock().unwrap().push(1u32);
+                gate_worker.wait();
+            },
+        );
+        assert_eq!(first, SubmitOutcome::Queued);
+
+        // Two updates arrive while first is in-flight; 2 should be superseded by 3, and 3 must run.
+        let log2 = Arc::clone(&log);
+        let second = runtime.submit(
+            PoolKind::Status,
+            TaskOptions {
+                dedup_key: Some("status:wt#9".into()),
+                coalesce_mode: CoalesceMode::RerunLatest,
+                ..TaskOptions::default()
+            },
+            move || {
+                log2.lock().unwrap().push(2u32);
+            },
+        );
+        assert_eq!(second, SubmitOutcome::Coalesced);
+
+        let log3 = Arc::clone(&log);
+        let third = runtime.submit(
+            PoolKind::Status,
+            TaskOptions {
+                dedup_key: Some("status:wt#9".into()),
+                coalesce_mode: CoalesceMode::RerunLatest,
+                ..TaskOptions::default()
+            },
+            move || {
+                log3.lock().unwrap().push(3u32);
+            },
+        );
+        assert_eq!(third, SubmitOutcome::Coalesced);
+
+        gate.wait();
+        runtime.shutdown();
+        assert_eq!(*log.lock().unwrap(), vec![1, 3]);
+    }
+
+    #[test]
+    fn default_config_scales_within_expected_bounds() {
+        let cfg = RuntimeConfig::default();
+        assert!((4..=8).contains(&cfg.status_workers));
+        assert!((2..=3).contains(&cfg.dirty_workers));
+        assert!((3..=4).contains(&cfg.detail_workers));
+        assert!((4..=6).contains(&cfg.fetch_workers));
+        assert_eq!(cfg.auto_fetch_workers, 2);
     }
 }

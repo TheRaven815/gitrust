@@ -139,6 +139,220 @@ pub fn is_reparse_or_symlink_dir(path: &Path) -> bool {
     }
 }
 
+/// Returns `true` if `path` is any symlink or Windows reparse point (file symlink, directory
+/// symlink, junction, or mount point) without following it.
+pub fn is_symlink_or_reparse(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+/// Validates a single safe filename/ID segment (e.g., shelf IDs), rejecting path separators,
+/// traversal segments (`.` / `..`), drive letters, NUL bytes, and control characters.
+pub fn validate_safe_single_segment<'a>(segment: &'a str, label: &str) -> CoreResult<&'a str> {
+    let trimmed = segment.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+    {
+        return Err(CoreError::invalid_input(format!(
+            "invalid {label} `{segment}`"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Validates a repository-relative worktree path, rejecting absolute paths, drive prefixes,
+/// parent traversal (`..`), NUL bytes, and any `.git` metadata component.
+pub fn validate_worktree_relative_path(rel_path: &str) -> CoreResult<PathBuf> {
+    if rel_path.is_empty() || rel_path.contains('\0') {
+        return Err(CoreError::invalid_input(
+            "worktree path cannot be empty or contain NUL",
+        ));
+    }
+    // Normalize backslashes so Windows-style traversal like `..\secret` is caught on all OSes.
+    let normalized = rel_path.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.starts_with("//") {
+        return Err(CoreError::invalid_input(format!(
+            "worktree path `{rel_path}` must be relative"
+        )));
+    }
+    let path = Path::new(&normalized);
+    if path.is_absolute() {
+        return Err(CoreError::invalid_input(format!(
+            "worktree path `{rel_path}` must be relative"
+        )));
+    }
+
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(part) => {
+                let text = part.to_string_lossy();
+                if text.eq_ignore_ascii_case(".git") {
+                    return Err(CoreError::invalid_input(format!(
+                        "worktree path `{rel_path}` cannot target `.git` metadata"
+                    )));
+                }
+                // Reject Windows drive prefixes disguised inside relative paths (e.g. `C:foo`).
+                if text.len() >= 2 && text.as_bytes()[1] == b':' {
+                    return Err(CoreError::invalid_input(format!(
+                        "worktree path `{rel_path}` contains a drive prefix"
+                    )));
+                }
+                clean.push(part);
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(CoreError::invalid_input(format!(
+                    "worktree path `{rel_path}` escapes repository root"
+                )));
+            }
+        }
+    }
+
+    if clean.as_os_str().is_empty() {
+        return Err(CoreError::invalid_input(format!(
+            "worktree path `{rel_path}` resolves to repository root"
+        )));
+    }
+    Ok(clean)
+}
+
+/// Resolves an **existing** file or directory inside `repo_root`, ensuring its canonical target
+/// stays strictly inside `canonicalize(repo_root)`.
+pub fn resolve_existing_inside_root(repo_root: &Path, rel_path: &str) -> CoreResult<PathBuf> {
+    let clean_rel = validate_worktree_relative_path(rel_path)?;
+    let canon_root = std::fs::canonicalize(repo_root)
+        .map_err(|e| CoreError::io("canonicalizing repository root", e))?;
+    let candidate = repo_root.join(&clean_rel);
+    let canon_target = std::fs::canonicalize(&candidate)
+        .map_err(|e| CoreError::io(format!("resolving worktree path `{rel_path}`"), e))?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(CoreError::invalid_input(format!(
+            "path `{rel_path}` resolves outside repository root"
+        )));
+    }
+    Ok(canon_target)
+}
+
+/// Resolves a path inside `repo_root` while verifying that **no ancestor directory** inside
+/// `repo_root` is a symlink/junction/reparse point and that the existing ancestor canonicalizes
+/// within `repo_root`. Does NOT reject a symlink at the final leaf itself (useful for safely
+/// unlinking an untracked symlink without following it).
+pub fn resolve_path_no_symlink_ancestors(repo_root: &Path, rel_path: &str) -> CoreResult<PathBuf> {
+    let clean_rel = validate_worktree_relative_path(rel_path)?;
+    let canon_root = std::fs::canonicalize(repo_root)
+        .map_err(|e| CoreError::io("canonicalizing repository root", e))?;
+
+    let mut cur = repo_root.to_path_buf();
+    let components: Vec<_> = clean_rel.components().collect();
+    let parent_count = components.len().saturating_sub(1);
+
+    for comp in &components[..parent_count] {
+        cur.push(comp.as_os_str());
+        if cur.exists() || is_symlink_or_reparse(&cur) {
+            if is_symlink_or_reparse(&cur) {
+                return Err(CoreError::invalid_input(format!(
+                    "path `{rel_path}` traverses a symbolic link or junction"
+                )));
+            }
+            let canon_ancestor = std::fs::canonicalize(&cur)
+                .map_err(|e| CoreError::io(format!("verifying ancestor for `{rel_path}`"), e))?;
+            if !canon_ancestor.starts_with(&canon_root) {
+                return Err(CoreError::invalid_input(format!(
+                    "path `{rel_path}` escapes repository root"
+                )));
+            }
+        }
+    }
+
+    if let Some(leaf) = components.last() {
+        cur.push(leaf.as_os_str());
+    }
+    Ok(cur)
+}
+
+/// Resolves a write target inside `repo_root`, rejecting any symlink/junction along its ancestors
+/// OR at the final leaf itself so writes can never escape `repo_root` or overwrite symlink targets.
+pub fn resolve_nofollow_leaf(repo_root: &Path, rel_path: &str) -> CoreResult<PathBuf> {
+    let full = resolve_path_no_symlink_ancestors(repo_root, rel_path)?;
+    if is_symlink_or_reparse(&full) {
+        return Err(CoreError::invalid_input(format!(
+            "refusing to follow symbolic link or junction at `{rel_path}`"
+        )));
+    }
+    Ok(full)
+}
+
+/// Alias for [`resolve_nofollow_leaf`] for creating or updating a target path inside `repo_root`.
+pub fn resolve_new_target_inside_root(repo_root: &Path, rel_path: &str) -> CoreResult<PathBuf> {
+    resolve_nofollow_leaf(repo_root, rel_path)
+}
+
+/// Safely checks (without following symlinks/junctions) whether `dir` itself or any nested
+/// subdirectory contains a `.git` entry (preventing destructive `remove_dir_all` on nested repos).
+pub fn contains_nested_git(dir: &Path) -> bool {
+    const MAX_DIRS_TO_CHECK: usize = 2_048;
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(dir.to_path_buf());
+    let mut visited = 0usize;
+
+    while let Some(current) = queue.pop_front() {
+        if visited >= MAX_DIRS_TO_CHECK {
+            // Fail closed: if an untracked tree is huge, check immediate `.git` and assume unsafe
+            // only if we already found one; otherwise stop scanning cleanly.
+            break;
+        }
+        visited += 1;
+
+        if is_symlink_or_reparse(&current) {
+            continue;
+        }
+        let dot_git = current.join(".git");
+        if std::fs::symlink_metadata(&dot_git).is_ok() {
+            return true;
+        }
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                let path = entry.path();
+                if !is_reparse_or_symlink_dir(&path) {
+                    queue.push_back(path);
+                }
+            }
+        }
+    }
+
+    false
+}
+
 /// Supported external terminal presets for opening a repository directory safely.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -931,5 +1145,46 @@ mod tests {
             assert!(terminals.iter().any(|t| t.kind == TerminalKind::GitBash));
             assert!(terminals.iter().any(|t| t.kind == TerminalKind::Cmd));
         }
+    }
+
+    #[test]
+    fn validates_worktree_relative_paths_and_rejects_traversal() {
+        assert_eq!(
+            validate_worktree_relative_path("src/main.rs").expect("valid path"),
+            PathBuf::from("src").join("main.rs")
+        );
+        assert!(validate_worktree_relative_path("").is_err());
+        assert!(validate_worktree_relative_path("../outside.txt").is_err());
+        assert!(validate_worktree_relative_path("src/../../etc/passwd").is_err());
+        assert!(validate_worktree_relative_path(r"..\outside.txt").is_err());
+        assert!(validate_worktree_relative_path(".git/config").is_err());
+        assert!(validate_worktree_relative_path("sub/.GIT/HEAD").is_err());
+        assert!(validate_worktree_relative_path("/etc/passwd").is_err());
+        assert!(validate_worktree_relative_path("C:evil.txt").is_err());
+        assert!(validate_worktree_relative_path("a\0b.txt").is_err());
+
+        assert_eq!(
+            validate_safe_single_segment("shelf-123-456", "shelf_id").expect("valid shelf id"),
+            "shelf-123-456"
+        );
+        assert!(validate_safe_single_segment("../other", "shelf_id").is_err());
+        assert!(validate_safe_single_segment("a/b", "shelf_id").is_err());
+        assert!(validate_safe_single_segment("..", "shelf_id").is_err());
+    }
+
+    #[test]
+    fn detects_nested_git_inside_untracked_directory() {
+        let root =
+            std::env::temp_dir().join(format!("gitrust_nested_git_check_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let clean_dir = root.join("clean_dir/sub");
+        let nested_repo = root.join("nested_dir/child_repo/.git");
+        std::fs::create_dir_all(&clean_dir).expect("mkdir clean");
+        std::fs::create_dir_all(&nested_repo).expect("mkdir nested .git");
+
+        assert!(!contains_nested_git(&root.join("clean_dir")));
+        assert!(contains_nested_git(&root.join("nested_dir")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -2,7 +2,9 @@
 //! search (`author:`, `branch:`, `after:`, `before:`, `path:`, SHA, keyword), commit graph lane
 //! & cubic-bezier edge layout algorithm, tiered TR/EN timestamps, and commit detail inspection.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::CoreResult;
@@ -23,11 +25,21 @@ pub enum CommitRefKind {
     Tag,
 }
 
+/// Commit log traversal scope (HEAD only, all branches/refs, or a specific branch/ref).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub enum HistoryScope {
+    #[default]
+    Head,
+    AllBranches,
+    Ref(String),
+}
+
 /// Structured query for filtering and paginating commit history.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryQuery {
     pub limit: usize,
     pub skip: usize,
+    pub scope: HistoryScope,
     pub keyword: Option<String>,
     pub sha_prefix: Option<String>,
     pub author: Option<String>,
@@ -42,6 +54,7 @@ impl Default for HistoryQuery {
         Self {
             limit: DEFAULT_HISTORY_PAGE_SIZE,
             skip: 0,
+            scope: HistoryScope::Head,
             keyword: None,
             sha_prefix: None,
             author: None,
@@ -147,6 +160,8 @@ pub struct CommitDetail {
     pub containing_branches: Vec<String>,
     pub containing_tags: Vec<String>,
     pub changed_files: Vec<CommitFileChange>,
+    /// For merge commits (`parents.len() > 1`), per-parent changed file lists `(parent_sha, files)`.
+    pub parent_diffs: Vec<(String, Vec<CommitFileChange>)>,
 }
 
 /// Loads a paginated slice of commits via fast NUL-delimited `git log` and computes lane graph
@@ -168,7 +183,17 @@ pub fn load_commit_history(repo_root: &Path, query: &HistoryQuery) -> CoreResult
     if let Some(branch) = &query.branch {
         cmd = cmd.arg(branch);
     } else if query.sha_prefix.is_none() {
-        cmd = cmd.arg("HEAD");
+        match &query.scope {
+            HistoryScope::Head => {
+                cmd = cmd.arg("HEAD");
+            }
+            HistoryScope::AllBranches => {
+                cmd = cmd.arg("--all");
+            }
+            HistoryScope::Ref(ref_name) => {
+                cmd = cmd.arg(ref_name);
+            }
+        }
     }
 
     if let Some(author) = &query.author {
@@ -207,6 +232,7 @@ pub fn load_commit_history(repo_root: &Path, query: &HistoryQuery) -> CoreResult
     if has_more {
         commits.truncate(query.limit);
     }
+    hydrate_exact_commit_refs(&dirs.worktree_root, &dirs.git_dir, &mut commits);
     let next_skip = query.skip + commits.len();
     let graph_rows = compute_commit_graph(&commits);
 
@@ -216,6 +242,111 @@ pub fn load_commit_history(repo_root: &Path, query: &HistoryQuery) -> CoreResult
         has_more,
         next_skip,
     })
+}
+
+/// Replaces heuristic `%D` ref classification with exact `git for-each-ref` namespaces
+/// (`refs/heads/*` -> `LocalBranch`, `refs/remotes/*` -> `RemoteBranch`, `refs/tags/*` -> `Tag`,
+/// peeling annotated tags via `%(*objectname)`), so local branches containing `/` (e.g. `feat/login`)
+/// are never misclassified as remote branches.
+fn hydrate_exact_commit_refs(worktree_root: &Path, git_dir: &Path, commits: &mut [CommitRecord]) {
+    if commits.is_empty() {
+        return;
+    }
+
+    let head_oid = GitCommand::in_repo(worktree_root)
+        .anchored_git_dir(git_dir)
+        .read_only()
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output()
+        .ok()
+        .filter(crate::git_cli::GitOutput::success)
+        .map(|o| o.stdout_lossy().trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let head_branch = GitCommand::in_repo(worktree_root)
+        .anchored_git_dir(git_dir)
+        .read_only()
+        .args(["symbolic-ref", "--short", "--quiet", "HEAD"])
+        .output()
+        .ok()
+        .filter(crate::git_cli::GitOutput::success)
+        .map(|o| o.stdout_lossy().trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let Ok(ref_out) = GitCommand::in_repo(worktree_root)
+        .anchored_git_dir(git_dir)
+        .read_only()
+        .args([
+            "for-each-ref",
+            "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ])
+        .output()
+    else {
+        return;
+    };
+    if !ref_out.success() {
+        return;
+    }
+
+    let mut by_oid: HashMap<String, Vec<(CommitRefKind, String)>> = HashMap::new();
+    for line in ref_out.stdout_lossy().lines() {
+        let mut cols = line.split('\0');
+        let full_ref = cols.next().unwrap_or("").trim();
+        let obj_oid = cols.next().unwrap_or("").trim();
+        let peeled_oid = cols.next().unwrap_or("").trim();
+        let symref = cols.next().unwrap_or("").trim();
+        if full_ref.is_empty() || !symref.is_empty() || full_ref.ends_with("/HEAD") {
+            continue;
+        }
+        let target_oid = if peeled_oid.is_empty() {
+            obj_oid
+        } else {
+            peeled_oid
+        };
+        if target_oid.is_empty() {
+            continue;
+        }
+
+        let mapped = if let Some(local) = full_ref.strip_prefix("refs/heads/") {
+            (!local.is_empty()).then(|| (CommitRefKind::LocalBranch, local.to_string()))
+        } else if let Some(remote) = full_ref.strip_prefix("refs/remotes/") {
+            (!remote.is_empty() && remote.contains('/'))
+                .then(|| (CommitRefKind::RemoteBranch, remote.to_string()))
+        } else if let Some(tag) = full_ref.strip_prefix("refs/tags/") {
+            (!tag.is_empty()).then(|| (CommitRefKind::Tag, tag.to_string()))
+        } else {
+            None
+        };
+
+        if let Some(item) = mapped {
+            by_oid.entry(target_oid.to_string()).or_default().push(item);
+        }
+    }
+
+    for commit in commits {
+        let mut exact_refs = Vec::new();
+        let is_head_commit = head_oid.as_deref() == Some(commit.sha.as_str());
+        commit.is_head = is_head_commit;
+        if is_head_commit {
+            let label = head_branch.clone().unwrap_or_else(|| "HEAD".to_string());
+            exact_refs.push((CommitRefKind::Head, label));
+        }
+        if let Some(list) = by_oid.get(&commit.sha) {
+            for (kind, name) in list {
+                if is_head_commit
+                    && *kind == CommitRefKind::LocalBranch
+                    && head_branch.as_deref() == Some(name.as_str())
+                {
+                    continue;
+                }
+                exact_refs.push((*kind, name.clone()));
+            }
+        }
+        commit.refs = exact_refs;
+    }
 }
 
 /// Parses `%H%x00%P%x00%an%x00%as%x00%at%x00%D%x00%s%x1e` output into [`CommitRecord`] items.
@@ -441,11 +572,45 @@ pub fn split_conventional_prefix(summary: &str) -> (Option<&str>, &str) {
     (None, summary)
 }
 
+/// Returns the local system UTC offset in seconds using SQLite's OS-backed `localtime` modifier
+/// (zero `unsafe`, cross-platform).
+fn local_utc_offset_secs() -> i64 {
+    static OFFSET: OnceLock<i64> = OnceLock::new();
+    *OFFSET.get_or_init(|| {
+        rusqlite::Connection::open_in_memory()
+            .and_then(|conn| {
+                conn.query_row(
+                    "SELECT CAST(strftime('%s', datetime('now', 'localtime')) AS INTEGER) - CAST(strftime('%s', 'now') AS INTEGER)",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .unwrap_or(0)
+    })
+}
+
 /// Formats a commit Unix timestamp into a localized tiered relative label (`Az önce`, `5 dk önce`,
-/// `Bugün 14:20`, `Dün`, or `YYYY-MM-DD`).
+/// `Bugün 14:20`, `Dün`, or `YYYY-MM-DD`) in the user's local timezone.
 pub fn format_relative_timestamp(
     unix_secs: i64,
     now_secs: i64,
+    iso_date: &str,
+    locale: Locale,
+) -> String {
+    format_relative_timestamp_with_offset(
+        unix_secs,
+        now_secs,
+        local_utc_offset_secs(),
+        iso_date,
+        locale,
+    )
+}
+
+/// Deterministic helper for [`format_relative_timestamp`] accepting an explicit UTC offset in seconds.
+pub fn format_relative_timestamp_with_offset(
+    unix_secs: i64,
+    now_secs: i64,
+    tz_offset_secs: i64,
     iso_date: &str,
     locale: Locale,
 ) -> String {
@@ -464,11 +629,19 @@ pub fn format_relative_timestamp(
         };
     }
     if diff < 86_400 {
-        let hours = (unix_secs.rem_euclid(86_400)) / 3600;
-        let mins = (unix_secs.rem_euclid(3600)) / 60;
+        let local_secs = unix_secs.saturating_add(tz_offset_secs);
+        let now_local_secs = now_secs.saturating_add(tz_offset_secs);
+        if local_secs.div_euclid(86_400) == now_local_secs.div_euclid(86_400) {
+            let hours = local_secs.rem_euclid(86_400) / 3600;
+            let mins = local_secs.rem_euclid(3600) / 60;
+            return match locale {
+                Locale::Tr => format!("Bugün {hours:02}:{mins:02}"),
+                Locale::En => format!("Today {hours:02}:{mins:02}"),
+            };
+        }
         return match locale {
-            Locale::Tr => format!("Bugün {hours:02}:{mins:02}"),
-            Locale::En => format!("Today {hours:02}:{mins:02}"),
+            Locale::Tr => "Dün".to_string(),
+            Locale::En => "Yesterday".to_string(),
         };
     }
     if diff < 2 * 86_400 {
@@ -496,6 +669,7 @@ pub fn current_unix_secs() -> i64 {
 
 /// Loads full commit detail (message body, changed files with line stats, and containing branches
 /// and tags) for the Commit Inspector panel.
+#[allow(clippy::too_many_lines)]
 pub fn load_commit_detail(repo_root: &Path, commit_sha: &str) -> CoreResult<CommitDetail> {
     let dirs = resolve_git_dirs(repo_root)?;
 
@@ -556,42 +730,58 @@ pub fn load_commit_detail(repo_root: &Path, commit_sha: &str) -> CoreResult<Comm
         }
     }
 
-    let containing_branches = GitCommand::in_repo(&dirs.worktree_root)
-        .env("GIT_OPTIONAL_LOCKS", "0")
+    // Single `for-each-ref --contains` call retrieves both containing branches and tags.
+    let mut containing_branches = Vec::new();
+    let mut containing_tags = Vec::new();
+    let contains_out = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only()
         .args([
-            "branch",
-            "--all",
-            "--contains",
-            commit_sha,
+            "for-each-ref",
+            &format!("--contains={commit_sha}"),
             "--format=%(refname)%00%(symref)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
         ])
         .run_stdout_string()
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            let mut cols = line.split('\0');
-            let full_ref = cols.next().unwrap_or("").trim();
-            let symref = cols.next().unwrap_or("").trim();
-            if full_ref.is_empty() || !symref.is_empty() || full_ref.ends_with("/HEAD") {
-                return None;
+        .unwrap_or_default();
+    for line in contains_out.lines() {
+        let mut cols = line.split('\0');
+        let full_ref = cols.next().unwrap_or("").trim();
+        let symref = cols.next().unwrap_or("").trim();
+        if full_ref.is_empty() || !symref.is_empty() || full_ref.ends_with("/HEAD") {
+            continue;
+        }
+        if let Some(local) = full_ref.strip_prefix("refs/heads/") {
+            if !local.is_empty() {
+                containing_branches.push(local.to_string());
             }
-            full_ref
-                .strip_prefix("refs/heads/")
-                .or_else(|| full_ref.strip_prefix("refs/remotes/"))
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        })
-        .collect();
+        } else if let Some(remote) = full_ref.strip_prefix("refs/remotes/") {
+            if !remote.is_empty() {
+                containing_branches.push(remote.to_string());
+            }
+        } else if let Some(tag) = full_ref.strip_prefix("refs/tags/")
+            && !tag.is_empty()
+        {
+            containing_tags.push(tag.to_string());
+        }
+    }
 
-    let containing_tags = GitCommand::in_repo(&dirs.worktree_root)
-        .args(["tag", "--contains", commit_sha])
-        .run_stdout_string()
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .collect();
+    // For merge commits, compute per-parent changed files so the inspector can show changes vs each parent.
+    let mut parent_diffs = Vec::new();
+    if parents.len() > 1 {
+        for parent_sha in &parents {
+            if let Ok(files) = load_commit_files_against_parent(
+                &dirs.worktree_root,
+                &dirs.git_dir,
+                parent_sha,
+                commit_sha,
+            ) {
+                parent_diffs.push((parent_sha.clone(), files));
+            }
+        }
+    }
 
     Ok(CommitDetail {
         sha: commit_sha.to_string(),
@@ -600,7 +790,65 @@ pub fn load_commit_detail(repo_root: &Path, commit_sha: &str) -> CoreResult<Comm
         containing_branches,
         containing_tags,
         changed_files,
+        parent_diffs,
     })
+}
+
+/// Lists changed files between `parent_sha` and `commit_sha` (used for merge-commit per-parent inspection).
+pub fn load_commit_files_against_parent(
+    worktree_root: &Path,
+    git_dir: &Path,
+    parent_sha: &str,
+    commit_sha: &str,
+) -> CoreResult<Vec<CommitFileChange>> {
+    let status_out = GitCommand::in_repo(worktree_root)
+        .anchored_git_dir(git_dir)
+        .read_only()
+        .args([
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--name-status",
+            "-M",
+            "-z",
+            parent_sha,
+            commit_sha,
+        ])
+        .run_checked()?;
+
+    let numstat_out = GitCommand::in_repo(worktree_root)
+        .anchored_git_dir(git_dir)
+        .read_only()
+        .args([
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--numstat",
+            "-M",
+            parent_sha,
+            commit_sha,
+        ])
+        .run_stdout_string()
+        .unwrap_or_default();
+
+    let mut stat_map = HashMap::<String, (u32, u32)>::new();
+    for line in numstat_out.lines() {
+        let mut cols = line.splitn(3, '\t');
+        let adds = cols.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        let dels = cols.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+        if let Some(p) = cols.next() {
+            stat_map.insert(p.trim().to_string(), (adds, dels));
+        }
+    }
+
+    let mut changed_files = parse_diff_tree_name_status_z(&status_out.stdout);
+    for file in &mut changed_files {
+        if let Some(&(a, d)) = stat_map.get(&file.path) {
+            file.additions = a;
+            file.deletions = d;
+        }
+    }
+    Ok(changed_files)
 }
 
 fn parse_diff_tree_name_status_z(raw: &[u8]) -> Vec<CommitFileChange> {
@@ -680,6 +928,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn loads_paginated_history_computes_merge_graph_and_inspects_commit() {
         let dir = std::env::temp_dir().join(format!("gitrust_hist_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -770,6 +1019,54 @@ mod tests {
         assert_eq!(ts_tr, "Az önce");
         let ts_en = format_relative_timestamp(1000, 1300, "2026-01-01", Locale::En);
         assert_eq!(ts_en, "5m ago");
+
+        // Verify slashed local branch `feat/x` is classified as LocalBranch, NOT RemoteBranch!
+        let all_commits = load_commit_history(
+            &dir,
+            &HistoryQuery {
+                limit: 10,
+                skip: 0,
+                ..HistoryQuery::default()
+            },
+        )
+        .expect("all commits");
+        let feat_commit = all_commits
+            .commits
+            .iter()
+            .find(|c| c.summary == "feat: add x")
+            .expect("feat/x commit");
+        assert!(
+            feat_commit
+                .refs
+                .contains(&(CommitRefKind::LocalBranch, "feat/x".to_string())),
+            "slashed local branch must be LocalBranch, got {:?}",
+            feat_commit.refs
+        );
+
+        // Verify timezone offset applies to Today HH:MM formatting (UTC 10:15 + UTC+3 => 13:15).
+        let base_day = 1_700_000_000_i64 - (1_700_000_000_i64 % 86_400);
+        let utc_10_15 = base_day + 10 * 3600 + 15 * 60;
+        let now_14_00 = base_day + 14 * 3600;
+        assert_eq!(
+            format_relative_timestamp_with_offset(
+                utc_10_15,
+                now_14_00,
+                3 * 3600,
+                "2026-01-01",
+                Locale::En
+            ),
+            "Today 13:15"
+        );
+        assert_eq!(
+            format_relative_timestamp_with_offset(
+                utc_10_15,
+                now_14_00,
+                -5 * 3600,
+                "2026-01-01",
+                Locale::Tr
+            ),
+            "Bugün 05:15"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

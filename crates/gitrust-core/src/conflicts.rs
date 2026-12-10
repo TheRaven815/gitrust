@@ -6,21 +6,221 @@
 //! resolution actions including binary and modify/delete conflicts.
 
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
+use crate::platform::{resolve_nofollow_leaf, strip_verbatim_prefix};
+use crate::runtime::repo_write_lock;
 use crate::worktree::resolve_git_dirs;
+
+/// Directory name under `<git_dir>` storing persistent interactive rebase messages and editor
+/// script across multi-step conflict pauses and app restarts.
+pub(crate) const REBASE_MSG_DIR_NAME: &str = "gitrust-rebase-msgs";
+
+/// Returns a shell-escaped `sh '<git_dir>/gitrust-rebase-msgs/editor.sh'` command if a persistent
+/// rebase message editor exists for this repository.
+pub(crate) fn rebase_editor_command(git_dir: &Path) -> Option<String> {
+    let editor = git_dir.join(REBASE_MSG_DIR_NAME).join("editor.sh");
+    if editor.is_file() {
+        Some(format!("sh {}", shell_quote_path(&editor)))
+    } else {
+        None
+    }
+}
+
+/// Removes `<git_dir>/gitrust-rebase-msgs` once an interactive rebase finishes or is aborted.
+pub(crate) fn cleanup_rebase_msg_dir(git_dir: &Path) {
+    let msg_dir = git_dir.join(REBASE_MSG_DIR_NAME);
+    if msg_dir.exists() {
+        let _ = std::fs::remove_dir_all(&msg_dir);
+    }
+}
+
+pub(crate) fn shell_quote_path(path: &Path) -> String {
+    let clean = strip_verbatim_prefix(path);
+    let posix = clean.to_string_lossy().replace('\\', "/");
+    format!("'{}'", posix.replace('\'', "'\\''"))
+}
+
+/// Choice for resolving a single conflict block inside a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockSideChoice {
+    Ours,
+    Theirs,
+    BothOursFirst,
+    BothTheirsFirst,
+}
+
+/// Parsed conflict marker block (`merge` or `diff3` `|||||||` format) with exact byte offsets
+/// so block-by-block resolution preserves surrounding text and CRLF/LF endings losslessly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictBlock {
+    pub index: usize,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub ours: String,
+    pub base: Option<String>,
+    pub theirs: String,
+    pub has_crlf: bool,
+}
+
+/// Detects whether a repository uses Git's `reftable` ref storage backend (zero subprocess).
+pub fn is_reftable_repo(git_dir: &Path) -> bool {
+    if git_dir.join("reftable").is_dir() {
+        return true;
+    }
+    if let Ok(head) = std::fs::read_to_string(git_dir.join("HEAD"))
+        && head.trim() == "ref: refs/heads/.invalid"
+    {
+        return true;
+    }
+    false
+}
+
+/// Parses all unresolved standard Git (`merge` and `diff3`) conflict blocks in `content`.
+pub fn unresolved_conflict_blocks(content: &str) -> Vec<ConflictBlock> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Outside,
+        InOurs,
+        InBase,
+        InTheirs,
+    }
+
+    let mut blocks = Vec::new();
+    let mut offset = 0usize;
+    let mut state = State::Outside;
+    let mut start_byte = 0usize;
+    let mut start_line = 0usize;
+    let mut has_crlf = false;
+    let mut ours = String::new();
+    let mut base: Option<String> = None;
+    let mut theirs = String::new();
+
+    for (line_no, raw_seg) in content.split_inclusive('\n').enumerate() {
+        let seg_len = raw_seg.len();
+        let line_end = offset + seg_len;
+        let without_lf = raw_seg.strip_suffix('\n').unwrap_or(raw_seg);
+        let is_crlf = without_lf.ends_with('\r');
+        let line = without_lf.strip_suffix('\r').unwrap_or(without_lf);
+
+        if line.starts_with("<<<<<<< ") || line == "<<<<<<<" {
+            state = State::InOurs;
+            start_byte = offset;
+            start_line = line_no;
+            has_crlf = is_crlf;
+            ours.clear();
+            base = None;
+            theirs.clear();
+        } else if state == State::InOurs && (line.starts_with("||||||| ") || line == "|||||||") {
+            state = State::InBase;
+            base = Some(String::new());
+            has_crlf |= is_crlf;
+        } else if matches!(state, State::InOurs | State::InBase) && line == "=======" {
+            state = State::InTheirs;
+            has_crlf |= is_crlf;
+        } else if state == State::InTheirs && (line.starts_with(">>>>>>> ") || line == ">>>>>>>") {
+            let idx = blocks.len();
+            blocks.push(ConflictBlock {
+                index: idx,
+                start_byte,
+                end_byte: line_end,
+                start_line,
+                end_line: line_no,
+                ours: std::mem::take(&mut ours),
+                base: base.take(),
+                theirs: std::mem::take(&mut theirs),
+                has_crlf: has_crlf | is_crlf,
+            });
+            state = State::Outside;
+        } else {
+            match state {
+                State::Outside => {}
+                State::InOurs => ours.push_str(raw_seg),
+                State::InBase => {
+                    if let Some(ref mut b) = base {
+                        b.push_str(raw_seg);
+                    }
+                }
+                State::InTheirs => theirs.push_str(raw_seg),
+            }
+        }
+
+        offset = line_end;
+    }
+
+    blocks
+}
+
+/// Resolves the specified conflict block (`block_idx`) in `content` using `choice`, preserving
+/// exact CRLF/LF line endings and all surrounding text.
+pub fn resolve_conflict_block(
+    content: &str,
+    block_idx: usize,
+    choice: BlockSideChoice,
+) -> CoreResult<String> {
+    let blocks = unresolved_conflict_blocks(content);
+    let Some(block) = blocks.get(block_idx) else {
+        return Err(CoreError::invalid_input(format!(
+            "conflict block #{block_idx} not found (remaining: {})",
+            blocks.len()
+        )));
+    };
+    let replacement = match choice {
+        BlockSideChoice::Ours => block.ours.clone(),
+        BlockSideChoice::Theirs => block.theirs.clone(),
+        BlockSideChoice::BothOursFirst => {
+            let mut combined = block.ours.clone();
+            if !combined.is_empty() && !combined.ends_with('\n') && !block.theirs.is_empty() {
+                combined.push_str(if block.has_crlf { "\r\n" } else { "\n" });
+            }
+            combined.push_str(&block.theirs);
+            combined
+        }
+        BlockSideChoice::BothTheirsFirst => {
+            let mut combined = block.theirs.clone();
+            if !combined.is_empty() && !combined.ends_with('\n') && !block.ours.is_empty() {
+                combined.push_str(if block.has_crlf { "\r\n" } else { "\n" });
+            }
+            combined.push_str(&block.ours);
+            combined
+        }
+    };
+
+    let mut out = String::with_capacity(content.len());
+    out.push_str(&content[..block.start_byte]);
+    out.push_str(&replacement);
+    out.push_str(&content[block.end_byte..]);
+    Ok(out)
+}
+
+/// Convenience helper resolving the first remaining conflict block in `content`.
+pub fn resolve_next_conflict_block(content: &str, choice: BlockSideChoice) -> CoreResult<String> {
+    resolve_conflict_block(content, 0, choice)
+}
+
+/// Returns `true` if `content` still contains unresolved standard Git conflict markers.
+pub fn has_conflict_markers(content: &str) -> bool {
+    !unresolved_conflict_blocks(content).is_empty()
+}
 
 /// Kind of interrupted multi-step Git operation currently active in `<git_dir>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum InProgressOpKind {
     Merge,
+    SquashMerge,
     RebaseMerge,
     RebaseApply,
     CherryPick,
     Revert,
+    /// Unmerged index entries present without a sequencer/merge marker (e.g. `rebase --autostash`
+    /// pop conflict or `git apply --3way` conflict).
+    UnmergedIndex,
 }
 
 impl InProgressOpKind {
@@ -38,18 +238,22 @@ impl InProgressOpKind {
     pub const fn label_en(self) -> &'static str {
         match self {
             Self::Merge => "Merge",
+            Self::SquashMerge => "Squash Merge",
             Self::RebaseMerge | Self::RebaseApply => "Rebase",
             Self::CherryPick => "Cherry-Pick",
             Self::Revert => "Revert",
+            Self::UnmergedIndex => "Unmerged Conflicts (Autostash / Apply)",
         }
     }
 
     pub const fn label_tr(self) -> &'static str {
         match self {
             Self::Merge => "Birleştirme (Merge)",
+            Self::SquashMerge => "Squash Birleştirme",
             Self::RebaseMerge | Self::RebaseApply => "Rebase",
             Self::CherryPick => "Cherry-Pick",
             Self::Revert => "Geri Alma (Revert)",
+            Self::UnmergedIndex => "Birleştirilmemiş Çakışmalar (Autostash / Apply)",
         }
     }
 }
@@ -112,22 +316,54 @@ pub enum OpRecoveryOutcome {
     StillConflicted(InProgressOpState),
 }
 
-/// Inspects `<git_dir>` metadata files and unmerged index entries to detect an active
-/// Merge, Rebase, Cherry-Pick, or Revert operation.
+fn resolve_pseudo_ref_oid(worktree_root: &Path, git_dir: &Path, name: &str) -> Option<String> {
+    if !is_reftable_repo(git_dir) {
+        let p = git_dir.join(name);
+        if p.is_file() {
+            return read_trimmed_file(&p);
+        }
+        return None;
+    }
+    let out = GitCommand::in_repo(worktree_root)
+        .anchored_git_dir(git_dir)
+        .read_only()
+        .args(["rev-parse", "--verify", "--quiet", name])
+        .output()
+        .ok()?;
+    if out.success() {
+        let s = out.stdout_lossy().trim().to_string();
+        (!s.is_empty()).then_some(s)
+    } else {
+        None
+    }
+}
+
+/// Inspects `<git_dir>` metadata files (and `rev-parse --verify` on `reftable` repos) plus
+/// unmerged index entries to detect an active Merge, `SquashMerge`, Rebase, Cherry-Pick, Revert,
+/// or `UnmergedIndex` (`rebase --autostash` / `git apply --3way`) state.
 pub fn detect_in_progress_op(repo_root: &Path) -> CoreResult<Option<InProgressOpState>> {
     let dirs = resolve_git_dirs(repo_root)?;
     let git_dir = &dirs.git_dir;
+    let conflicted_files = list_conflicted_files(&dirs.worktree_root)?;
+
+    let merge_head = resolve_pseudo_ref_oid(&dirs.worktree_root, git_dir, "MERGE_HEAD");
+    let cp_head = resolve_pseudo_ref_oid(&dirs.worktree_root, git_dir, "CHERRY_PICK_HEAD");
+    let rev_head = resolve_pseudo_ref_oid(&dirs.worktree_root, git_dir, "REVERT_HEAD");
 
     let kind = if git_dir.join("rebase-merge").is_dir() {
         Some(InProgressOpKind::RebaseMerge)
     } else if git_dir.join("rebase-apply").is_dir() {
         Some(InProgressOpKind::RebaseApply)
-    } else if git_dir.join("MERGE_HEAD").is_file() {
+    } else if merge_head.is_some() {
         Some(InProgressOpKind::Merge)
-    } else if git_dir.join("CHERRY_PICK_HEAD").is_file() {
+    } else if cp_head.is_some() {
         Some(InProgressOpKind::CherryPick)
-    } else if git_dir.join("REVERT_HEAD").is_file() {
+    } else if rev_head.is_some() {
         Some(InProgressOpKind::Revert)
+    } else if git_dir.join("SQUASH_MSG").is_file() && !conflicted_files.is_empty() {
+        Some(InProgressOpKind::SquashMerge)
+    } else if !conflicted_files.is_empty() {
+        Some(InProgressOpKind::UnmergedIndex)
     } else {
         None
     };
@@ -156,25 +392,32 @@ pub fn detect_in_progress_op(repo_root: &Path) -> CoreResult<Option<InProgressOp
             (current, total, head, None)
         }
         InProgressOpKind::Merge => {
-            let incoming = read_trimmed_file(&git_dir.join("MERGE_HEAD"))
-                .map(|s| s.chars().take(7).collect::<String>());
+            let incoming = merge_head.map(|s| s.chars().take(7).collect::<String>());
             (None, None, current_head_short(repo_root), incoming)
         }
+        InProgressOpKind::SquashMerge => (
+            None,
+            None,
+            current_head_short(repo_root),
+            Some("squash".to_string()),
+        ),
         InProgressOpKind::CherryPick => {
-            let incoming = read_trimmed_file(&git_dir.join("CHERRY_PICK_HEAD"))
-                .map(|s| s.chars().take(7).collect::<String>());
+            let incoming = cp_head.map(|s| s.chars().take(7).collect::<String>());
             let (cur, tot) = sequencer_step_counts(git_dir);
             (cur, tot, current_head_short(repo_root), incoming)
         }
         InProgressOpKind::Revert => {
-            let incoming = read_trimmed_file(&git_dir.join("REVERT_HEAD"))
-                .map(|s| s.chars().take(7).collect::<String>());
+            let incoming = rev_head.map(|s| s.chars().take(7).collect::<String>());
             let (cur, tot) = sequencer_step_counts(git_dir);
             (cur, tot, current_head_short(repo_root), incoming)
         }
+        InProgressOpKind::UnmergedIndex => (
+            None,
+            None,
+            current_head_short(repo_root),
+            Some("unmerged".to_string()),
+        ),
     };
-
-    let conflicted_files = list_conflicted_files(repo_root)?;
 
     Ok(Some(InProgressOpState {
         kind,
@@ -294,109 +537,284 @@ pub fn load_three_way_conflict(
     })
 }
 
-/// Applies the selected resolution strategy to `rel_path` and marks it resolved in the Git index.
+fn read_unmerged_stage_modes(
+    worktree_root: &Path,
+    git_dir: &Path,
+    rel_path: &str,
+) -> Vec<(u8, String, String)> {
+    let Ok(out) = GitCommand::in_repo(worktree_root)
+        .anchored_git_dir(git_dir)
+        .read_only()
+        .args(["ls-files", "--unmerged", "-z", "--", rel_path])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.success() {
+        return Vec::new();
+    }
+    let mut entries = Vec::new();
+    for rec in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let Some(tab) = rec.iter().position(|&b| b == b'\t') else {
+            continue;
+        };
+        let header = String::from_utf8_lossy(&rec[..tab]);
+        let mut parts = header.split_whitespace();
+        let Some(mode) = parts.next() else { continue };
+        let Some(oid) = parts.next() else { continue };
+        let Some(stage) = parts.next().and_then(|s| s.parse::<u8>().ok()) else {
+            continue;
+        };
+        entries.push((stage, mode.to_string(), oid.to_string()));
+    }
+    entries
+}
+
+fn update_index_exact_entry(
+    worktree_root: &Path,
+    git_dir: &Path,
+    mode: &str,
+    oid: &str,
+    rel_path: &str,
+) -> CoreResult<()> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(mode.as_bytes());
+    payload.push(b' ');
+    payload.extend_from_slice(oid.as_bytes());
+    payload.push(b'\t');
+    payload.extend_from_slice(rel_path.as_bytes());
+    payload.push(0);
+    GitCommand::in_repo(worktree_root)
+        .anchored_git_dir(git_dir)
+        .args(["update-index", "-z", "--index-info"])
+        .stdin_bytes(payload)
+        .run_checked()?;
+    Ok(())
+}
+
+/// Applies the selected resolution strategy to `rel_path` and marks it resolved in the Git index,
+/// preserving `100755` executable mode and `160000` submodule entries.
+#[allow(clippy::too_many_lines)]
 pub fn resolve_conflict(
     repo_root: &Path,
     rel_path: &str,
     resolution: &ConflictResolution,
 ) -> CoreResult<()> {
-    let full_path = repo_root.join(rel_path);
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let stage_entries = read_unmerged_stage_modes(&dirs.worktree_root, &dirs.git_dir, rel_path);
+    let stage_entry = |stage: u8| -> Option<(&str, &str)> {
+        stage_entries
+            .iter()
+            .find(|(s, _, _)| *s == stage)
+            .map(|(_, m, o)| (m.as_str(), o.as_str()))
+    };
+    let preserve_exec = stage_entries
+        .iter()
+        .any(|(s, m, _)| (*s == 2 || *s == 3) && m == "100755");
+
+    let full_path = resolve_nofollow_leaf(&dirs.worktree_root, rel_path)?;
     match resolution {
         ConflictResolution::DeleteFile => {
             let _ = std::fs::remove_file(&full_path);
-            GitCommand::in_repo(repo_root)
+            GitCommand::in_repo(&dirs.worktree_root)
+                .anchored_git_dir(&dirs.git_dir)
                 .args(["rm", "-f", "--", rel_path])
                 .run_checked()?;
             return Ok(());
         }
         ConflictResolution::AcceptOurs => {
-            if let Some(bytes) = read_index_stage_bytes(repo_root, 2, rel_path)? {
+            if let Some((mode, oid)) = stage_entry(2)
+                && mode == "160000"
+            {
+                update_index_exact_entry(&dirs.worktree_root, &dirs.git_dir, mode, oid, rel_path)?;
+                return Ok(());
+            }
+            if let Some(bytes) = read_index_stage_bytes(&dirs.worktree_root, 2, rel_path)? {
                 write_file_ensuring_parent(&full_path, &bytes)?;
-                GitCommand::in_repo(repo_root)
+                GitCommand::in_repo(&dirs.worktree_root)
+                    .anchored_git_dir(&dirs.git_dir)
                     .args(["add", "--", rel_path])
                     .run_checked()?;
+                if stage_entry(2).is_some_and(|(m, _)| m == "100755") {
+                    let _ = GitCommand::in_repo(&dirs.worktree_root)
+                        .anchored_git_dir(&dirs.git_dir)
+                        .args(["update-index", "--chmod=+x", "--", rel_path])
+                        .output();
+                }
             } else {
                 // Deleted on our side
                 let _ = std::fs::remove_file(&full_path);
-                GitCommand::in_repo(repo_root)
+                GitCommand::in_repo(&dirs.worktree_root)
+                    .anchored_git_dir(&dirs.git_dir)
                     .args(["rm", "-f", "--", rel_path])
                     .run_checked()?;
             }
             return Ok(());
         }
         ConflictResolution::AcceptTheirs => {
-            if let Some(bytes) = read_index_stage_bytes(repo_root, 3, rel_path)? {
+            if let Some((mode, oid)) = stage_entry(3)
+                && mode == "160000"
+            {
+                update_index_exact_entry(&dirs.worktree_root, &dirs.git_dir, mode, oid, rel_path)?;
+                return Ok(());
+            }
+            if let Some(bytes) = read_index_stage_bytes(&dirs.worktree_root, 3, rel_path)? {
                 write_file_ensuring_parent(&full_path, &bytes)?;
-                GitCommand::in_repo(repo_root)
+                GitCommand::in_repo(&dirs.worktree_root)
+                    .anchored_git_dir(&dirs.git_dir)
                     .args(["add", "--", rel_path])
                     .run_checked()?;
+                if stage_entry(3).is_some_and(|(m, _)| m == "100755") {
+                    let _ = GitCommand::in_repo(&dirs.worktree_root)
+                        .anchored_git_dir(&dirs.git_dir)
+                        .args(["update-index", "--chmod=+x", "--", rel_path])
+                        .output();
+                }
             } else {
                 // Deleted on their side
                 let _ = std::fs::remove_file(&full_path);
-                GitCommand::in_repo(repo_root)
+                GitCommand::in_repo(&dirs.worktree_root)
+                    .anchored_git_dir(&dirs.git_dir)
                     .args(["rm", "-f", "--", rel_path])
                     .run_checked()?;
             }
             return Ok(());
         }
         ConflictResolution::AcceptBothOursFirst => {
-            let ours = read_index_stage_bytes(repo_root, 2, rel_path)?
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default();
-            let theirs = read_index_stage_bytes(repo_root, 3, rel_path)?
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default();
-            let merged = combine_two_sides(&ours, &theirs);
-            write_file_ensuring_parent(&full_path, merged.as_bytes())?;
+            let base = read_index_stage_bytes(&dirs.worktree_root, 1, rel_path)?;
+            let ours =
+                read_index_stage_bytes(&dirs.worktree_root, 2, rel_path)?.unwrap_or_default();
+            let theirs =
+                read_index_stage_bytes(&dirs.worktree_root, 3, rel_path)?.unwrap_or_default();
+            let merged = merge_both_three_way(
+                &dirs.worktree_root,
+                &dirs.git_dir,
+                base.as_deref(),
+                &ours,
+                &theirs,
+                true,
+            )?;
+            write_file_ensuring_parent(&full_path, &merged)?;
         }
         ConflictResolution::AcceptBothTheirsFirst => {
-            let ours = read_index_stage_bytes(repo_root, 2, rel_path)?
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default();
-            let theirs = read_index_stage_bytes(repo_root, 3, rel_path)?
-                .map(|b| String::from_utf8_lossy(&b).into_owned())
-                .unwrap_or_default();
-            let merged = combine_two_sides(&theirs, &ours);
-            write_file_ensuring_parent(&full_path, merged.as_bytes())?;
+            let base = read_index_stage_bytes(&dirs.worktree_root, 1, rel_path)?;
+            let ours =
+                read_index_stage_bytes(&dirs.worktree_root, 2, rel_path)?.unwrap_or_default();
+            let theirs =
+                read_index_stage_bytes(&dirs.worktree_root, 3, rel_path)?.unwrap_or_default();
+            let merged = merge_both_three_way(
+                &dirs.worktree_root,
+                &dirs.git_dir,
+                base.as_deref(),
+                &ours,
+                &theirs,
+                false,
+            )?;
+            write_file_ensuring_parent(&full_path, &merged)?;
         }
         ConflictResolution::CustomContent(content) => {
+            if has_conflict_markers(content) {
+                return Err(CoreError::invalid_input(format!(
+                    "resolved content for `{rel_path}` still contains conflict markers (`<<<<<<<` / `=======` / `>>>>>>>`)"
+                )));
+            }
             write_file_ensuring_parent(&full_path, content.as_bytes())?;
         }
     }
 
-    GitCommand::in_repo(repo_root)
+    GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
         .args(["add", "--", rel_path])
         .run_checked()?;
+    if preserve_exec {
+        let _ = GitCommand::in_repo(&dirs.worktree_root)
+            .anchored_git_dir(&dirs.git_dir)
+            .args(["update-index", "--chmod=+x", "--", rel_path])
+            .output();
+    }
     Ok(())
 }
 
 /// Continues an in-progress Merge, Rebase, Cherry-Pick, or Revert operation.
 ///
-/// Uses `GIT_EDITOR=true` so non-interactive continuation never stalls waiting for a terminal editor.
+/// Reattaches any persistent interactive rebase message editor (`<git_dir>/gitrust-rebase-msgs/editor.sh`)
+/// when continuing a rebase, otherwise uses `GIT_EDITOR=true` so continuation never stalls.
 pub fn continue_in_progress_op(
     repo_root: &Path,
     kind: InProgressOpKind,
 ) -> CoreResult<OpRecoveryOutcome> {
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    if kind == InProgressOpKind::SquashMerge {
+        let remaining = list_conflicted_files(&dirs.worktree_root)?;
+        if !remaining.is_empty() {
+            if let Some(state) = detect_in_progress_op(&dirs.worktree_root)? {
+                return Ok(OpRecoveryOutcome::StillConflicted(state));
+            }
+        }
+        let squash_msg = dirs.git_dir.join("SQUASH_MSG");
+        let msg = std::fs::read_to_string(&squash_msg)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Squashed commit".to_string());
+        GitCommand::in_repo(&dirs.worktree_root)
+            .anchored_git_dir(&dirs.git_dir)
+            .args(["commit", "-m", msg.trim()])
+            .run_checked()?;
+        let _ = std::fs::remove_file(&squash_msg);
+        return Ok(OpRecoveryOutcome::Completed);
+    }
+
+    if kind == InProgressOpKind::UnmergedIndex {
+        let remaining = list_conflicted_files(&dirs.worktree_root)?;
+        if !remaining.is_empty()
+            && let Some(state) = detect_in_progress_op(&dirs.worktree_root)?
+        {
+            return Ok(OpRecoveryOutcome::StillConflicted(state));
+        }
+        return Ok(OpRecoveryOutcome::Completed);
+    }
+
     let args: &[&str] = match kind {
         InProgressOpKind::Merge => &["merge", "--continue"],
         InProgressOpKind::RebaseMerge | InProgressOpKind::RebaseApply => &["rebase", "--continue"],
         InProgressOpKind::CherryPick => &["cherry-pick", "--continue"],
         InProgressOpKind::Revert => &["revert", "--continue"],
+        InProgressOpKind::SquashMerge | InProgressOpKind::UnmergedIndex => unreachable!(),
     };
 
-    let out = GitCommand::in_repo(repo_root)
-        .env("GIT_EDITOR", "true")
+    let editor = if kind.is_rebase() {
+        rebase_editor_command(&dirs.git_dir).unwrap_or_else(|| "true".to_string())
+    } else {
+        "true".to_string()
+    };
+
+    let out = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .env("GIT_EDITOR", &editor)
         .args(args)
         .output()?;
 
     if out.success() {
-        if let Some(next_state) = detect_in_progress_op(repo_root)? {
+        if let Some(next_state) = detect_in_progress_op(&dirs.worktree_root)? {
             return Ok(OpRecoveryOutcome::StillConflicted(next_state));
+        }
+        if kind.is_rebase() {
+            cleanup_rebase_msg_dir(&dirs.git_dir);
         }
         return Ok(OpRecoveryOutcome::Completed);
     }
 
-    if let Some(state) = detect_in_progress_op(repo_root)?
+    if let Some(state) = detect_in_progress_op(&dirs.worktree_root)?
         && !state.conflicted_files.is_empty()
     {
         return Ok(OpRecoveryOutcome::StillConflicted(state));
@@ -418,26 +836,44 @@ pub fn skip_in_progress_op(
         InProgressOpKind::RebaseMerge | InProgressOpKind::RebaseApply => &["rebase", "--skip"],
         InProgressOpKind::CherryPick => &["cherry-pick", "--skip"],
         InProgressOpKind::Revert => &["revert", "--skip"],
-        InProgressOpKind::Merge => {
+        InProgressOpKind::Merge
+        | InProgressOpKind::SquashMerge
+        | InProgressOpKind::UnmergedIndex => {
             return Err(CoreError::invalid_input(
-                "skip is not supported during a merge operation",
+                "skip is not supported for this operation",
             ));
         }
     };
 
-    let out = GitCommand::in_repo(repo_root)
-        .env("GIT_EDITOR", "true")
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let editor = if kind.is_rebase() {
+        rebase_editor_command(&dirs.git_dir).unwrap_or_else(|| "true".to_string())
+    } else {
+        "true".to_string()
+    };
+
+    let out = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .env("GIT_EDITOR", &editor)
         .args(args)
         .output()?;
 
     if out.success() {
-        if let Some(next_state) = detect_in_progress_op(repo_root)? {
+        if let Some(next_state) = detect_in_progress_op(&dirs.worktree_root)? {
             return Ok(OpRecoveryOutcome::StillConflicted(next_state));
+        }
+        if kind.is_rebase() {
+            cleanup_rebase_msg_dir(&dirs.git_dir);
         }
         return Ok(OpRecoveryOutcome::Completed);
     }
 
-    if let Some(state) = detect_in_progress_op(repo_root)?
+    if let Some(state) = detect_in_progress_op(&dirs.worktree_root)?
         && !state.conflicted_files.is_empty()
     {
         return Ok(OpRecoveryOutcome::StillConflicted(state));
@@ -452,13 +888,42 @@ pub fn skip_in_progress_op(
 
 /// Aborts an in-progress Merge, Rebase, Cherry-Pick, or Revert operation and restores the tree.
 pub fn abort_in_progress_op(repo_root: &Path, kind: InProgressOpKind) -> CoreResult<()> {
+    let dirs = resolve_git_dirs(repo_root)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    if kind == InProgressOpKind::SquashMerge {
+        GitCommand::in_repo(&dirs.worktree_root)
+            .anchored_git_dir(&dirs.git_dir)
+            .args(["reset", "--merge"])
+            .run_checked()?;
+        let _ = std::fs::remove_file(dirs.git_dir.join("SQUASH_MSG"));
+        return Ok(());
+    }
+    if kind == InProgressOpKind::UnmergedIndex {
+        GitCommand::in_repo(&dirs.worktree_root)
+            .anchored_git_dir(&dirs.git_dir)
+            .args(["reset", "--merge"])
+            .run_checked()?;
+        return Ok(());
+    }
+
     let args: &[&str] = match kind {
         InProgressOpKind::Merge => &["merge", "--abort"],
         InProgressOpKind::RebaseMerge | InProgressOpKind::RebaseApply => &["rebase", "--abort"],
         InProgressOpKind::CherryPick => &["cherry-pick", "--abort"],
         InProgressOpKind::Revert => &["revert", "--abort"],
+        InProgressOpKind::SquashMerge | InProgressOpKind::UnmergedIndex => unreachable!(),
     };
-    GitCommand::in_repo(repo_root).args(args).run_checked()?;
+    GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .args(args)
+        .run_checked()?;
+    if kind.is_rebase() {
+        cleanup_rebase_msg_dir(&dirs.git_dir);
+    }
     Ok(())
 }
 
@@ -483,18 +948,173 @@ fn looks_binary(bytes: &[u8]) -> bool {
     sample.contains(&0)
 }
 
-fn combine_two_sides(first: &str, second: &str) -> String {
+/// Performs a real 3-way `git merge-file -p` over `(ours, base, theirs)` and replaces ONLY the
+/// conflicting hunk blocks with `ours + theirs` (or `theirs + ours`), preserving all non-conflicting
+/// lines cleanly without duplication. Falls back to side-by-side concatenation only when `base`
+/// (stage 1) does not exist (i.e. `AddAdd` conflicts).
+fn merge_both_three_way(
+    worktree_root: &Path,
+    git_dir: &Path,
+    base: Option<&[u8]>,
+    ours: &[u8],
+    theirs: &[u8],
+    ours_first: bool,
+) -> CoreResult<Vec<u8>> {
+    let Some(base_bytes) = base else {
+        // Add/Add conflict (no stage 1 ancestor): concatenate the two sides cleanly.
+        let (first, second) = if ours_first {
+            (ours, theirs)
+        } else {
+            (theirs, ours)
+        };
+        return Ok(combine_two_byte_sides(first, second));
+    };
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp_dir = std::env::temp_dir().join(format!(
+        "gitrust_merge_both_{}_{}",
+        std::process::id(),
+        stamp
+    ));
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|e| CoreError::io("creating temp dir for 3-way conflict merge", e))?;
+
+    let ours_p = temp_dir.join("ours");
+    let base_p = temp_dir.join("base");
+    let theirs_p = temp_dir.join("theirs");
+
+    let run_res = (|| -> CoreResult<Vec<u8>> {
+        std::fs::write(&ours_p, ours)
+            .map_err(|e| CoreError::io("writing ours stage for merge-file", e))?;
+        std::fs::write(&base_p, base_bytes)
+            .map_err(|e| CoreError::io("writing base stage for merge-file", e))?;
+        std::fs::write(&theirs_p, theirs)
+            .map_err(|e| CoreError::io("writing theirs stage for merge-file", e))?;
+
+        let out = GitCommand::in_repo(worktree_root)
+            .anchored_git_dir(git_dir)
+            .args([
+                "-c",
+                "merge.conflictStyle=merge",
+                "merge-file",
+                "-p",
+                "-L",
+                "__GITRUST_CONFLICT_OURS__",
+                "-L",
+                "__GITRUST_CONFLICT_BASE__",
+                "-L",
+                "__GITRUST_CONFLICT_THEIRS__",
+            ])
+            .arg(&ours_p)
+            .arg(&base_p)
+            .arg(&theirs_p)
+            .output()?;
+
+        // `git merge-file` exits 0 on clean merge and 1..=127 on conflict count; >127 or <0 is error.
+        let code = out.exit_code.unwrap_or(-1);
+        if !(0..=127).contains(&code) {
+            return Err(CoreError::GitCommandFailed {
+                command: "git merge-file -p".to_string(),
+                exit_code: out.exit_code,
+                stderr: out.stderr_lossy().trim().to_string(),
+            });
+        }
+
+        Ok(expand_both_conflict_blocks(&out.stdout, ours_first))
+    })();
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+    run_res
+}
+
+fn expand_both_conflict_blocks(merged_with_markers: &[u8], ours_first: bool) -> Vec<u8> {
+    const OURS_MARK: &[u8] = b"<<<<<<< __GITRUST_CONFLICT_OURS__";
+    const BASE_MARK: &[u8] = b"||||||| __GITRUST_CONFLICT_BASE__";
+    const SEP_MARK: &[u8] = b"=======";
+    const THEIRS_MARK: &[u8] = b">>>>>>> __GITRUST_CONFLICT_THEIRS__";
+
+    #[derive(Clone, Copy)]
+    enum State {
+        Normal,
+        InOurs,
+        InBase,
+        InTheirs,
+    }
+
+    let mut out = Vec::with_capacity(merged_with_markers.len());
+    let mut ours_buf = Vec::new();
+    let mut theirs_buf = Vec::new();
+    let mut state = State::Normal;
+
+    for raw_line in merged_with_markers.split_inclusive(|&b| b == b'\n') {
+        let without_lf = raw_line.strip_suffix(b"\n").unwrap_or(raw_line);
+        let trimmed = without_lf.strip_suffix(b"\r").unwrap_or(without_lf);
+
+        match state {
+            State::Normal => {
+                if trimmed == OURS_MARK {
+                    ours_buf.clear();
+                    theirs_buf.clear();
+                    state = State::InOurs;
+                } else {
+                    out.extend_from_slice(raw_line);
+                }
+            }
+            State::InOurs => {
+                if trimmed == BASE_MARK {
+                    state = State::InBase;
+                } else if trimmed == SEP_MARK {
+                    state = State::InTheirs;
+                } else {
+                    ours_buf.extend_from_slice(raw_line);
+                }
+            }
+            State::InBase => {
+                if trimmed == SEP_MARK {
+                    state = State::InTheirs;
+                }
+            }
+            State::InTheirs => {
+                if trimmed == THEIRS_MARK {
+                    let (first, second) = if ours_first {
+                        (&ours_buf, &theirs_buf)
+                    } else {
+                        (&theirs_buf, &ours_buf)
+                    };
+                    out.extend_from_slice(first);
+                    if !first.is_empty() && !first.ends_with(b"\n") && !second.is_empty() {
+                        out.push(b'\n');
+                    }
+                    out.extend_from_slice(second);
+                    ours_buf.clear();
+                    theirs_buf.clear();
+                    state = State::Normal;
+                } else {
+                    theirs_buf.extend_from_slice(raw_line);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn combine_two_byte_sides(first: &[u8], second: &[u8]) -> Vec<u8> {
     if first.is_empty() {
-        return second.to_string();
+        return second.to_vec();
     }
     if second.is_empty() {
-        return first.to_string();
+        return first.to_vec();
     }
-    if first.ends_with('\n') {
-        format!("{first}{second}")
-    } else {
-        format!("{first}\n{second}")
+    let mut out = Vec::with_capacity(first.len() + second.len() + 1);
+    out.extend_from_slice(first);
+    if !first.ends_with(b"\n") {
+        out.push(b'\n');
     }
+    out.extend_from_slice(second);
+    out
 }
 
 fn write_file_ensuring_parent(path: &Path, bytes: &[u8]) -> CoreResult<()> {
@@ -540,4 +1160,156 @@ fn sequencer_step_counts(git_dir: &Path) -> (Option<u32>, Option<u32>) {
         })
         .count() as u32;
     (Some(1), Some(remaining.saturating_add(1)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn create_conflict_repo(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("gitrust_conflict_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        GitCommand::in_repo(&dir)
+            .args(["init", "-b", "main"])
+            .run_checked()
+            .expect("init");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.email", "test@gitrust.dev"])
+            .run_checked()
+            .expect("email");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.name", "GitRust Test"])
+            .run_checked()
+            .expect("name");
+
+        std::fs::write(dir.join("app.txt"), "header\nmiddle_base\nfooter\n").expect("write base");
+        GitCommand::in_repo(&dir)
+            .args(["add", "."])
+            .run_checked()
+            .expect("add");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "base"])
+            .run_checked()
+            .expect("commit base");
+
+        GitCommand::in_repo(&dir)
+            .args(["checkout", "-b", "feature"])
+            .run_checked()
+            .expect("branch feature");
+        std::fs::write(dir.join("app.txt"), "header\nmiddle_theirs\nfooter\n")
+            .expect("write theirs");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-am", "theirs"])
+            .run_checked()
+            .expect("commit theirs");
+
+        GitCommand::in_repo(&dir)
+            .args(["checkout", "main"])
+            .run_checked()
+            .expect("checkout main");
+        std::fs::write(dir.join("app.txt"), "header\nmiddle_ours\nfooter\n").expect("write ours");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-am", "ours"])
+            .run_checked()
+            .expect("commit ours");
+
+        let merge_out = GitCommand::in_repo(&dir)
+            .args(["merge", "feature"])
+            .output()
+            .expect("merge");
+        assert!(!merge_out.success(), "expected merge conflict");
+        dir
+    }
+
+    #[test]
+    fn accept_both_three_way_merges_only_conflicting_hunks_without_duplicating_file() {
+        let repo = create_conflict_repo("accept_both");
+
+        resolve_conflict(&repo, "app.txt", &ConflictResolution::AcceptBothOursFirst)
+            .expect("accept both ours first");
+        let ours_first = std::fs::read_to_string(repo.join("app.txt")).expect("read ours_first");
+        assert_eq!(ours_first, "header\nmiddle_ours\nmiddle_theirs\nfooter\n");
+
+        let _ = std::fs::remove_dir_all(&repo);
+
+        let repo2 = create_conflict_repo("accept_both_theirs");
+        resolve_conflict(
+            &repo2,
+            "app.txt",
+            &ConflictResolution::AcceptBothTheirsFirst,
+        )
+        .expect("accept both theirs first");
+        let theirs_first =
+            std::fs::read_to_string(repo2.join("app.txt")).expect("read theirs_first");
+        assert_eq!(theirs_first, "header\nmiddle_theirs\nmiddle_ours\nfooter\n");
+
+        let _ = std::fs::remove_dir_all(&repo2);
+    }
+
+    #[test]
+    fn custom_content_rejects_residual_conflict_markers() {
+        let repo = create_conflict_repo("markers");
+        let bad =
+            "header\n<<<<<<< HEAD\nmiddle_ours\n=======\nmiddle_theirs\n>>>>>>> feature\nfooter\n";
+        let err = resolve_conflict(
+            &repo,
+            "app.txt",
+            &ConflictResolution::CustomContent(bad.to_string()),
+        )
+        .expect_err("must reject unresolved conflict markers");
+        assert!(err.to_string().contains("conflict markers"));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn block_by_block_resolution_handles_merge_diff3_and_crlf() {
+        let crlf_doc = "top\r\n<<<<<<< HEAD\r\nours1\r\n||||||| base\r\nbase1\r\n=======\r\ntheirs1\r\n>>>>>>> feat\r\nmid\r\n<<<<<<< HEAD\r\nours2\r\n=======\r\ntheirs2\r\n>>>>>>> feat\r\nend\r\n";
+        let blocks = unresolved_conflict_blocks(crlf_doc);
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0].has_crlf);
+        assert_eq!(blocks[0].base.as_deref(), Some("base1\r\n"));
+        assert_eq!(blocks[1].base, None);
+
+        let after_first =
+            resolve_next_conflict_block(crlf_doc, BlockSideChoice::Ours).expect("resolve block 1");
+        assert_eq!(unresolved_conflict_blocks(&after_first).len(), 1);
+        assert!(after_first.contains("top\r\nours1\r\nmid\r\n"));
+
+        let after_second =
+            resolve_next_conflict_block(&after_first, BlockSideChoice::BothOursFirst)
+                .expect("resolve block 2");
+        assert!(unresolved_conflict_blocks(&after_second).is_empty());
+        assert!(!has_conflict_markers(&after_second));
+        assert_eq!(
+            after_second,
+            "top\r\nours1\r\nmid\r\nours2\r\ntheirs2\r\nend\r\n"
+        );
+    }
+
+    #[test]
+    fn detects_squash_merge_conflict_and_preserves_exec_mode() {
+        let repo = create_conflict_repo("squash_and_mode");
+        // Abort initial merge first so we can trigger a clean squash-merge conflict.
+        abort_in_progress_op(&repo, InProgressOpKind::Merge).expect("abort merge");
+        let sq = GitCommand::in_repo(&repo)
+            .args(["merge", "--squash", "feature"])
+            .output()
+            .expect("squash merge");
+        assert!(!sq.success(), "expected squash merge conflict");
+
+        let state = detect_in_progress_op(&repo)
+            .expect("detect")
+            .expect("squash merge state");
+        assert_eq!(state.kind, InProgressOpKind::SquashMerge);
+        assert_eq!(state.conflicted_files, vec!["app.txt".to_string()]);
+
+        abort_in_progress_op(&repo, InProgressOpKind::SquashMerge).expect("abort squash");
+        assert!(detect_in_progress_op(&repo).expect("after abort").is_none());
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
 }

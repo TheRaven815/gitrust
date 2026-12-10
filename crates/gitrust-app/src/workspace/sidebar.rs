@@ -14,7 +14,8 @@ use gpui::{
 #[cfg(feature = "gui")]
 use gitrust_core::{
     CONVENTIONAL_PREFIXES, Locale, StagingMode, StatusTreeNode, SummaryLengthStatus, TriCheckState,
-    active_locale, apply_conventional_prefix, build_status_tree, evaluate_summary_guide,
+    active_locale, apply_conventional_prefix, build_filtered_compacted_status_tree,
+    build_status_tree, compact_status_tree, evaluate_summary_guide,
 };
 
 #[cfg(feature = "gui")]
@@ -936,7 +937,27 @@ impl CockpitWorkspace {
                     );
                 }
 
+                let grouped_ids: std::collections::HashSet<gitrust_core::WorktreeId> =
+                    self.group_memberships.values().flatten().copied().collect();
+                let nested_child_ids: std::collections::HashSet<gitrust_core::WorktreeId> = self
+                    .nested_repos
+                    .iter()
+                    .filter(|(parent_id, _)| {
+                        !grouped_ids.contains(parent_id)
+                            && self
+                                .repos
+                                .iter()
+                                .any(|r| r.worktree_id == Some(**parent_id))
+                    })
+                    .flat_map(|(_, children)| children.iter().map(|c| c.child_worktree_id))
+                    .collect();
+
                 for (idx, repo) in self.repos.iter().enumerate() {
+                    if let Some(wt_id) = repo.worktree_id
+                        && (grouped_ids.contains(&wt_id) || nested_child_ids.contains(&wt_id))
+                    {
+                        continue;
+                    }
                     let active = idx == self.active_repo_idx;
                     let status_bar_hover = self.status_bar.clone();
                     let repo_path = repo.path.clone();
@@ -1812,7 +1833,15 @@ impl CockpitWorkspace {
         let filtered: Vec<&BranchEntry> = self
             .branches
             .iter()
-            .filter(|b| fuzzy_match(&query, &b.name).is_some())
+            .filter(|b| {
+                if self.branches_favorites_only && !b.favorite {
+                    return false;
+                }
+                if !self.branches_show_tags && b.kind == RefKind::Tag {
+                    return false;
+                }
+                fuzzy_match(&query, &b.name).is_some()
+            })
             .collect();
 
         let favorites: Vec<&BranchEntry> =
@@ -1869,6 +1898,7 @@ impl CockpitWorkspace {
                             if !detached {
                                 this.layout.branches_drawer_open =
                                     !this.layout.branches_drawer_open;
+                                this.persist_layout_preferences();
                                 cx.notify();
                             }
                         }),
@@ -1974,6 +2004,7 @@ impl CockpitWorkspace {
                                 cx.listener(|this, _, _, cx| {
                                     this.layout.branches_detached_in_log =
                                         !this.layout.branches_detached_in_log;
+                                    this.persist_layout_preferences();
                                     cx.notify();
                                 }),
                             )
@@ -2104,6 +2135,175 @@ impl CockpitWorkspace {
                 }
             }
 
+            let is_tr = active_locale() == Locale::Tr;
+            let fav_only = self.branches_favorites_only;
+            let show_tags = self.branches_show_tags;
+            let group_slash = self.branches_group_by_slash;
+            let click_filters = self.branches_click_filters_log;
+            let filter_toggles = div()
+                .flex()
+                .items_center()
+                .gap(px(3.0))
+                .child(
+                    div()
+                        .id(if detached {
+                            "br-tog-fav-det"
+                        } else {
+                            "br-tog-fav"
+                        })
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(if fav_only {
+                            palette.select_soft.gpui()
+                        } else {
+                            palette.card.gpui()
+                        })
+                        .border_1()
+                        .border_color(if fav_only {
+                            palette.active_border.gpui()
+                        } else {
+                            palette.border.gpui()
+                        })
+                        .text_size(px(10.0))
+                        .text_color(if fav_only {
+                            palette.warning.gpui()
+                        } else {
+                            palette.muted.gpui()
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.branches_favorites_only = !this.branches_favorites_only;
+                                this.persist_branch_view_preferences();
+                                cx.notify();
+                            }),
+                        )
+                        .child("★"),
+                )
+                .child(
+                    div()
+                        .id(if detached {
+                            "br-tog-tags-det"
+                        } else {
+                            "br-tog-tags"
+                        })
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(if show_tags {
+                            palette.select_soft.gpui()
+                        } else {
+                            palette.card.gpui()
+                        })
+                        .border_1()
+                        .border_color(if show_tags {
+                            palette.active_border.gpui()
+                        } else {
+                            palette.border.gpui()
+                        })
+                        .text_size(px(10.0))
+                        .text_color(if show_tags {
+                            palette.primary.gpui()
+                        } else {
+                            palette.muted.gpui()
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.branches_show_tags = !this.branches_show_tags;
+                                this.persist_branch_view_preferences();
+                                cx.notify();
+                            }),
+                        )
+                        .child(if is_tr { "Etiket" } else { "Tags" }),
+                )
+                .child(
+                    div()
+                        .id(if detached {
+                            "br-tog-grp-det"
+                        } else {
+                            "br-tog-grp"
+                        })
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(if group_slash {
+                            palette.select_soft.gpui()
+                        } else {
+                            palette.card.gpui()
+                        })
+                        .border_1()
+                        .border_color(if group_slash {
+                            palette.active_border.gpui()
+                        } else {
+                            palette.border.gpui()
+                        })
+                        .text_size(px(10.0))
+                        .font_family(crate::theme::active_code_font())
+                        .text_color(if group_slash {
+                            palette.primary.gpui()
+                        } else {
+                            palette.muted.gpui()
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.branches_group_by_slash = !this.branches_group_by_slash;
+                                this.persist_branch_view_preferences();
+                                cx.notify();
+                            }),
+                        )
+                        .child("/"),
+                )
+                .child(
+                    div()
+                        .id(if detached {
+                            "br-tog-click-det"
+                        } else {
+                            "br-tog-click"
+                        })
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(if click_filters {
+                            palette.select_soft.gpui()
+                        } else {
+                            palette.card.gpui()
+                        })
+                        .border_1()
+                        .border_color(if click_filters {
+                            palette.active_border.gpui()
+                        } else {
+                            palette.border.gpui()
+                        })
+                        .text_size(px(10.0))
+                        .text_color(if click_filters {
+                            palette.primary.gpui()
+                        } else {
+                            palette.muted.gpui()
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.branches_click_filters_log = !this.branches_click_filters_log;
+                                this.persist_branch_view_preferences();
+                                cx.notify();
+                            }),
+                        )
+                        .child(if click_filters {
+                            if is_tr { "Tık: Log" } else { "Click: Log" }
+                        } else if is_tr {
+                            "Tık: Geç"
+                        } else {
+                            "Click: Switch"
+                        }),
+                );
+
             let mut body = div()
                 .w_full()
                 .p(px(5.0))
@@ -2112,6 +2312,7 @@ impl CockpitWorkspace {
                 .gap(px(4.0))
                 .overflow_hidden()
                 .child(self.branch_filter_input.clone())
+                .child(filter_toggles)
                 .child(scroll_list);
 
             if detached {
@@ -2137,7 +2338,14 @@ impl CockpitWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let palette = active_palette();
-        let groups = group_branches_by_folder(entries);
+        let groups = if self.branches_group_by_slash {
+            group_branches_by_folder(entries)
+        } else {
+            vec![crate::workspace::model::BranchFolderGroup {
+                folder: None,
+                items: entries.to_vec(),
+            }]
+        };
 
         let mut section = div().flex().flex_col().gap(px(1.0)).child(
             div()
@@ -2278,20 +2486,29 @@ impl CockpitWorkspace {
                     }
                 };
                 let status_bar_hover = self.status_bar.clone();
-                let sync_badge = if !is_remote && !is_tag && (branch.ahead > 0 || branch.behind > 0)
-                {
+                let sync_badge = if !is_remote && !is_tag {
                     let mut parts = Vec::new();
+                    if branch.upstream_gone {
+                        parts.push("[gone]".to_string());
+                    }
                     if branch.ahead > 0 {
                         parts.push(format!("↑{}", branch.ahead));
                     }
                     if branch.behind > 0 {
                         parts.push(format!("↓{}", branch.behind));
                     }
-                    Some(parts.join(" "))
+                    if branch.worktree_path.is_some() && !is_head {
+                        parts.push("WT".to_string());
+                    }
+                    (!parts.is_empty()).then(|| parts.join(" "))
                 } else {
                     None
                 };
                 let matching_local_menu = matching_local.clone();
+                let b_ahead = branch.ahead;
+                let b_behind = branch.behind;
+                let b_upstream = branch.upstream.clone();
+                let b_gone = branch.upstream_gone;
                 section = section.child(
                     div()
                         .id((key_prefix, g_idx * 1000 + i_idx + 1))
@@ -2316,8 +2533,19 @@ impl CockpitWorkspace {
                         })
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.checkout_branch(&branch_name, cx);
+                            cx.listener(move |this, _, window, cx| {
+                                if this.branches_click_filters_log {
+                                    this.center_tab = CenterTab::Log;
+                                    this.execute_command(
+                                        CommandId::SetHistoryScope(
+                                            gitrust_core::HistoryScope::Ref(branch_name.clone()),
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    this.checkout_branch(&branch_name, cx);
+                                }
                             }),
                         )
                         .on_mouse_down(MouseButton::Right, {
@@ -2332,9 +2560,9 @@ impl CockpitWorkspace {
                                     items.push(ContextMenuItem::Action {
                                         id: CommandId::PushTag(bname.clone()),
                                         label: if loc == Locale::Tr {
-                                            "Etiketi Remote'a Push Et".to_string()
+                                            "Etiketi Remote'a Push Et...".to_string()
                                         } else {
-                                            "Push Tag to Remote".to_string()
+                                            "Push Tag to Remote...".to_string()
                                         },
                                         shortcut: None,
                                         danger: false,
@@ -2361,6 +2589,32 @@ impl CockpitWorkspace {
                                             shortcut: None,
                                             danger: false,
                                         });
+                                        if b_behind > 0 && b_upstream.is_some() && !b_gone {
+                                            items.push(ContextMenuItem::Action {
+                                                id: CommandId::FastForwardBranchInPlace(
+                                                    bname.clone(),
+                                                ),
+                                                label: if loc == Locale::Tr {
+                                                    "Checkout Olmadan Fast-Forward Pull".to_string()
+                                                } else {
+                                                    "Fast-Forward Pull (No Checkout)".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: false,
+                                            });
+                                        }
+                                        if b_ahead > 0 || b_upstream.is_none() {
+                                            items.push(ContextMenuItem::Action {
+                                                id: CommandId::PushBranchInPlace(bname.clone()),
+                                                label: if loc == Locale::Tr {
+                                                    "Checkout Olmadan Push Et".to_string()
+                                                } else {
+                                                    "Push Branch (No Checkout)".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: false,
+                                            });
+                                        }
                                     } else if bkind == RefKind::Remote {
                                         match &matching_local_menu {
                                             Some((local, false)) => {
@@ -2394,6 +2648,51 @@ impl CockpitWorkspace {
                                             }
                                         }
                                     }
+                                    if bkind == RefKind::Local || bkind == RefKind::Head {
+                                        if let Some(ref up) = b_upstream {
+                                            items.push(ContextMenuItem::Action {
+                                                id: CommandId::SetBranchUpstream {
+                                                    branch: bname.clone(),
+                                                    upstream: None,
+                                                },
+                                                label: if loc == Locale::Tr {
+                                                    format!("Upstream Bağlantısını Kaldır ({up})")
+                                                } else {
+                                                    format!("Unset Upstream ({up})")
+                                                },
+                                                shortcut: None,
+                                                danger: false,
+                                            });
+                                        }
+                                        // Offer matching remote tracking branch as upstream target.
+                                        let candidate_remote = this
+                                            .branches
+                                            .iter()
+                                            .find(|r| {
+                                                r.kind == RefKind::Remote
+                                                    && r.name
+                                                        .split_once('/')
+                                                        .is_some_and(|(_, tail)| tail == bname)
+                                            })
+                                            .map(|r| r.name.clone());
+                                        if let Some(cand) = candidate_remote
+                                            && b_upstream.as_deref() != Some(cand.as_str())
+                                        {
+                                            items.push(ContextMenuItem::Action {
+                                                id: CommandId::SetBranchUpstream {
+                                                    branch: bname.clone(),
+                                                    upstream: Some(cand.clone()),
+                                                },
+                                                label: if loc == Locale::Tr {
+                                                    format!("Upstream Ayarla → {cand}")
+                                                } else {
+                                                    format!("Set Upstream → {cand}")
+                                                },
+                                                shortcut: None,
+                                                danger: false,
+                                            });
+                                        }
+                                    }
                                     if bkind != RefKind::Head {
                                         items.push(ContextMenuItem::Action {
                                             id: CommandId::OpenMergeDialog(Some(bname.clone())),
@@ -2405,6 +2704,32 @@ impl CockpitWorkspace {
                                             shortcut: None,
                                             danger: false,
                                         });
+                                        items.push(ContextMenuItem::Action {
+                                            id: CommandId::OpenStandardRebaseDialog(bname.clone()),
+                                            label: if loc == Locale::Tr {
+                                                "Aktif Branch'i Bunun Üzerine Rebase Et..."
+                                                    .to_string()
+                                            } else {
+                                                "Rebase Current Branch onto Here...".to_string()
+                                            },
+                                            shortcut: None,
+                                            danger: false,
+                                        });
+                                        if bkind == RefKind::Local {
+                                            items.push(ContextMenuItem::Action {
+                                                id: CommandId::CheckoutAndRebaseOntoCurrent(
+                                                    bname.clone(),
+                                                ),
+                                                label: if loc == Locale::Tr {
+                                                    "Geç ve Aktif Branch Üzerine Rebase Et"
+                                                        .to_string()
+                                                } else {
+                                                    "Checkout & Rebase onto Current".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: false,
+                                            });
+                                        }
                                         items.push(ContextMenuItem::Action {
                                             id: CommandId::OpenInteractiveRebaseDialog(
                                                 bname.clone(),
@@ -2433,7 +2758,7 @@ impl CockpitWorkspace {
                                     }
                                     if bkind == RefKind::Local || bkind == RefKind::Head {
                                         items.push(ContextMenuItem::Action {
-                                            id: CommandId::RenameBranch,
+                                            id: CommandId::RenameBranch(Some(bname.clone())),
                                             label: if loc == Locale::Tr {
                                                 "Yeniden Adlandır".to_string()
                                             } else {
@@ -2448,9 +2773,31 @@ impl CockpitWorkspace {
                                         items.push(ContextMenuItem::Action {
                                             id: CommandId::DeleteBranchConfirm(bname.clone()),
                                             label: if loc == Locale::Tr {
-                                                "Branch'i Sil...".to_string()
+                                                "Branch'i Sil (-d)...".to_string()
                                             } else {
-                                                "Delete Branch...".to_string()
+                                                "Delete Branch (-d)...".to_string()
+                                            },
+                                            shortcut: None,
+                                            danger: true,
+                                        });
+                                        items.push(ContextMenuItem::Action {
+                                            id: CommandId::DeleteBranchForceConfirm(bname.clone()),
+                                            label: if loc == Locale::Tr {
+                                                "Branch'i Zorla Sil (-D)...".to_string()
+                                            } else {
+                                                "Force Delete Branch (-D)...".to_string()
+                                            },
+                                            shortcut: None,
+                                            danger: true,
+                                        });
+                                    } else if bkind == RefKind::Remote {
+                                        items.push(ContextMenuItem::Separator);
+                                        items.push(ContextMenuItem::Action {
+                                            id: CommandId::DeleteRemoteBranchConfirm(bname.clone()),
+                                            label: if loc == Locale::Tr {
+                                                "Uzak Branch'i Sunucudan Sil...".to_string()
+                                            } else {
+                                                "Delete Remote Branch...".to_string()
                                             },
                                             shortcut: None,
                                             danger: true,
@@ -2619,42 +2966,99 @@ impl CockpitWorkspace {
             )
             .child(
                 div()
-                    .id("changes-layout-toggle")
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(4.0))
-                    .bg(palette.card.gpui())
-                    .border_1()
-                    .border_color(palette.border.gpui())
-                    .text_xs()
-                    .text_color(palette.muted.gpui())
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.changes_layout = match this.changes_layout {
-                                ChangesListLayout::Tree => ChangesListLayout::Flat,
-                                ChangesListLayout::Flat => ChangesListLayout::Tree,
-                            };
-                            cx.notify();
-                        }),
-                    )
-                    .child(match list_layout {
-                        ChangesListLayout::Tree => {
-                            if locale == Locale::Tr {
-                                "Ağaç"
-                            } else {
-                                "Tree"
-                            }
-                        }
-                        ChangesListLayout::Flat => {
-                            if locale == Locale::Tr {
-                                "Düz"
-                            } else {
-                                "Flat"
-                            }
-                        }
-                    }),
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .when(list_layout == ChangesListLayout::Tree, |el| {
+                        let any_collapsed = !self.collapsed_change_dirs.is_empty();
+                        el.child(
+                            div()
+                                .id("changes-expand-collapse-all")
+                                .px(px(5.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(palette.card.gpui())
+                                .border_1()
+                                .border_color(palette.border.gpui())
+                                .text_size(px(10.0))
+                                .text_color(palette.muted.gpui())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if any_collapsed {
+                                            this.collapsed_change_dirs.clear();
+                                        } else {
+                                            for entry in &this.status_entries {
+                                                let mut acc = String::new();
+                                                let parts: Vec<&str> =
+                                                    entry.path.split('/').collect();
+                                                for seg in
+                                                    parts.iter().take(parts.len().saturating_sub(1))
+                                                {
+                                                    if !acc.is_empty() {
+                                                        acc.push('/');
+                                                    }
+                                                    acc.push_str(seg);
+                                                    this.collapsed_change_dirs.insert(acc.clone());
+                                                }
+                                            }
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if any_collapsed {
+                                    if locale == Locale::Tr {
+                                        "Aç"
+                                    } else {
+                                        "Expand"
+                                    }
+                                } else if locale == Locale::Tr {
+                                    "Daralt"
+                                } else {
+                                    "Collapse"
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("changes-layout-toggle")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(palette.card.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .text_xs()
+                            .text_color(palette.muted.gpui())
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.changes_layout = match this.changes_layout {
+                                        ChangesListLayout::Tree => ChangesListLayout::Flat,
+                                        ChangesListLayout::Flat => ChangesListLayout::Tree,
+                                    };
+                                    cx.notify();
+                                }),
+                            )
+                            .child(match list_layout {
+                                ChangesListLayout::Tree => {
+                                    if locale == Locale::Tr {
+                                        "Ağaç"
+                                    } else {
+                                        "Tree"
+                                    }
+                                }
+                                ChangesListLayout::Flat => {
+                                    if locale == Locale::Tr {
+                                        "Düz"
+                                    } else {
+                                        "Flat"
+                                    }
+                                }
+                            }),
+                    ),
             );
 
         let mut files_area = div()
@@ -2663,7 +3067,7 @@ impl CockpitWorkspace {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(1.0))
+            .gap(px(2.0))
             .overflow_y_scroll();
 
         if self.working_files.is_empty() {
@@ -2678,18 +3082,225 @@ impl CockpitWorkspace {
                         "Working tree clean — no local changes."
                     }),
             );
-        } else if list_layout == ChangesListLayout::Tree && !self.status_entries.is_empty() {
-            let unified_sel = &self.unified_selection;
-            let tree = build_status_tree(&self.status_entries, |entry| match staging_mode {
-                StagingMode::Unified => {
-                    if unified_sel.is_selected(&entry.path) {
+        } else if staging_mode == StagingMode::Classic {
+            // Classic Mode: dedicated collapsible Staged Changes and Unstaged Changes sections
+            let staged_indices: Vec<(usize, &gitrust_core::StatusEntry)> = self
+                .status_entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.has_staged())
+                .collect();
+            let unstaged_indices: Vec<(usize, &gitrust_core::StatusEntry)> = self
+                .status_entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.has_unstaged() || e.is_untracked)
+                .collect();
+
+            let mut row_counter = 0usize;
+            // Section 1: Staged Changes
+            let staged_hdr = div()
+                .id("classic-staged-hdr")
+                .px(px(5.0))
+                .py(px(2.5))
+                .rounded(px(4.0))
+                .bg(palette.chrome.gpui())
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.classic_staged_open = !this.classic_staged_open;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(palette.success.gpui())
+                        .child(format!(
+                            "{} {} ({})",
+                            if self.classic_staged_open {
+                                "▾"
+                            } else {
+                                "▸"
+                            },
+                            if locale == Locale::Tr {
+                                "Hazırlananlar (Staged)"
+                            } else {
+                                "Staged Changes"
+                            },
+                            staged_indices.len()
+                        )),
+                )
+                .when(!staged_indices.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .id("classic-unstage-all-btn")
+                            .px(px(5.0))
+                            .py(px(0.5))
+                            .rounded(px(3.0))
+                            .bg(palette.card.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .text_size(px(10.0))
+                            .text_color(palette.muted.gpui())
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.execute_command(CommandId::UnstageAllStaged, window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(if locale == Locale::Tr {
+                                "− Tümünü Kaldır"
+                            } else {
+                                "− Unstage All"
+                            }),
+                    )
+                });
+            files_area = files_area.child(staged_hdr);
+            if self.classic_staged_open {
+                if list_layout == ChangesListLayout::Tree && !staged_indices.is_empty() {
+                    let tree = build_filtered_compacted_status_tree(&staged_indices, |_| {
                         TriCheckState::Checked
-                    } else {
-                        TriCheckState::Unchecked
+                    });
+                    for node in &tree {
+                        files_area = files_area.child(self.render_status_tree_node(
+                            node,
+                            0,
+                            is_dark,
+                            staging_mode,
+                            Some(true),
+                            &mut row_counter,
+                            cx,
+                        ));
+                    }
+                } else {
+                    for (idx, _) in &staged_indices {
+                        files_area = files_area.child(self.render_change_file_row_for_section(
+                            *idx,
+                            0,
+                            is_dark,
+                            staging_mode,
+                            Some(true),
+                            &mut row_counter,
+                            cx,
+                        ));
                     }
                 }
-                StagingMode::Classic => entry.classic_check_state(),
-            });
+            }
+
+            // Section 2: Unstaged Changes
+            let unstaged_hdr = div()
+                .id("classic-unstaged-hdr")
+                .mt(px(3.0))
+                .px(px(5.0))
+                .py(px(2.5))
+                .rounded(px(4.0))
+                .bg(palette.chrome.gpui())
+                .flex()
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.classic_unstaged_open = !this.classic_unstaged_open;
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(palette.warning.gpui())
+                        .child(format!(
+                            "{} {} ({})",
+                            if self.classic_unstaged_open {
+                                "▾"
+                            } else {
+                                "▸"
+                            },
+                            if locale == Locale::Tr {
+                                "Değiştirilenler (Unstaged)"
+                            } else {
+                                "Unstaged Changes"
+                            },
+                            unstaged_indices.len()
+                        )),
+                )
+                .when(!unstaged_indices.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .id("classic-stage-all-btn")
+                            .px(px(5.0))
+                            .py(px(0.5))
+                            .rounded(px(3.0))
+                            .bg(palette.card.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .text_size(px(10.0))
+                            .text_color(palette.primary.gpui())
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.execute_command(CommandId::StageAllUnstaged, window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(if locale == Locale::Tr {
+                                "+ Tümünü Stage Et"
+                            } else {
+                                "+ Stage All"
+                            }),
+                    )
+                });
+            files_area = files_area.child(unstaged_hdr);
+            if self.classic_unstaged_open {
+                if list_layout == ChangesListLayout::Tree && !unstaged_indices.is_empty() {
+                    let tree = build_filtered_compacted_status_tree(&unstaged_indices, |_| {
+                        TriCheckState::Unchecked
+                    });
+                    for node in &tree {
+                        files_area = files_area.child(self.render_status_tree_node(
+                            node,
+                            0,
+                            is_dark,
+                            staging_mode,
+                            Some(false),
+                            &mut row_counter,
+                            cx,
+                        ));
+                    }
+                } else {
+                    for (idx, _) in &unstaged_indices {
+                        files_area = files_area.child(self.render_change_file_row_for_section(
+                            *idx,
+                            0,
+                            is_dark,
+                            staging_mode,
+                            Some(false),
+                            &mut row_counter,
+                            cx,
+                        ));
+                    }
+                }
+            }
+        } else if list_layout == ChangesListLayout::Tree && !self.status_entries.is_empty() {
+            let unified_sel = &self.unified_selection;
+            let tree = compact_status_tree(build_status_tree(&self.status_entries, |entry| {
+                if unified_sel.is_selected(&entry.path) {
+                    TriCheckState::Checked
+                } else {
+                    TriCheckState::Unchecked
+                }
+            }));
             let mut row_counter = 0usize;
             for node in &tree {
                 files_area = files_area.child(self.render_status_tree_node(
@@ -2697,17 +3308,21 @@ impl CockpitWorkspace {
                     0,
                     is_dark,
                     staging_mode,
+                    None,
                     &mut row_counter,
                     cx,
                 ));
             }
         } else {
+            let mut row_counter = 0usize;
             for idx in 0..self.working_files.len() {
-                files_area = files_area.child(self.render_change_file_row(
+                files_area = files_area.child(self.render_change_file_row_for_section(
                     idx,
                     0,
                     is_dark,
                     staging_mode,
+                    None,
+                    &mut row_counter,
                     cx,
                 ));
             }
@@ -2754,6 +3369,10 @@ impl CockpitWorkspace {
             );
         }
 
+        let body_box_h = (self.layout.commit_box_height - 116.0).clamp(44.0, 260.0);
+        self.commit_body_input
+            .update(cx, |f, cx| f.set_height(Some(px(body_box_h)), cx));
+
         let opt_pill =
             |id: &'static str, label: &'static str, active: bool, on_toggle: fn(&mut Self)| {
                 div()
@@ -2790,48 +3409,141 @@ impl CockpitWorkspace {
                     .child(format!("{} {label}", if active { "✓" } else { "○" }))
             };
 
-        let recent_recall_bar = self.recent_commit_messages.first().cloned().map(|recent| {
-            let short = recent.short_sha.clone();
-            let sum = recent.summary.clone();
-            let desc = recent.description.clone();
-            div()
-                .id("commit-recall-recent")
-                .px(px(5.0))
-                .py(px(1.5))
-                .rounded(px(4.0))
-                .bg(palette.card.gpui())
-                .border_1()
-                .border_color(palette.border.gpui())
-                .hover(|s| s.bg(palette.hover.gpui()))
-                .text_size(px(10.5))
-                .text_color(palette.subtle.gpui())
-                .cursor_pointer()
-                .truncate()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.commit_summary_input
-                            .update(cx, |f, cx| f.set_text(sum.clone(), cx));
-                        this.commit_body_input
-                            .update(cx, |f, cx| f.set_text(desc.clone(), cx));
-                        this.persist_active_commit_draft(cx);
-                        cx.notify();
-                    }),
-                )
-                .child(format!("↺ {short}: {}", recent.summary))
+        let recent_count = self.recent_commit_messages.len();
+        let recent_recall_bar = (recent_count > 0).then(|| {
+            let show_menu = self.show_recent_messages_menu;
+            let mut dropdown = div().flex().flex_col().gap(px(2.0)).child(
+                div()
+                    .id("commit-recall-recent-toggle")
+                    .px(px(5.0))
+                    .py(px(1.5))
+                    .rounded(px(4.0))
+                    .bg(palette.card.gpui())
+                    .border_1()
+                    .border_color(palette.border.gpui())
+                    .hover(|s| s.bg(palette.hover.gpui()))
+                    .text_size(px(10.5))
+                    .text_color(palette.subtle.gpui())
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.show_recent_messages_menu = !this.show_recent_messages_menu;
+                            cx.notify();
+                        }),
+                    )
+                    .child(if locale == Locale::Tr {
+                        format!("↺ Son Mesajlar ({recent_count})")
+                    } else {
+                        format!("↺ Recent Messages ({recent_count})")
+                    })
+                    .child(if show_menu { "▴" } else { "▾" }),
+            );
+            if show_menu {
+                let mut list = div()
+                    .id("recent-commit-msgs-list")
+                    .max_h(px(120.0))
+                    .overflow_y_scroll()
+                    .p(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(palette.popup.gpui())
+                    .border_1()
+                    .border_color(palette.border_strong.gpui())
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0));
+                for (r_idx, rec) in self.recent_commit_messages.iter().enumerate() {
+                    let sum = rec.summary.clone();
+                    let desc = rec.description.clone();
+                    let short = rec.short_sha.clone();
+                    list = list.child(
+                        div()
+                            .id(("recent-msg-item", r_idx))
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .text_size(px(10.5))
+                            .text_color(palette.text.gpui())
+                            .cursor_pointer()
+                            .truncate()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.commit_summary_input
+                                        .update(cx, |f, cx| f.set_text(sum.clone(), cx));
+                                    this.commit_body_input
+                                        .update(cx, |f, cx| f.set_text(desc.clone(), cx));
+                                    this.show_recent_messages_menu = false;
+                                    this.persist_active_commit_draft(cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(format!("{short}: {}", rec.summary)),
+                    );
+                }
+                dropdown = dropdown.child(list);
+            }
+            dropdown
         });
+
+        let head_short_sha = self
+            .active_head_oid
+            .as_deref()
+            .map(|h| h.chars().take(7).collect::<String>());
+
+        let composer_splitter = div()
+            .id("commit-box-resize-handle")
+            .w_full()
+            .h(px(4.0))
+            .mt(px(3.0))
+            .bg(palette.sidebar_bg.gpui())
+            .border_t_1()
+            .border_color(palette.border.gpui())
+            .hover(|s| s.bg(palette.active_border.gpui()))
+            .cursor_row_resize()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.active_drag = Some((DragTarget::CommitBoxHeight, ev.position));
+                    cx.notify();
+                }),
+            );
 
         let status_bar_undo = self.status_bar.clone();
         let status_bar_commit_push = self.status_bar.clone();
+        let amend_active = self.commit_amend;
+        let review_active = self.confirm_before_commit;
         let composer = div()
-            .mt(px(4.0))
-            .pt(px(4.0))
-            .border_t_1()
-            .border_color(palette.border.gpui())
+            .pt(px(3.0))
             .flex()
             .flex_col()
             .gap(px(4.0))
+            .flex_shrink_0()
             .child(prefix_row)
+            .when(amend_active, |el| {
+                let badge = head_short_sha.as_deref().unwrap_or("HEAD");
+                el.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(palette.select_soft.gpui())
+                        .border_1()
+                        .border_color(palette.warning.gpui())
+                        .font_family(crate::theme::active_code_font())
+                        .text_size(px(10.0))
+                        .text_color(palette.warning.gpui())
+                        .child(if locale == Locale::Tr {
+                            format!("✎ Amend hedefi: {badge}")
+                        } else {
+                            format!("✎ Amending HEAD {badge}")
+                        }),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -2866,9 +3578,59 @@ impl CockpitWorkspace {
                     .flex()
                     .flex_wrap()
                     .gap(px(3.0))
-                    .child(opt_pill("opt-amend", "Amend", self.commit_amend, |s| {
-                        s.commit_amend = !s.commit_amend;
-                    }))
+                    .child(
+                        div()
+                            .id("opt-amend")
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(if amend_active {
+                                palette.select_soft.gpui()
+                            } else {
+                                palette.card.gpui()
+                            })
+                            .border_1()
+                            .border_color(if amend_active {
+                                palette.active_border.gpui()
+                            } else {
+                                palette.border.gpui()
+                            })
+                            .text_size(px(10.5))
+                            .text_color(if amend_active {
+                                palette.warning.gpui()
+                            } else {
+                                palette.muted.gpui()
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.commit_amend = !this.commit_amend;
+                                    if this.commit_amend
+                                        && this
+                                            .commit_summary_input
+                                            .read(cx)
+                                            .text()
+                                            .trim()
+                                            .is_empty()
+                                        && let Some(head_msg) =
+                                            this.recent_commit_messages.first().cloned()
+                                    {
+                                        this.commit_summary_input.update(cx, |f, cx| {
+                                            f.set_text(head_msg.summary, cx);
+                                        });
+                                        if !head_msg.description.is_empty() {
+                                            this.commit_body_input.update(cx, |f, cx| {
+                                                f.set_text(head_msg.description, cx);
+                                            });
+                                        }
+                                    }
+                                    this.persist_active_commit_draft(cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(format!("{} Amend", if amend_active { "✓" } else { "○" })),
+                    )
                     .child(opt_pill("opt-signoff", "-s", self.commit_signoff, |s| {
                         s.commit_signoff = !s.commit_signoff;
                     }))
@@ -2887,7 +3649,43 @@ impl CockpitWorkspace {
                         |s| {
                             s.show_co_author_input = !s.show_co_author_input;
                         },
-                    )),
+                    ))
+                    .child(
+                        div()
+                            .id("opt-review")
+                            .px(px(4.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .bg(if review_active {
+                                palette.select_soft.gpui()
+                            } else {
+                                palette.card.gpui()
+                            })
+                            .border_1()
+                            .border_color(if review_active {
+                                palette.active_border.gpui()
+                            } else {
+                                palette.border.gpui()
+                            })
+                            .text_size(px(10.5))
+                            .text_color(if review_active {
+                                palette.primary.gpui()
+                            } else {
+                                palette.muted.gpui()
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.confirm_before_commit = !this.confirm_before_commit;
+                                    let val = this.confirm_before_commit;
+                                    let _ =
+                                        this.prefs_store.update(|p| p.confirm_before_commit = val);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(format!("{} Review", if review_active { "✓" } else { "○" })),
+                    ),
             )
             .child(
                 div()
@@ -2997,15 +3795,18 @@ impl CockpitWorkspace {
             .overflow_hidden()
             .child(mode_bar)
             .child(files_area)
+            .child(composer_splitter)
             .child(composer)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_status_tree_node(
         &self,
         node: &StatusTreeNode,
         depth: usize,
         is_dark: bool,
         staging_mode: StagingMode,
+        classic_section_staged: Option<bool>,
         row_counter: &mut usize,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
@@ -3020,6 +3821,8 @@ impl CockpitWorkspace {
                 let id_num = *row_counter;
                 *row_counter += 1;
                 let dir_path = full_path.clone();
+                let dir_collapse_key = full_path.clone();
+                let collapsed = self.collapsed_change_dirs.contains(full_path);
                 let mut col = div().flex().flex_col().gap(px(1.0)).child(
                     div()
                         .id(("status-dir-node", id_num))
@@ -3035,11 +3838,15 @@ impl CockpitWorkspace {
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
-                                this.toggle_directory_check(&dir_path, cx);
+                                if !this.collapsed_change_dirs.remove(&dir_collapse_key) {
+                                    this.collapsed_change_dirs.insert(dir_collapse_key.clone());
+                                }
+                                cx.notify();
                             }),
                         )
                         .child(
                             div()
+                                .id(("status-dir-chk", id_num))
                                 .w(px(14.0))
                                 .h(px(14.0))
                                 .rounded(px(3.0))
@@ -3055,45 +3862,68 @@ impl CockpitWorkspace {
                                 .justify_center()
                                 .text_xs()
                                 .text_color(palette.primary.gpui())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.toggle_directory_check(&dir_path, cx);
+                                        cx.stop_propagation();
+                                    }),
+                                )
                                 .child(check_state.symbol()),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(palette.muted.gpui())
-                                .child(format!("▾ {name}/")),
+                                .truncate()
+                                .child(format!("{} {name}/", if collapsed { "▸" } else { "▾" })),
                         ),
                 );
-                for child in children {
-                    col = col.child(self.render_status_tree_node(
-                        child,
-                        depth + 1,
-                        is_dark,
-                        staging_mode,
-                        row_counter,
-                        cx,
-                    ));
+                if !collapsed {
+                    for child in children {
+                        col = col.child(self.render_status_tree_node(
+                            child,
+                            depth + 1,
+                            is_dark,
+                            staging_mode,
+                            classic_section_staged,
+                            row_counter,
+                            cx,
+                        ));
+                    }
                 }
                 col.into_any_element()
             }
             StatusTreeNode::File { entry_index, .. } => self
-                .render_change_file_row(*entry_index, depth, is_dark, staging_mode, cx)
+                .render_change_file_row_for_section(
+                    *entry_index,
+                    depth,
+                    is_dark,
+                    staging_mode,
+                    classic_section_staged,
+                    row_counter,
+                    cx,
+                )
                 .into_any_element(),
         }
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn render_change_file_row(
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn render_change_file_row_for_section(
         &self,
         idx: usize,
         depth: usize,
         is_dark: bool,
         staging_mode: StagingMode,
+        classic_section_staged: Option<bool>,
+        row_counter: &mut usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let row_uid = *row_counter;
+        *row_counter += 1;
         let palette = active_palette();
         let Some(file) = self.working_files.get(idx) else {
-            return div().id(("sidebar-change-empty", idx));
+            return div().id(("sidebar-change-empty", row_uid));
         };
         let icon = icon_for_path(&file.path);
         let icon_color = ColorToken::rgb(icon.hex_for_theme(is_dark)).gpui();
@@ -3101,26 +3931,32 @@ impl CockpitWorkspace {
             FileChangeStatus::Added => palette.success.gpui(),
             FileChangeStatus::Deleted | FileChangeStatus::Conflicted => palette.danger.gpui(),
             FileChangeStatus::Untracked => palette.warning.gpui(),
-            FileChangeStatus::Modified | FileChangeStatus::Renamed => palette.remote.gpui(),
+            FileChangeStatus::Modified
+            | FileChangeStatus::Renamed
+            | FileChangeStatus::Copied
+            | FileChangeStatus::TypeChanged => palette.remote.gpui(),
         };
-        let check_state = match staging_mode {
-            StagingMode::Unified => {
+        let check_state = match (staging_mode, classic_section_staged) {
+            (StagingMode::Unified, _) => {
                 if self.unified_selection.is_selected(&file.path) {
                     TriCheckState::Checked
                 } else {
                     TriCheckState::Unchecked
                 }
             }
-            StagingMode::Classic => match (file.staged, file.unstaged) {
+            (StagingMode::Classic, Some(true)) => TriCheckState::Checked,
+            (StagingMode::Classic, Some(false)) => TriCheckState::Unchecked,
+            (StagingMode::Classic, None) => match (file.staged, file.unstaged) {
                 (true, false) => TriCheckState::Checked,
                 (true, true) => TriCheckState::Partial,
                 (false, _) => TriCheckState::Unchecked,
             },
         };
-        let selected = self.selected_change_idx == idx;
+        let selected = self.selected_change_idx == idx
+            && classic_section_staged.is_none_or(|s| s == self.viewing_staged_diff);
         let path_for_toggle = file.path.clone();
         let path_for_menu = file.path.clone();
-        let is_staged_now = file.staged;
+        let is_staged_now = classic_section_staged.unwrap_or(file.staged);
         let has_ext = std::path::Path::new(&file.path).extension().is_some();
 
         let label = if depth > 0 {
@@ -3134,7 +3970,7 @@ impl CockpitWorkspace {
         };
 
         div()
-            .id(("sidebar-change-item", idx))
+            .id(("sidebar-change-item", row_uid))
             .pl(px(5.0 + (depth as f32) * 10.0))
             .pr(px(5.0))
             .py(px(2.0))
@@ -3153,7 +3989,7 @@ impl CockpitWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
-                    this.select_working_change(idx, cx);
+                    this.select_working_change_side(idx, classic_section_staged, cx);
                 }),
             )
             .on_mouse_down(
@@ -3179,6 +4015,16 @@ impl CockpitWorkspace {
                                 "Stage Et".to_string()
                             } else {
                                 "Stage File".to_string()
+                            },
+                            shortcut: None,
+                            danger: false,
+                        },
+                        ContextMenuItem::Action {
+                            id: CommandId::CommitOnlyFile(path_for_menu.clone()),
+                            label: if loc == Locale::Tr {
+                                "Sadece Bu Dosyayı Commit Et".to_string()
+                            } else {
+                                "Commit Only This File".to_string()
                             },
                             shortcut: None,
                             danger: false,
@@ -3284,7 +4130,7 @@ impl CockpitWorkspace {
                     .flex_1()
                     .child(
                         div()
-                            .id(("change-chk", idx))
+                            .id(("change-chk", row_uid))
                             .w(px(14.0))
                             .h(px(14.0))
                             .rounded(px(3.0))
@@ -3303,8 +4149,20 @@ impl CockpitWorkspace {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.toggle_file_check(&path_for_toggle, cx);
+                                cx.listener(move |this, _, window, cx| {
+                                    match classic_section_staged {
+                                        Some(true) => this.execute_command(
+                                            CommandId::UnstageFile(path_for_toggle.clone()),
+                                            window,
+                                            cx,
+                                        ),
+                                        Some(false) => this.execute_command(
+                                            CommandId::StageFile(path_for_toggle.clone()),
+                                            window,
+                                            cx,
+                                        ),
+                                        None => this.toggle_file_check(&path_for_toggle, cx),
+                                    }
                                     cx.stop_propagation();
                                 }),
                             )

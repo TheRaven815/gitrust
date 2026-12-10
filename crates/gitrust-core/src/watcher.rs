@@ -397,8 +397,7 @@ fn auto_fetch_loop<F>(
                 PoolKind::AutoFetch,
                 TaskOptions {
                     dedup_key: Some(dedup_key),
-                    debounce: None,
-                    ownership: None,
+                    ..TaskOptions::default()
                 },
                 move || {
                     let ok = fetch_remote(&repo, None, None, |_| {}).is_ok();

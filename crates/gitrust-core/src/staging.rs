@@ -2,6 +2,8 @@
 //! working-tree discard, stale-diff protection, and `git merge-file --object-id` partial
 //! commit splitting.
 
+use std::fs::{File, OpenOptions};
+use std::io::{self, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,6 +13,108 @@ use crate::runtime::repo_write_lock;
 use crate::worktree::{ResolvedGitDirs, resolve_git_dirs};
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Copies a Git index file into `dest` while preserving source `mtime` and permissions so Git's
+/// racy-git stat cache is never invalidated or fooled into missing working-tree edits.
+fn write_index_copy(source: &Path, dest: &mut File) -> io::Result<()> {
+    let mut src = File::open(source)?;
+    let meta = src.metadata()?;
+    io::copy(&mut src, dest)?;
+    dest.set_modified(meta.modified()?)?;
+    dest.set_permissions(meta.permissions())
+}
+
+pub(crate) fn copy_index_preserving_mtime(source: &Path, destination: &Path) -> CoreResult<()> {
+    let mut dest =
+        File::create(destination).map_err(|e| CoreError::io("creating scratch index file", e))?;
+    write_index_copy(source, &mut dest)
+        .map_err(|e| CoreError::io("copying .git/index preserving mtime", e))
+}
+
+/// Safe-Rust RAII guard implementing Git's native `.git/index.lock` protocol (`O_CREAT | O_EXCL`).
+///
+/// Holding this lock prevents external `git` CLI processes and IDEs from racing against
+/// scratch-index staging operations, and publishing atomically renames `index.lock -> index`
+/// after `sync_all()` without ever removing `.git/index`.
+#[derive(Debug)]
+pub struct GitIndexLock {
+    real_index: PathBuf,
+    lock_path: PathBuf,
+    file: Option<File>,
+    published: bool,
+}
+
+impl GitIndexLock {
+    /// Exclusively acquires `<git_dir>/index.lock` via `OpenOptions::create_new(true)`.
+    pub fn acquire(dirs: &ResolvedGitDirs) -> CoreResult<Self> {
+        let real_index = dirs.git_dir.join("index");
+        let lock_path = dirs.git_dir.join("index.lock");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .map_err(|err| {
+                if err.kind() == io::ErrorKind::AlreadyExists {
+                    CoreError::invalid_input(format!(
+                        "Git index is locked by another process (`{}`); wait for it to finish or remove the stale lock",
+                        lock_path.display()
+                    ))
+                } else {
+                    CoreError::io("acquiring .git/index.lock", err)
+                }
+            })?;
+
+        Ok(Self {
+            real_index,
+            lock_path,
+            file: Some(file),
+            published: false,
+        })
+    }
+
+    /// Writes `source_index` into `.git/index.lock` (preserving `mtime`), calls `sync_all()`,
+    /// closes the file handle, and atomically renames `index.lock -> index`.
+    pub fn install(mut self, source_index: &Path) -> CoreResult<()> {
+        if !source_index.is_file() {
+            return Err(CoreError::invalid_input(
+                "scratch index was not created by git",
+            ));
+        }
+
+        {
+            let file = self
+                .file
+                .as_mut()
+                .ok_or_else(|| CoreError::invalid_input("GitIndexLock handle already closed"))?;
+            file.rewind()
+                .map_err(|e| CoreError::io("rewinding .git/index.lock", e))?;
+            file.set_len(0)
+                .map_err(|e| CoreError::io("truncating .git/index.lock", e))?;
+            write_index_copy(source_index, file)
+                .map_err(|e| CoreError::io("writing staged index into .git/index.lock", e))?;
+            file.sync_all()
+                .map_err(|e| CoreError::io("flushing .git/index.lock", e))?;
+        }
+
+        // Close the handle before renaming so Windows never hits ERROR_SHARING_VIOLATION.
+        drop(self.file.take());
+
+        std::fs::rename(&self.lock_path, &self.real_index)
+            .map_err(|e| CoreError::io("atomically publishing .git/index.lock -> .git/index", e))?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for GitIndexLock {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if !self.published {
+            let _ = std::fs::remove_file(&self.lock_path);
+        }
+    }
+}
 
 /// Classification of a single raw byte line inside a unified diff hunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,16 +169,17 @@ pub struct MergeFileSplitResult {
     pub had_conflicts: bool,
 }
 
-/// RAII guard owning a temporary scratch index copy (`GIT_INDEX_FILE`) while holding the
-/// per-repository write lock. Automatically deletes the scratch file on drop if not committed.
+/// RAII guard owning a temporary scratch index copy (`GIT_INDEX_FILE`) AND a real
+/// `.git/index.lock` (`GitIndexLock`). Automatically removes the scratch file and lock on drop
+/// if not committed.
 struct ScratchIndexSession {
-    real_index: PathBuf,
+    index_lock: Option<GitIndexLock>,
     scratch_index: PathBuf,
-    committed: bool,
 }
 
 impl ScratchIndexSession {
     fn open(dirs: &ResolvedGitDirs) -> CoreResult<Self> {
+        let index_lock = GitIndexLock::acquire(dirs)?;
         let real_index = dirs.git_dir.join("index");
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
         let scratch_index = dirs.git_dir.join(format!(
@@ -83,14 +188,12 @@ impl ScratchIndexSession {
         ));
 
         if real_index.is_file() {
-            std::fs::copy(&real_index, &scratch_index)
-                .map_err(|e| CoreError::io("copying .git/index to scratch index", e))?;
+            copy_index_preserving_mtime(&real_index, &scratch_index)?;
         }
 
         Ok(Self {
-            real_index,
+            index_lock: Some(index_lock),
             scratch_index,
-            committed: false,
         })
     }
 
@@ -98,53 +201,22 @@ impl ScratchIndexSession {
         &self.scratch_index
     }
 
-    /// Atomically swaps the scratch index into `.git/index` using a safe backup-and-swap fallback
-    /// on Windows where `rename` cannot overwrite an existing destination file.
+    /// Publishes the scratch index into `.git/index` via the held `.git/index.lock`.
     fn commit(mut self) -> CoreResult<()> {
-        if !self.scratch_index.is_file() {
-            return Err(CoreError::invalid_input(
-                "scratch index was not created by git",
-            ));
-        }
-
-        if std::fs::rename(&self.scratch_index, &self.real_index).is_ok() {
-            self.committed = true;
-            return Ok(());
-        }
-
-        let backup = self
-            .real_index
-            .with_file_name(format!("index.gitrust-bak.{}", std::process::id()));
-        let had_real = self.real_index.is_file();
-        if had_real {
-            let _ = std::fs::remove_file(&backup);
-            std::fs::rename(&self.real_index, &backup)
-                .map_err(|e| CoreError::io("backing up .git/index before atomic swap", e))?;
-        }
-
-        match std::fs::rename(&self.scratch_index, &self.real_index) {
-            Ok(()) => {
-                if had_real {
-                    let _ = std::fs::remove_file(&backup);
-                }
-                self.committed = true;
-                Ok(())
-            }
-            Err(err) => {
-                if had_real {
-                    let _ = std::fs::rename(&backup, &self.real_index);
-                }
-                Err(CoreError::io("atomically swapping scratch index", err))
-            }
-        }
+        let lock = self
+            .index_lock
+            .take()
+            .ok_or_else(|| CoreError::invalid_input("scratch index already committed"))?;
+        let res = lock.install(&self.scratch_index);
+        let _ = std::fs::remove_file(&self.scratch_index);
+        res
     }
 }
 
 impl Drop for ScratchIndexSession {
     fn drop(&mut self) {
-        if !self.committed {
-            let _ = std::fs::remove_file(&self.scratch_index);
-        }
+        let _ = std::fs::remove_file(&self.scratch_index);
+        // `self.index_lock` drops automatically, releasing `.git/index.lock` if uncommitted.
     }
 }
 
@@ -159,20 +231,29 @@ pub fn fingerprint_bytes(bytes: &[u8]) -> u64 {
 }
 
 /// Loads the raw byte-preserving unified diff for a single file (either unstaged working tree
-/// vs index, or staged index vs `HEAD`).
+/// vs index, or staged index vs `HEAD`) with deterministic Myers / non-textconv flags.
 pub fn load_raw_file_patch(
     repo_root: &Path,
     path: &str,
     staged: bool,
 ) -> CoreResult<Option<RawFilePatch>> {
     let dirs = resolve_git_dirs(repo_root)?;
-    let mut cmd = GitCommand::in_repo(&dirs.worktree_root).args([
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        "--binary",
-        "-U3",
-    ]);
+    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only()
+        .args([
+            "-c",
+            "diff.suppressBlankEmpty=false",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--full-index",
+            "--diff-algorithm=myers",
+            "--ignore-submodules=none",
+            "--binary",
+            "-U3",
+        ]);
     if staged {
         cmd = cmd.arg("--cached");
     }
@@ -294,23 +375,35 @@ fn detect_change_blocks(lines: &[RawPatchLine]) -> Vec<ChangeBlockRange> {
 
 /// Builds a byte-preserving unified patch for a single hunk.
 pub fn build_hunk_patch(patch: &RawFilePatch, hunk_index: usize) -> CoreResult<Vec<u8>> {
-    let hunk = patch
-        .hunks
-        .get(hunk_index)
-        .ok_or_else(|| CoreError::invalid_input(format!("hunk index {hunk_index} out of range")))?;
+    build_multi_hunk_patch(patch, &[hunk_index])
+}
 
-    let mut out = Vec::with_capacity(patch.header_bytes.len() + 256);
+/// Builds a byte-preserving unified patch combining multiple selected hunk indices (sorted & deduplicated).
+pub fn build_multi_hunk_patch(patch: &RawFilePatch, hunk_indices: &[usize]) -> CoreResult<Vec<u8>> {
+    if hunk_indices.is_empty() {
+        return Err(CoreError::invalid_input("select at least one hunk"));
+    }
+    let mut sorted = hunk_indices.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut out = Vec::with_capacity(patch.header_bytes.len() + sorted.len() * 256);
     out.extend_from_slice(&patch.header_bytes);
-    write_hunk_header(
-        &mut out,
-        hunk.old_start,
-        hunk.old_count,
-        hunk.new_start,
-        hunk.new_count,
-        &hunk.header_suffix,
-    );
-    for line in &hunk.lines {
-        out.extend_from_slice(&line.raw_bytes);
+    for hunk_index in sorted {
+        let hunk = patch.hunks.get(hunk_index).ok_or_else(|| {
+            CoreError::invalid_input(format!("hunk index {hunk_index} out of range"))
+        })?;
+        write_hunk_header(
+            &mut out,
+            hunk.old_start,
+            hunk.old_count,
+            hunk.new_start,
+            hunk.new_count,
+            &hunk.header_suffix,
+        );
+        for line in &hunk.lines {
+            out.extend_from_slice(&line.raw_bytes);
+        }
     }
     Ok(out)
 }
@@ -415,6 +508,25 @@ pub fn build_block_patch(
     );
     out.extend_from_slice(&body_bytes);
     Ok(out)
+}
+
+/// Stages or unstages multiple selected hunks in a single atomic `.git/index.lock` transaction.
+pub fn update_index_hunks(
+    repo_root: &Path,
+    path: &str,
+    hunk_indices: &[usize],
+    stage: bool,
+    expected_head_oid: Option<&str>,
+    expected_diff_fingerprint: Option<u64>,
+) -> CoreResult<()> {
+    apply_index_patch_atomic(
+        repo_root,
+        path,
+        !stage,
+        expected_head_oid,
+        expected_diff_fingerprint,
+        |patch| build_multi_hunk_patch(patch, hunk_indices),
+    )
 }
 
 /// Stages a single hunk into `.git/index` atomically via a scratch `GIT_INDEX_FILE` copy,
@@ -946,6 +1058,26 @@ mod tests {
             .expect("show merged index");
         assert_eq!(index_content, "ALPHA\nbeta\ngamma\ndelta\nEPSILON\n");
 
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn index_lock_blocks_concurrent_lock_and_cleans_up_on_drop() {
+        let repo = create_repo("index_lock", b"hello\n");
+        let dirs = resolve_git_dirs(&repo).expect("dirs");
+        let lock_file = dirs.git_dir.join("index.lock");
+        assert!(!lock_file.exists());
+
+        {
+            let _lock = GitIndexLock::acquire(&dirs).expect("first lock");
+            assert!(lock_file.is_file());
+            // A second lock acquisition must fail cleanly while `.git/index.lock` is held.
+            let second = GitIndexLock::acquire(&dirs);
+            assert!(second.is_err());
+        }
+
+        // Dropping an uncommitted lock removes `.git/index.lock`.
+        assert!(!lock_file.exists());
         let _ = std::fs::remove_dir_all(&repo);
     }
 }

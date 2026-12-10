@@ -745,6 +745,7 @@ impl CockpitWorkspace {
             .when(!is_maximized, |el| el.mt(px(4.0)).h(px(30.0)))
             .window_control_area(WindowControlArea::Drag);
 
+        #[cfg(not(target_os = "macos"))]
         let window_controls = div()
             .h_full()
             .flex()
@@ -817,10 +818,19 @@ impl CockpitWorkspace {
                     ),
             );
 
-        div()
+        let bar = div()
             .w_full()
             .h(px(34.0))
-            .pl(px(8.0))
+            .pl(if cfg!(target_os = "macos") {
+                px(80.0)
+            } else {
+                px(8.0)
+            })
+            .pr(if cfg!(target_os = "macos") {
+                px(8.0)
+            } else {
+                px(0.0)
+            })
             .bg(palette.chrome.gpui())
             .border_b_1()
             .border_color(palette.border.gpui())
@@ -828,7 +838,11 @@ impl CockpitWorkspace {
             .items_center()
             .child(left_group)
             .child(drag_spacer)
-            .child(right_group)
-            .child(window_controls)
+            .child(right_group);
+
+        #[cfg(not(target_os = "macos"))]
+        let bar = bar.child(window_controls);
+
+        bar
     }
 }

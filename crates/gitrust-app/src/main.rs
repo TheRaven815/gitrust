@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(windows, feature = "gui", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 //! `gitrust-app` binary entrypoint.
 //!
 //! Launches the native GPUI 3-column desktop cockpit under the default `gui` feature, or runs
@@ -18,8 +23,16 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 let locale = active_locale();
-                eprintln!("[GitRust] {}", err.user_message(locale));
-                eprintln!("[GitRust detail] {}", err.technical_detail());
+                let user_msg = err.user_message(locale);
+                let tech_msg = err.technical_detail();
+                eprintln!("[GitRust] {user_msg}");
+                eprintln!("[GitRust detail] {tech_msg}");
+                let log_dir = default_app_data_dir();
+                let _ = std::fs::create_dir_all(&log_dir);
+                let _ = std::fs::write(
+                    log_dir.join("startup-error.log"),
+                    format!("[GitRust] {user_msg}\n[GitRust detail] {tech_msg}\n"),
+                );
                 ExitCode::FAILURE
             }
         }
@@ -31,8 +44,16 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 let locale = active_locale();
-                eprintln!("[GitRust] {}", err.user_message(locale));
-                eprintln!("[GitRust detail] {}", err.technical_detail());
+                let user_msg = err.user_message(locale);
+                let tech_msg = err.technical_detail();
+                eprintln!("[GitRust] {user_msg}");
+                eprintln!("[GitRust detail] {tech_msg}");
+                let log_dir = default_app_data_dir();
+                let _ = std::fs::create_dir_all(&log_dir);
+                let _ = std::fs::write(
+                    log_dir.join("startup-error.log"),
+                    format!("[GitRust] {user_msg}\n[GitRust detail] {tech_msg}\n"),
+                );
                 ExitCode::FAILURE
             }
         }
@@ -73,6 +94,9 @@ fn launch_gui() -> gitrust_core::CoreResult<()> {
         .with_assets(gitrust_app::components::ui_icons::EmbeddedSvgAssets)
         .run(move |cx| {
             gitrust_app::keymap::gpui_actions::register_keybindings(cx);
+            cx.on_action(|_: &gitrust_app::keymap::gpui_actions::Quit, cx| {
+                cx.quit();
+            });
 
             let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
             let options = WindowOptions {
@@ -80,7 +104,11 @@ fn launch_gui() -> gitrust_core::CoreResult<()> {
                 titlebar: Some(TitlebarOptions {
                     title: Some("GitRust".into()),
                     appears_transparent: true,
-                    traffic_light_position: None,
+                    traffic_light_position: if cfg!(target_os = "macos") {
+                        Some(gpui::point(px(12.0), px(13.0)))
+                    } else {
+                        None
+                    },
                 }),
                 window_min_size: Some(size(px(720.0), px(500.0))),
                 ..WindowOptions::default()

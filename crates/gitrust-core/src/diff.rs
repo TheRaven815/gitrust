@@ -155,6 +155,51 @@ pub struct ComputedDiff {
 }
 
 impl ComputedDiff {
+    /// Returns overview markers scaled accurately for either `Split` or `Unified` row counts.
+    pub fn overview_markers_for_mode(&self, mode: DiffViewMode) -> Vec<OverviewMarker> {
+        match mode {
+            DiffViewMode::Split => self.overview_markers.clone(),
+            DiffViewMode::Unified => {
+                let total = self.unified_rows.len().max(1) as f32;
+                let mut markers = Vec::new();
+                let mut i = 0usize;
+                while i < self.unified_rows.len() {
+                    let row = &self.unified_rows[i];
+                    if row.is_hunk_header || row.tone == DiffTone::Context {
+                        i += 1;
+                        continue;
+                    }
+                    let start = i;
+                    let tone = row.tone;
+                    while i < self.unified_rows.len()
+                        && !self.unified_rows[i].is_hunk_header
+                        && self.unified_rows[i].tone != DiffTone::Context
+                    {
+                        i += 1;
+                    }
+                    markers.push(OverviewMarker {
+                        ratio_start: start as f32 / total,
+                        ratio_end: (i as f32 / total).max((start as f32 + 1.0) / total),
+                        target_row: start,
+                        tone,
+                    });
+                }
+                markers
+            }
+        }
+    }
+
+    /// Returns the number of omitted unchanged lines between hunk `hunk_idx - 1` and `hunk_idx`.
+    pub fn omitted_lines_before_hunk(&self, hunk_idx: usize) -> Option<usize> {
+        let cur = self.hunks.get(hunk_idx)?;
+        if hunk_idx == 0 {
+            return (cur.new_start > 1).then_some(cur.new_start - 1);
+        }
+        let prev = self.hunks.get(hunk_idx - 1)?;
+        let prev_end = prev.new_start + prev.new_count;
+        cur.new_start.checked_sub(prev_end).filter(|&n| n > 0)
+    }
+
     /// Returns the row index of the next or previous hunk for `↑`/`↓` hunk navigation.
     pub fn jump_hunk_row(
         &self,
@@ -311,8 +356,20 @@ pub fn load_working_diff(
         ));
     }
 
-    // Untracked files: synthesize a clean all-added unified diff directly from disk.
+    // Untracked files or untracked nested repository directories.
     if status == FileStatusKind::Untracked && !staged {
+        if full_path.is_dir() {
+            let note = if full_path.join(".git").exists() {
+                format!(
+                    "diff --git a/{path} b/{path}\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,1 @@\n+Untracked nested Git repository directory: {path}\n"
+                )
+            } else {
+                format!(
+                    "diff --git a/{path} b/{path}\n--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,1 @@\n+Untracked directory: {path}\n"
+                )
+            };
+            return Ok(parse_unified_diff(path, note.as_bytes(), opts));
+        }
         let bytes = std::fs::read(&full_path).unwrap_or_default();
         if is_likely_binary(&bytes) {
             return Ok(binary_diff(path));
@@ -341,20 +398,28 @@ pub fn load_working_diff(
         "--unified=3"
     };
 
-    let mut cmd = GitCommand::in_repo(&dirs.worktree_root).args([
-        "diff",
-        "--no-color",
-        "--no-ext-diff",
-        context_arg,
-    ]);
-    if staged {
+    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only()
+        .args([
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--find-renames",
+            context_arg,
+        ]);
+    if status == FileStatusKind::Conflicted {
+        cmd = cmd.arg("--cc");
+    } else if staged {
         cmd = cmd.arg("--cached");
     }
     if opts.ignore_whitespace {
         cmd = cmd.arg("-w");
     }
-    let out = cmd.args(["--", path]).run_checked()?;
-    if out.stdout.len() > opts.max_file_bytes {
+    let out = cmd
+        .args(["--", path])
+        .run_stdout_capped(opts.max_file_bytes)?;
+    if out.stdout_truncated {
         return Ok(truncated_diff(
             path,
             format!(
@@ -415,18 +480,24 @@ pub fn load_commit_file_diff(
     } else {
         "--unified=3"
     };
-    let mut cmd = GitCommand::in_repo(&dirs.worktree_root).args([
-        "show",
-        "--format=",
-        "--no-color",
-        "--no-ext-diff",
-        context_arg,
-    ]);
+    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only()
+        .args([
+            "show",
+            "--format=",
+            "--no-color",
+            "--no-ext-diff",
+            "--find-renames",
+            context_arg,
+        ]);
     if opts.ignore_whitespace {
         cmd = cmd.arg("-w");
     }
-    let out = cmd.args([commit_sha, "--", path]).run_checked()?;
-    if out.stdout.len() > opts.max_file_bytes {
+    let out = cmd
+        .args([commit_sha, "--", path])
+        .run_stdout_capped(opts.max_file_bytes)?;
+    if out.stdout_truncated {
         return Ok(truncated_diff(
             path,
             format!(
@@ -436,6 +507,49 @@ pub fn load_commit_file_diff(
         ));
     }
 
+    Ok(parse_unified_diff(path, &out.stdout, opts))
+}
+
+/// Loads the diff for a single file between a specific parent SHA and a commit SHA
+/// (used for inspecting merge commits against each parent).
+pub fn load_commit_file_diff_against_parent(
+    repo_root: &Path,
+    parent_sha: &str,
+    commit_sha: &str,
+    path: &str,
+    opts: DiffOptions,
+) -> CoreResult<ComputedDiff> {
+    let dirs = resolve_git_dirs(repo_root)?;
+    let context_arg = if opts.full_context {
+        "--unified=999999"
+    } else {
+        "--unified=3"
+    };
+    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only()
+        .args([
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--find-renames",
+            context_arg,
+        ]);
+    if opts.ignore_whitespace {
+        cmd = cmd.arg("-w");
+    }
+    let out = cmd
+        .args([parent_sha, commit_sha, "--", path])
+        .run_stdout_capped(opts.max_file_bytes)?;
+    if out.stdout_truncated {
+        return Ok(truncated_diff(
+            path,
+            format!(
+                "Commit diff exceeded {:.2} MiB safety cap",
+                opts.max_file_bytes as f64 / (1024.0 * 1024.0)
+            ),
+        ));
+    }
     Ok(parse_unified_diff(path, &out.stdout, opts))
 }
 

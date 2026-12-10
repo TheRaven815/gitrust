@@ -349,6 +349,7 @@ pub mod gpui_actions {
             FocusNextZone,
             FocusPrevZone,
             ActivateFocusedZone,
+            Quit,
         ]
     );
 
@@ -382,7 +383,9 @@ pub mod gpui_actions {
             KeyBinding::new("shift-tab", FocusPrevZone, Some("CockpitWorkspace")),
             KeyBinding::new("enter", ActivateFocusedZone, Some("CockpitWorkspace")),
             KeyBinding::new("alt-shift-h", ToggleHighContrast, None),
+            KeyBinding::new("secondary-q", Quit, None),
         ]);
+        crate::text_field::register_text_field_keybindings(cx);
     }
 }
 

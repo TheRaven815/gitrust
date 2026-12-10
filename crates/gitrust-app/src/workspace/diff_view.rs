@@ -5,12 +5,17 @@
 
 #[cfg(feature = "gui")]
 use gpui::{
-    ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, Styled, StyledText, div, prelude::FluentBuilder, px, relative,
+    Bounds, ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, PathBuilder, ScrollDelta,
+    ScrollWheelEvent, Styled, StyledText, canvas, div, fill, point, prelude::FluentBuilder, px,
+    size,
 };
 
 #[cfg(feature = "gui")]
-use gitrust_core::{DiffTone, DiffViewMode, Locale, active_locale};
+use gitrust_core::{
+    BlockApplyMode, ComputedDiff, DiffTone, DiffViewMode, Locale, SyntaxHighlightConfig,
+    active_locale, highlight_computed_diff,
+};
 #[cfg(any(feature = "gui", test))]
 use gitrust_core::{InlineSpan, SyntaxTokenSpan};
 
@@ -69,6 +74,18 @@ impl CockpitWorkspace {
         let mode = self.diff_options.mode;
         let full_ctx = self.diff_options.full_context;
         let ignore_ws = self.diff_options.ignore_whitespace;
+        let active_working_file = (!is_commit_diff)
+            .then(|| self.working_files.get(self.selected_change_idx))
+            .flatten();
+        let has_both_sides = active_working_file.is_some_and(|f| f.staged && f.unstaged);
+        let viewing_staged = self.viewing_staged_diff;
+        let selected_hunk_count = self.selected_hunks.len();
+        let undo_depth = if is_commit_diff {
+            0
+        } else {
+            self.block_undo_stack.depth(&diff.path)
+        };
+        let scroll_x = self.diff_scroll_x;
 
         let toolbar = div()
             .w_full()
@@ -81,7 +98,7 @@ impl CockpitWorkspace {
             .items_center()
             .justify_between()
             .gap(px(6.0))
-            // Left: File badge, path, +additions/-deletions
+            // Left: File badge, path, Staged|Unstaged pill (when partially staged), +additions/-deletions
             .child(
                 div()
                     .flex()
@@ -107,6 +124,149 @@ impl CockpitWorkspace {
                             .truncate()
                             .child(diff.path.clone()),
                     )
+                    .when(has_both_sides, |el| {
+                        let cur_idx = self.selected_change_idx;
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id("diff-side-staged")
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(if viewing_staged {
+                                            palette.select_soft.gpui()
+                                        } else {
+                                            palette.panel.gpui()
+                                        })
+                                        .border_1()
+                                        .border_color(if viewing_staged {
+                                            palette.success.gpui()
+                                        } else {
+                                            palette.border.gpui()
+                                        })
+                                        .text_size(px(10.0))
+                                        .text_color(if viewing_staged {
+                                            palette.success.gpui()
+                                        } else {
+                                            palette.muted.gpui()
+                                        })
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.select_working_change_side(
+                                                    cur_idx,
+                                                    Some(true),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child("Staged"),
+                                )
+                                .child(
+                                    div()
+                                        .id("diff-side-unstaged")
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(if viewing_staged {
+                                            palette.panel.gpui()
+                                        } else {
+                                            palette.select_soft.gpui()
+                                        })
+                                        .border_1()
+                                        .border_color(if viewing_staged {
+                                            palette.border.gpui()
+                                        } else {
+                                            palette.warning.gpui()
+                                        })
+                                        .text_size(px(10.0))
+                                        .text_color(if viewing_staged {
+                                            palette.muted.gpui()
+                                        } else {
+                                            palette.warning.gpui()
+                                        })
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.select_working_change_side(
+                                                    cur_idx,
+                                                    Some(false),
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child("Unstaged"),
+                                ),
+                        )
+                    })
+                    .when(!is_commit_diff && selected_hunk_count > 0 && !ignore_ws, |el| {
+                        el.child(
+                            div()
+                                .id("diff-stage-selected-hunks")
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(palette.select_soft.gpui())
+                                .border_1()
+                                .border_color(palette.active_border.gpui())
+                                .text_size(px(10.0))
+                                .text_color(palette.primary.gpui())
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.execute_command(
+                                            if viewing_staged {
+                                                crate::components::overlays::CommandId::UnstageSelectedHunks
+                                            } else {
+                                                crate::components::overlays::CommandId::StageSelectedHunks
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(if viewing_staged {
+                                    format!("Unstage {selected_hunk_count}")
+                                } else {
+                                    format!("Stage {selected_hunk_count}")
+                                }),
+                        )
+                        .when(!viewing_staged, |e2| {
+                            e2.child(
+                                div()
+                                    .id("diff-commit-selected-hunks")
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(palette.primary.gpui())
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(palette.primary_text.gpui())
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.execute_command(
+                                                crate::components::overlays::CommandId::CommitSelectedHunks,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(format!("Commit {selected_hunk_count}")),
+                            )
+                        })
+                    })
                     .child(
                         div()
                             .px(px(5.0))
@@ -404,6 +564,88 @@ impl CockpitWorkspace {
                             )
                             .child(render_ui_icon(UiIcon::ArrowDown, 10.0, palette.muted.gpui())),
                     )
+                    // Undo working-tree block edit (from bounded 20-step / 16 MiB stack)
+                    .when(undo_depth > 0, |el| {
+                        el.child(
+                            div()
+                                .id("diff-undo-block-btn")
+                                .px(px(6.0))
+                                .h(px(20.0))
+                                .rounded(px(4.0))
+                                .bg(palette.select_soft.gpui())
+                                .border_1()
+                                .border_color(palette.warning.gpui())
+                                .flex()
+                                .items_center()
+                                .text_size(px(10.5))
+                                .text_color(palette.warning.gpui())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.undo_last_block_edit(cx);
+                                    }),
+                                )
+                                .child(if locale == Locale::Tr {
+                                    format!("↺ Geri Al ({undo_depth})")
+                                } else {
+                                    format!("↺ Undo ({undo_depth})")
+                                }),
+                        )
+                    })
+                    // Horizontal pan controls for long lines (Shift+Wheel also scrolls horizontally)
+                    .child(
+                        div()
+                            .id("diff-pan-left")
+                            .px(px(4.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .bg(palette.panel.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.0))
+                            .text_color(if scroll_x > 0.0 {
+                                palette.primary.gpui()
+                            } else {
+                                palette.subtle.gpui()
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.diff_scroll_x = (this.diff_scroll_x - 120.0).max(0.0);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("◀"),
+                    )
+                    .child(
+                        div()
+                            .id("diff-pan-right")
+                            .px(px(4.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .bg(palette.panel.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.0))
+                            .text_color(palette.muted.gpui())
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.diff_scroll_x = (this.diff_scroll_x + 120.0).min(4800.0);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("▶"),
+                    )
                     // Copy selected / visible diff text
                     .child(
                         div()
@@ -656,6 +898,64 @@ impl CockpitWorkspace {
                 .child(reason)
         });
 
+        let ignore_ws_banner = (!is_commit_diff && ignore_ws).then(|| {
+            div()
+                .w_full()
+                .px(px(10.0))
+                .py(px(5.0))
+                .bg(palette.select_soft.gpui())
+                .border_b_1()
+                .border_color(palette.warning.gpui())
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_xs()
+                        .text_color(palette.warning.gpui())
+                        .child(render_ui_icon(
+                            UiIcon::Warning,
+                            12.0,
+                            palette.warning.gpui(),
+                        ))
+                        .child(if locale == Locale::Tr {
+                            "Boşlukları yoksay (-w) açık — yanlış yama uygulamamak için hunk/blok stage devre dışı."
+                        } else {
+                            "Ignore whitespace (-w) is active — hunk/block staging is disabled to prevent mismatched patches."
+                        }),
+                )
+                .child(
+                    div()
+                        .id("diff-disable-ignore-ws")
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(4.0))
+                        .bg(palette.card.gpui())
+                        .border_1()
+                        .border_color(palette.warning.gpui())
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(palette.text.gpui())
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.diff_options.ignore_whitespace = false;
+                                this.reload_active_diff(is_commit_diff, cx);
+                            }),
+                        )
+                        .child(if locale == Locale::Tr {
+                            "Boşlukları Göster"
+                        } else {
+                            "Show Whitespace"
+                        }),
+                )
+        });
+
         let row_count = match mode {
             DiffViewMode::Split => diff.split_rows.len(),
             DiffViewMode::Unified => diff.unified_rows.len(),
@@ -683,16 +983,38 @@ impl CockpitWorkspace {
                     .as_ref()
                     .filter(|h| h.diff_fingerprint == d.raw_diff_fingerprint);
                 let line_h = this.typography.code_line_height_px.max(18.0);
-                let allow_stage_controls = !is_commit_diff;
+                let allow_stage_controls = !is_commit_diff && !this.diff_options.ignore_whitespace;
                 let staged_view = this.viewing_staged_diff;
+                let scroll_x_px = this.diff_scroll_x;
+                let sel_range = match (this.diff_selection_anchor, this.diff_selection_end) {
+                    (Some(a), Some(b)) => Some((a.min(b), a.max(b))),
+                    _ => None,
+                };
+                let sel_right = this.diff_selection_right_side;
+                let full_ctx_now = this.diff_options.full_context;
 
                 let mut items = Vec::with_capacity(range.len());
                 for row_idx in range {
-                    let row_selected = this.diff_list_state.selected_index == Some(row_idx);
+                    let row_selected = this.diff_list_state.selected_index == Some(row_idx)
+                        || sel_range.is_some_and(|(lo, hi)| row_idx >= lo && row_idx <= hi);
                     match this.diff_options.mode {
                         DiffViewMode::Split => {
                             let Some(row) = d.split_rows.get(row_idx) else {
                                 continue;
+                            };
+                            let is_block_first = row.block_index.is_some()
+                                && row_idx
+                                    .checked_sub(1)
+                                    .and_then(|p| d.split_rows.get(p))
+                                    .is_none_or(|prev| {
+                                        prev.is_hunk_header
+                                            || prev.hunk_index != row.hunk_index
+                                            || prev.block_index != row.block_index
+                                    });
+                            let omitted = if row.is_hunk_header && !full_ctx_now {
+                                d.omitted_lines_before_hunk(row.hunk_index)
+                            } else {
+                                None
                             };
                             let left_hl = hl
                                 .and_then(|h| h.left_lines.get(row_idx))
@@ -700,10 +1022,19 @@ impl CockpitWorkspace {
                             let right_hl = hl
                                 .and_then(|h| h.right_lines.get(row_idx))
                                 .map(Vec::as_slice);
+                            let side_sel = sel_range
+                                .is_some_and(|(lo, hi)| row_idx >= lo && row_idx <= hi)
+                                .then_some(sel_right);
                             items.push(render_split_row(
                                 row_idx,
                                 row,
                                 row_selected,
+                                side_sel,
+                                this.selected_hunks.contains(&row.hunk_index),
+                                is_block_first,
+                                omitted,
+                                is_commit_diff,
+                                scroll_x_px,
                                 line_h,
                                 &this.typography,
                                 left_hl,
@@ -717,6 +1048,20 @@ impl CockpitWorkspace {
                             let Some(row) = d.unified_rows.get(row_idx) else {
                                 continue;
                             };
+                            let is_block_first = row.block_index.is_some()
+                                && row_idx
+                                    .checked_sub(1)
+                                    .and_then(|p| d.unified_rows.get(p))
+                                    .is_none_or(|prev| {
+                                        prev.is_hunk_header
+                                            || prev.hunk_index != row.hunk_index
+                                            || prev.block_index != row.block_index
+                                    });
+                            let omitted = if row.is_hunk_header && !full_ctx_now {
+                                d.omitted_lines_before_hunk(row.hunk_index)
+                            } else {
+                                None
+                            };
                             let uni_hl = hl
                                 .and_then(|h| h.unified_lines.get(row_idx))
                                 .map(Vec::as_slice);
@@ -724,6 +1069,11 @@ impl CockpitWorkspace {
                                 row_idx,
                                 row,
                                 row_selected,
+                                this.selected_hunks.contains(&row.hunk_index),
+                                is_block_first,
+                                omitted,
+                                is_commit_diff,
+                                scroll_x_px,
                                 line_h,
                                 &this.typography,
                                 uni_hl,
@@ -738,48 +1088,145 @@ impl CockpitWorkspace {
             }),
         );
 
-        // Interactive clickable proportional overview diff ruler on right edge
-        let markers = diff.overview_markers.clone();
-        let mut ruler = div()
-            .w(px(10.0))
+        // Canvas Overview Ruler: paints ALL change markers for active mode (Split or Unified)
+        // plus a live viewport thumb with click/drag jump (no 120-DOM-div limit!).
+        let markers = diff.overview_markers_for_mode(mode);
+        let selected_ratio = self
+            .diff_list_state
+            .selected_index
+            .map_or(0.0, |i| i as f32 / row_count.max(1) as f32);
+        let ruler_add = palette.diff.add_ruler.gpui();
+        let ruler_del = palette.diff.del_ruler.gpui();
+        let ruler_mod = palette.diff.mod_ruler.gpui();
+        let ruler_sub = palette.subtle.gpui();
+        let thumb_color = ColorToken::rgba(palette.primary.0 >> 8, 0x55).gpui();
+        let ruler_canvas = canvas(
+            move |bounds, _, _| bounds,
+            move |bounds: Bounds<gpui::Pixels>, _, window, _cx| {
+                let h_px: f32 = bounds.size.height.into();
+                let w_px: f32 = bounds.size.width.into();
+                if h_px <= 1.0 || w_px <= 1.0 {
+                    return;
+                }
+                for m in &markers {
+                    let color = match m.tone {
+                        DiffTone::Added => ruler_add,
+                        DiffTone::Deleted => ruler_del,
+                        DiffTone::Modified => ruler_mod,
+                        DiffTone::Context => ruler_sub,
+                    };
+                    let top = m.ratio_start.clamp(0.0, 0.995) * h_px;
+                    let span = ((m.ratio_end - m.ratio_start) * h_px).max(2.5);
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(bounds.origin.x + px(2.0), bounds.origin.y + px(top)),
+                            size(px((w_px - 4.0).max(2.0)), px(span.min(h_px - top))),
+                        ),
+                        color,
+                    ));
+                }
+                // Draggable viewport indicator thumb
+                let thumb_h = (h_px * 0.08).clamp(14.0, 42.0);
+                let thumb_top =
+                    (selected_ratio * (h_px - thumb_h)).clamp(0.0, (h_px - thumb_h).max(0.0));
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.origin.x, bounds.origin.y + px(thumb_top)),
+                        size(bounds.size.width, px(thumb_h)),
+                    ),
+                    thumb_color,
+                ));
+            },
+        )
+        .size_full();
+
+        let ruler_bounds_entity = cx.entity();
+        let ruler = div()
+            .id("diff-canvas-overview-ruler")
+            .w(px(12.0))
             .h_full()
             .bg(palette.diff.ruler_bg.gpui())
             .border_l_1()
             .border_color(palette.border.gpui())
             .relative()
             .overflow_hidden()
-            .flex_shrink_0();
-        for (idx, m) in markers.into_iter().take(120).enumerate() {
-            let color = match m.tone {
-                DiffTone::Added => palette.diff.add_ruler.gpui(),
-                DiffTone::Deleted => palette.diff.del_ruler.gpui(),
-                DiffTone::Modified => palette.diff.mod_ruler.gpui(),
-                DiffTone::Context => palette.subtle.gpui(),
-            };
-            let target = m.target_row;
-            let top_frac = m.ratio_start.clamp(0.0, 0.98);
-            let span_frac = (m.ratio_end - m.ratio_start).clamp(0.008, 1.0 - top_frac);
-            ruler = ruler.child(
+            .flex_shrink_0()
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    let win_h: f32 = window.bounds().size.height.into();
+                    let y: f32 = ev.position.y.into();
+                    let frac = ((y - 96.0) / (win_h - 140.0).max(100.0)).clamp(0.0, 1.0);
+                    let target =
+                        ((frac * row_count as f32) as usize).min(row_count.saturating_sub(1));
+                    this.diff_list_state.select(target, row_count);
+                    cx.notify();
+                }),
+            )
+            .child(ruler_canvas);
+        let _ = ruler_bounds_entity;
+
+        // Center S-curve BridgeBand canvas strip in Split mode
+        let bridge_strip =
+            (mode == DiffViewMode::Split && !diff.bridge_bands.is_empty()).then(|| {
+                let bands = diff.bridge_bands.clone();
+                let total_rows = diff.split_rows.len().max(1) as f32;
+                let add_fill = ColorToken::rgba(palette.diff.add_gutter.0 >> 8, 0x3A).gpui();
+                let del_fill = ColorToken::rgba(palette.diff.del_gutter.0 >> 8, 0x3A).gpui();
+                let mod_fill = ColorToken::rgba(palette.diff.mod_gutter.0 >> 8, 0x3A).gpui();
                 div()
-                    .id(("diff-ruler-mark", idx))
-                    .absolute()
-                    .left(px(2.0))
-                    .right(px(2.0))
-                    .top(relative(top_frac))
-                    .h(relative(span_frac))
-                    .min_h(px(3.0))
-                    .rounded(px(1.5))
-                    .bg(color)
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.diff_list_state.select(target, row_count);
-                            cx.notify();
-                        }),
-                    ),
-            );
-        }
+                    .w(px(14.0))
+                    .h_full()
+                    .bg(palette.chrome.gpui())
+                    .border_l_1()
+                    .border_color(palette.border.gpui())
+                    .flex_shrink_0()
+                    .child(
+                        canvas(
+                            move |bounds, _, _| bounds,
+                            move |bounds: Bounds<gpui::Pixels>, _, window, _cx| {
+                                let h: f32 = bounds.size.height.into();
+                                let w: f32 = bounds.size.width.into();
+                                if h <= 1.0 || w <= 1.0 {
+                                    return;
+                                }
+                                let x0 = bounds.origin.x;
+                                let x1 = bounds.origin.x + px(w);
+                                let mid_x = bounds.origin.x + px(w * 0.5);
+                                for band in &bands {
+                                    let y0 = (band.start_row as f32 / total_rows) * h;
+                                    let y1 = ((band.end_row_exclusive as f32 / total_rows) * h)
+                                        .max(y0 + 3.0);
+                                    let color = match band.tone {
+                                        DiffTone::Added => add_fill,
+                                        DiffTone::Deleted => del_fill,
+                                        DiffTone::Modified => mod_fill,
+                                        DiffTone::Context => continue,
+                                    };
+                                    let mut pb = PathBuilder::fill();
+                                    pb.move_to(point(x0, bounds.origin.y + px(y0)));
+                                    pb.cubic_bezier_to(
+                                        point(x1, bounds.origin.y + px(y0)),
+                                        point(mid_x, bounds.origin.y + px(y0)),
+                                        point(mid_x, bounds.origin.y + px(y0)),
+                                    );
+                                    pb.line_to(point(x1, bounds.origin.y + px(y1)));
+                                    pb.cubic_bezier_to(
+                                        point(x0, bounds.origin.y + px(y1)),
+                                        point(mid_x, bounds.origin.y + px(y1)),
+                                        point(mid_x, bounds.origin.y + px(y1)),
+                                    );
+                                    pb.close();
+                                    if let Ok(path) = pb.build() {
+                                        window.paint_path(path, color);
+                                    }
+                                }
+                            },
+                        )
+                        .size_full(),
+                    )
+            });
 
         div()
             .flex_1()
@@ -787,8 +1234,30 @@ impl CockpitWorkspace {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                if ev.modifiers.shift {
+                    let dx: f32 = match ev.delta {
+                        ScrollDelta::Pixels(p) => {
+                            let x: f32 = p.x.into();
+                            let y: f32 = p.y.into();
+                            if x.abs() > 0.1 { x } else { y }
+                        }
+                        ScrollDelta::Lines(l) => {
+                            if l.x.abs() > 0.01 {
+                                l.x * 36.0
+                            } else {
+                                l.y * 36.0
+                            }
+                        }
+                    };
+                    this.diff_scroll_x = (this.diff_scroll_x - dx).clamp(0.0, 4800.0);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
             .child(toolbar)
             .when_some(truncation_banner, ParentElement::child)
+            .when_some(ignore_ws_banner, ParentElement::child)
             .child(
                 div()
                     .flex_1()
@@ -797,7 +1266,195 @@ impl CockpitWorkspace {
                     .flex()
                     .overflow_hidden()
                     .child(div().flex_1().h_full().overflow_hidden().child(list))
+                    .when_some(bridge_strip, ParentElement::child)
                     .child(ruler),
+            )
+    }
+
+    /// Shared virtualized Split/Unified read-only diff pane used by Stash, Shelf, and Compare
+    /// views (replacing the old unvirtualized 1,500-line plain-text compact diff renderer).
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn render_readonly_diff_pane(
+        &mut self,
+        diff_opt: Option<&ComputedDiff>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let palette = active_palette();
+        let Some(diff) = diff_opt.cloned() else {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(palette.subtle.gpui())
+                .child("Select a file to inspect its diff");
+        };
+
+        let mode = self.diff_options.mode;
+        let dark = palette.resolved.is_dark();
+        let hl = (!diff.is_binary && diff.split_rows.len() <= 1_500)
+            .then(|| highlight_computed_diff(&diff, dark, SyntaxHighlightConfig::default()));
+        let row_count = match mode {
+            DiffViewMode::Split => diff.split_rows.len(),
+            DiffViewMode::Unified => diff.unified_rows.len(),
+        };
+        let typography = self.typography.clone();
+        let line_h = typography.code_line_height_px.max(18.0);
+        let scroll_x_px = self.diff_scroll_x;
+        let diff_for_list = diff.clone();
+        let list = build_virtual_list(
+            "readonly-virtual-diff-list",
+            row_count,
+            &self.readonly_diff_list_state,
+            cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
+                let mut items = Vec::with_capacity(range.len());
+                for row_idx in range {
+                    match mode {
+                        DiffViewMode::Split => {
+                            let Some(row) = diff_for_list.split_rows.get(row_idx) else {
+                                continue;
+                            };
+                            let left_hl = hl
+                                .as_ref()
+                                .and_then(|h| h.left_lines.get(row_idx))
+                                .map(Vec::as_slice);
+                            let right_hl = hl
+                                .as_ref()
+                                .and_then(|h| h.right_lines.get(row_idx))
+                                .map(Vec::as_slice);
+                            items.push(render_split_row(
+                                row_idx,
+                                row,
+                                false,
+                                None,
+                                false,
+                                false,
+                                None,
+                                true,
+                                scroll_x_px,
+                                line_h,
+                                &typography,
+                                left_hl,
+                                right_hl,
+                                false,
+                                false,
+                                cx,
+                            ));
+                        }
+                        DiffViewMode::Unified => {
+                            let Some(row) = diff_for_list.unified_rows.get(row_idx) else {
+                                continue;
+                            };
+                            let uni_hl = hl
+                                .as_ref()
+                                .and_then(|h| h.unified_lines.get(row_idx))
+                                .map(Vec::as_slice);
+                            items.push(render_unified_row(
+                                row_idx,
+                                row,
+                                false,
+                                false,
+                                false,
+                                None,
+                                true,
+                                scroll_x_px,
+                                line_h,
+                                &typography,
+                                uni_hl,
+                                false,
+                                false,
+                                cx,
+                            ));
+                        }
+                    }
+                }
+                items
+            }),
+        );
+
+        let header = div()
+            .w_full()
+            .h(px(24.0))
+            .px(px(8.0))
+            .bg(palette.card.gpui())
+            .border_b_1()
+            .border_color(palette.border.gpui())
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .font_family(crate::theme::active_code_font())
+                            .text_xs()
+                            .text_color(palette.text.gpui())
+                            .truncate()
+                            .child(diff.path),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_family(crate::theme::active_code_font())
+                            .text_color(palette.success.gpui())
+                            .child(format!("+{}", diff.additions)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_family(crate::theme::active_code_font())
+                            .text_color(palette.danger.gpui())
+                            .child(format!("-{}", diff.deletions)),
+                    ),
+            )
+            .child(
+                div()
+                    .id("ro-diff-mode-toggle")
+                    .px(px(6.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(palette.panel.gpui())
+                    .border_1()
+                    .border_color(palette.border.gpui())
+                    .text_size(px(10.5))
+                    .text_color(palette.muted.gpui())
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.diff_options.mode = match this.diff_options.mode {
+                                DiffViewMode::Split => DiffViewMode::Unified,
+                                DiffViewMode::Unified => DiffViewMode::Split,
+                            };
+                            cx.notify();
+                        }),
+                    )
+                    .child(match mode {
+                        DiffViewMode::Split => "Split",
+                        DiffViewMode::Unified => "Unified",
+                    }),
+            );
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(list),
             )
     }
 
@@ -812,16 +1469,27 @@ impl CockpitWorkspace {
             self.active_working_diff.as_ref()
         };
         if let Some(diff) = diff_opt {
-            let start = self.diff_list_state.selected_index.unwrap_or(0);
-            let end = start.saturating_add(15);
-            let text = diff.extract_selected_text(start, end, self.diff_options.mode, true);
+            let (start, end) =
+                if let (Some(a), Some(b)) = (self.diff_selection_anchor, self.diff_selection_end) {
+                    (a.min(b), a.max(b))
+                } else {
+                    let s = self.diff_list_state.selected_index.unwrap_or(0);
+                    (s, s)
+                };
+            let text = diff.extract_selected_text(
+                start,
+                end,
+                self.diff_options.mode,
+                self.diff_selection_right_side,
+            );
             if !text.is_empty() {
+                let line_count = text.lines().count();
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 self.status_bar.update(cx, |bar, cx| {
                     let msg = if active_locale() == Locale::Tr {
-                        "Diff metni panoya kopyalandı"
+                        format!("{line_count} diff satırı panoya kopyalandı")
                     } else {
-                        "Copied diff lines to clipboard"
+                        format!("Copied {line_count} diff line(s) to clipboard")
                     };
                     bar.push_notice(NoticeLevel::Success, msg, cx);
                 });
@@ -855,11 +1523,21 @@ impl CockpitWorkspace {
 }
 
 #[cfg(feature = "gui")]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools
+)]
 fn render_split_row(
     row_idx: usize,
     row: &gitrust_core::SplitDiffRow,
     selected: bool,
+    side_sel: Option<bool>,
+    hunk_checked: bool,
+    is_block_first: bool,
+    omitted_lines: Option<usize>,
+    is_commit_diff: bool,
+    scroll_x_px: f32,
     line_h: f32,
     typography: &crate::theme::TypographyMetrics,
     left_hl: Option<&[SyntaxTokenSpan]>,
@@ -887,11 +1565,78 @@ fn render_split_row(
             .justify_between()
             .child(
                 div()
-                    .font_family(crate::theme::active_code_font())
-                    .text_xs()
-                    .text_color(palette.diff.hunk_text.gpui())
-                    .truncate()
-                    .child(header_text),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .when(allow_stage_controls, |el| {
+                        el.child(
+                            div()
+                                .id(("split-hunk-chk", row_idx))
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded(px(3.0))
+                                .border_1()
+                                .border_color(if hunk_checked {
+                                    palette.active_border.gpui()
+                                } else {
+                                    palette.border_strong.gpui()
+                                })
+                                .bg(if hunk_checked {
+                                    palette.select_soft.gpui()
+                                } else {
+                                    palette.panel.gpui()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.0))
+                                .text_color(palette.primary.gpui())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if !this.selected_hunks.remove(&hunk_idx) {
+                                            this.selected_hunks.insert(hunk_idx);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if hunk_checked { "✓" } else { "" }),
+                        )
+                    })
+                    .when_some(omitted_lines, |el, n| {
+                        el.child(
+                            div()
+                                .id(("split-omitted-expand", row_idx))
+                                .px(px(5.0))
+                                .py(px(0.5))
+                                .rounded(px(3.0))
+                                .bg(palette.card.gpui())
+                                .border_1()
+                                .border_color(palette.border.gpui())
+                                .text_size(px(10.0))
+                                .text_color(palette.primary.gpui())
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.diff_options.full_context = true;
+                                        this.reload_active_diff(is_commit_diff, cx);
+                                    }),
+                                )
+                                .child(format!("⋮ {n} unchanged omitted")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .font_family(crate::theme::active_code_font())
+                            .text_xs()
+                            .text_color(palette.diff.hunk_text.gpui())
+                            .truncate()
+                            .child(header_text),
+                    ),
             )
             .when(allow_stage_controls, |el| {
                 el.child(
@@ -971,6 +1716,8 @@ fn render_split_row(
 
     let hunk_idx = row.hunk_index;
     let block_idx_opt = row.block_index;
+    let left_sel_bg = (side_sel == Some(false)).then(|| palette.select_soft.gpui());
+    let right_sel_bg = (side_sel == Some(true)).then(|| palette.select_soft.gpui());
 
     div()
         .id(("split-row", row_idx))
@@ -984,16 +1731,10 @@ fn render_split_row(
         .items_center()
         .font_family(crate::theme::active_code_font())
         .text_xs()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |this, _, _, cx| {
-                this.diff_list_state.selected_index = Some(row_idx);
-                cx.notify();
-            }),
-        )
         // Left side (Before / Removed): [3px accent][line#][−][code]
         .child(
             div()
+                .id(("split-left", row_idx))
                 .flex_1()
                 .min_w_0()
                 .h_full()
@@ -1002,6 +1743,20 @@ fn render_split_row(
                 .flex()
                 .items_center()
                 .overflow_hidden()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        this.diff_list_state.selected_index = Some(row_idx);
+                        this.diff_selection_right_side = false;
+                        if ev.modifiers.shift && this.diff_selection_anchor.is_some() {
+                            this.diff_selection_end = Some(row_idx);
+                        } else {
+                            this.diff_selection_anchor = Some(row_idx);
+                            this.diff_selection_end = Some(row_idx);
+                        }
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
                         .w(px(3.0))
@@ -1044,28 +1799,47 @@ fn render_split_row(
                         .min_w_0()
                         .h_full()
                         .pr(px(6.0))
-                        .bg(left_style.line_bg)
+                        .bg(left_sel_bg.unwrap_or(left_style.line_bg))
                         .flex()
                         .items_center()
                         .overflow_hidden()
-                        .child(render_code_line_spans(
-                            &row.left_text,
-                            typography.tab_width,
-                            &row.left_spans,
-                            left_hl,
-                            left_style.word_bg,
-                        )),
+                        .child(
+                            div()
+                                .ml(px(-scroll_x_px))
+                                .child(render_code_line_spans(
+                                    &row.left_text,
+                                    typography.tab_width,
+                                    &row.left_spans,
+                                    left_hl,
+                                    left_style.word_bg,
+                                )),
+                        ),
                 ),
         )
-        // Right side (After / Added): [3px accent][line#][+][code]
+        // Right side (After / Added): [3px accent][line#][+][code + block actions]
         .child(
             div()
+                .id(("split-right", row_idx))
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .flex()
                 .items_center()
                 .overflow_hidden()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        this.diff_list_state.selected_index = Some(row_idx);
+                        this.diff_selection_right_side = true;
+                        if ev.modifiers.shift && this.diff_selection_anchor.is_some() {
+                            this.diff_selection_end = Some(row_idx);
+                        } else {
+                            this.diff_selection_anchor = Some(row_idx);
+                            this.diff_selection_end = Some(row_idx);
+                        }
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
                         .w(px(3.0))
@@ -1108,47 +1882,97 @@ fn render_split_row(
                         .min_w_0()
                         .h_full()
                         .pr(px(6.0))
-                        .bg(right_style.line_bg)
+                        .bg(right_sel_bg.unwrap_or(right_style.line_bg))
                         .flex()
                         .items_center()
                         .justify_between()
                         .overflow_hidden()
-                        .child(render_code_line_spans(
-                            &row.right_text,
-                            typography.tab_width,
-                            &row.right_spans,
-                            right_hl,
-                            right_style.word_bg,
-                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .ml(px(-scroll_x_px))
+                                        .child(render_code_line_spans(
+                                            &row.right_text,
+                                            typography.tab_width,
+                                            &row.right_spans,
+                                            right_hl,
+                                            right_style.word_bg,
+                                        )),
+                                ),
+                        )
                         .when_some(
-                            (allow_stage_controls && selected)
+                            (allow_stage_controls && (is_block_first || selected))
                                 .then_some(block_idx_opt)
                                 .flatten(),
                             |el, b_idx| {
                                 el.child(
                                     div()
-                                        .id(("block-stage-pill", row_idx))
-                                        .px(px(5.0))
-                                        .rounded(px(3.0))
-                                        .bg(palette.card.gpui())
-                                        .border_1()
-                                        .border_color(palette.active_border.gpui())
-                                        .text_color(palette.primary.gpui())
-                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(3.0))
                                         .flex_shrink_0()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.apply_block_action(
-                                                    hunk_idx,
-                                                    b_idx,
-                                                    staged_view,
-                                                    false,
-                                                    cx,
-                                                );
-                                            }),
+                                        .child(
+                                            div()
+                                                .id(("block-stage-pill", row_idx))
+                                                .px(px(5.0))
+                                                .rounded(px(3.0))
+                                                .bg(palette.card.gpui())
+                                                .border_1()
+                                                .border_color(palette.active_border.gpui())
+                                                .text_size(px(10.0))
+                                                .text_color(palette.primary.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.apply_block_action(
+                                                            hunk_idx,
+                                                            b_idx,
+                                                            staged_view,
+                                                            false,
+                                                            cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    }),
+                                                )
+                                                .child(if staged_view { "−Block" } else { "+Block" }),
                                         )
-                                        .child(if staged_view { "−Block" } else { "+Block" }),
+                                        .when(!staged_view, |e2| {
+                                            e2.child(
+                                                div()
+                                                    .id(("block-discard-pill", row_idx))
+                                                    .px(px(4.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(palette.card.gpui())
+                                                    .border_1()
+                                                    .border_color(palette.border.gpui())
+                                                    .text_size(px(10.0))
+                                                    .text_color(palette.danger.gpui())
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                            let mode = if ev.modifiers.control || ev.modifiers.alt {
+                                                                BlockApplyMode::Append
+                                                            } else {
+                                                                BlockApplyMode::Replace
+                                                            };
+                                                            this.apply_working_block_with_undo(
+                                                                hunk_idx,
+                                                                b_idx,
+                                                                mode,
+                                                                cx,
+                                                            );
+                                                            cx.stop_propagation();
+                                                        }),
+                                                    )
+                                                    .child("✕"),
+                                            )
+                                        }),
                                 )
                             },
                         ),
@@ -1158,11 +1982,20 @@ fn render_split_row(
 }
 
 #[cfg(feature = "gui")]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::fn_params_excessive_bools
+)]
 fn render_unified_row(
     row_idx: usize,
     row: &gitrust_core::UnifiedDiffRow,
     selected: bool,
+    hunk_checked: bool,
+    is_block_first: bool,
+    omitted_lines: Option<usize>,
+    is_commit_diff: bool,
+    scroll_x_px: f32,
     line_h: f32,
     typography: &crate::theme::TypographyMetrics,
     syntax_hl: Option<&[SyntaxTokenSpan]>,
@@ -1187,10 +2020,77 @@ fn render_unified_row(
             .justify_between()
             .child(
                 div()
-                    .font_family(crate::theme::active_code_font())
-                    .text_xs()
-                    .text_color(palette.diff.hunk_text.gpui())
-                    .child(row.text.clone()),
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .when(allow_stage_controls, |el| {
+                        el.child(
+                            div()
+                                .id(("uni-hunk-chk", row_idx))
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .rounded(px(3.0))
+                                .border_1()
+                                .border_color(if hunk_checked {
+                                    palette.active_border.gpui()
+                                } else {
+                                    palette.border_strong.gpui()
+                                })
+                                .bg(if hunk_checked {
+                                    palette.select_soft.gpui()
+                                } else {
+                                    palette.panel.gpui()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.0))
+                                .text_color(palette.primary.gpui())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        if !this.selected_hunks.remove(&hunk_idx) {
+                                            this.selected_hunks.insert(hunk_idx);
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if hunk_checked { "✓" } else { "" }),
+                        )
+                    })
+                    .when_some(omitted_lines, |el, n| {
+                        el.child(
+                            div()
+                                .id(("uni-omitted-expand", row_idx))
+                                .px(px(5.0))
+                                .py(px(0.5))
+                                .rounded(px(3.0))
+                                .bg(palette.card.gpui())
+                                .border_1()
+                                .border_color(palette.border.gpui())
+                                .text_size(px(10.0))
+                                .text_color(palette.primary.gpui())
+                                .cursor_pointer()
+                                .flex_shrink_0()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.diff_options.full_context = true;
+                                        this.reload_active_diff(is_commit_diff, cx);
+                                    }),
+                                )
+                                .child(format!("⋮ {n} unchanged omitted")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .font_family(crate::theme::active_code_font())
+                            .text_xs()
+                            .text_color(palette.diff.hunk_text.gpui())
+                            .child(row.text.clone()),
+                    ),
             )
             .when(allow_stage_controls, |el| {
                 el.child(
@@ -1222,12 +2122,18 @@ fn render_unified_row(
     let style = unified_row_style(palette, row.tone);
     let old_s = row.old_line_no.map_or_else(String::new, |n| n.to_string());
     let new_s = row.new_line_no.map_or_else(String::new, |n| n.to_string());
+    let hunk_idx = row.hunk_index;
+    let block_idx_opt = row.block_index;
 
     div()
         .id(("uni-row", row_idx))
         .w_full()
         .h(px(line_h))
-        .bg(style.line_bg)
+        .bg(if selected {
+            palette.select_soft.gpui()
+        } else {
+            style.line_bg
+        })
         .when(selected, |el| {
             el.border_y_1().border_color(palette.active_border.gpui())
         })
@@ -1237,8 +2143,14 @@ fn render_unified_row(
         .text_xs()
         .on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _, _, cx| {
+            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
                 this.diff_list_state.selected_index = Some(row_idx);
+                if ev.modifiers.shift && this.diff_selection_anchor.is_some() {
+                    this.diff_selection_end = Some(row_idx);
+                } else {
+                    this.diff_selection_anchor = Some(row_idx);
+                    this.diff_selection_end = Some(row_idx);
+                }
                 cx.notify();
             }),
         )
@@ -1296,14 +2208,92 @@ fn render_unified_row(
                 .flex_1()
                 .min_w_0()
                 .pr(px(6.0))
+                .flex()
+                .items_center()
+                .justify_between()
                 .overflow_hidden()
-                .child(render_code_line_spans(
-                    &row.text,
-                    typography.tab_width,
-                    &row.inline_spans,
-                    syntax_hl,
-                    style.word_bg,
-                )),
+                .child(div().flex_1().min_w_0().overflow_hidden().child(
+                    div().ml(px(-scroll_x_px)).child(render_code_line_spans(
+                        &row.text,
+                        typography.tab_width,
+                        &row.inline_spans,
+                        syntax_hl,
+                        style.word_bg,
+                    )),
+                ))
+                .when_some(
+                    (allow_stage_controls && (is_block_first || selected))
+                        .then_some(block_idx_opt)
+                        .flatten(),
+                    |el, b_idx| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id(("uni-block-stage-pill", row_idx))
+                                        .px(px(5.0))
+                                        .rounded(px(3.0))
+                                        .bg(palette.card.gpui())
+                                        .border_1()
+                                        .border_color(palette.active_border.gpui())
+                                        .text_size(px(10.0))
+                                        .text_color(palette.primary.gpui())
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.apply_block_action(
+                                                    hunk_idx,
+                                                    b_idx,
+                                                    staged_view,
+                                                    false,
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(if staged_view { "−Block" } else { "+Block" }),
+                                )
+                                .when(!staged_view, |e2| {
+                                    e2.child(
+                                        div()
+                                            .id(("uni-block-discard-pill", row_idx))
+                                            .px(px(4.0))
+                                            .rounded(px(3.0))
+                                            .bg(palette.card.gpui())
+                                            .border_1()
+                                            .border_color(palette.border.gpui())
+                                            .text_size(px(10.0))
+                                            .text_color(palette.danger.gpui())
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(
+                                                    move |this, ev: &MouseDownEvent, _, cx| {
+                                                        let mode = if ev.modifiers.control
+                                                            || ev.modifiers.alt
+                                                        {
+                                                            BlockApplyMode::Append
+                                                        } else {
+                                                            BlockApplyMode::Replace
+                                                        };
+                                                        this.apply_working_block_with_undo(
+                                                            hunk_idx, b_idx, mode, cx,
+                                                        );
+                                                        cx.stop_propagation();
+                                                    },
+                                                ),
+                                            )
+                                            .child("✕"),
+                                    )
+                                }),
+                        )
+                    },
+                ),
         )
         .into_any_element()
 }
@@ -1595,6 +2585,23 @@ fn build_line_style_runs(
 /// Renders an entire code line inside a single GPUI [`StyledText`] layout so character spacing,
 /// indentation columns, and kerning remain 100% stable before and after syntax highlighting.
 #[cfg(feature = "gui")]
+/// Maximum display byte length per code line (4 KiB cap protects GPUI text shaping on minified files).
+#[cfg(feature = "gui")]
+const MAX_DIFF_DISPLAY_LINE_BYTES: usize = 4 * 1024;
+
+#[cfg(feature = "gui")]
+fn truncate_display_line(raw: &str) -> (&str, bool) {
+    if raw.len() <= MAX_DIFF_DISPLAY_LINE_BYTES {
+        return (raw, false);
+    }
+    let mut end = MAX_DIFF_DISPLAY_LINE_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&raw[..end], true)
+}
+
+#[cfg(feature = "gui")]
 fn render_code_line_spans(
     raw_text: &str,
     tab_width: u8,
@@ -1603,7 +2610,12 @@ fn render_code_line_spans(
     word_bg: gpui::Rgba,
 ) -> impl IntoElement + use<> {
     let palette = active_palette();
-    let (expanded, runs) = build_line_style_runs(raw_text, tab_width, inline_spans, syntax_spans);
+    let (clipped, was_truncated) = truncate_display_line(raw_text);
+    let (mut expanded, runs) =
+        build_line_style_runs(clipped, tab_width, inline_spans, syntax_spans);
+    if was_truncated {
+        expanded.push('…');
+    }
     let word_bg_hsla: gpui::Hsla = word_bg.into();
 
     let styled = if runs.is_empty() {

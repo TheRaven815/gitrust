@@ -5,9 +5,10 @@
 //! - **Confirmation Dialog** framework for destructive and remote Git operations
 
 use gitrust_core::{
-    BatchFetchItemResult, CiStatusSummary, DiscoveredRepo, GitHubRepoCategory, Locale, MergeMode,
-    MergePreview, PullStrategy, PushPlan, RebasePlanEntry, ResetMode, ResetPreview, WorktreeId,
-    WorktreeSyncPlan, WorktreeSyncStrategy,
+    BatchFetchItemResult, CiStatusSummary, CommitPreview, CommitRequest, DiscoveredRepo,
+    GitHubRepoCategory, HistoryScope, Locale, MergeMode, MergePreview, PullStrategy, PushPlan,
+    RebasePlanEntry, RebasePreview, ResetMode, ResetPreview, WorktreeId, WorktreeSyncPlan,
+    WorktreeSyncStrategy,
 };
 
 use crate::fuzzy::rank_fuzzy;
@@ -39,7 +40,7 @@ pub enum CommandId {
     ToggleLocale,
     CheckForUpdates,
     OpenSettings,
-    RenameBranch,
+    RenameBranch(Option<String>),
     CopyCommitSha,
     CheckoutBranch(String),
     SwitchRepo(usize),
@@ -58,6 +59,12 @@ pub enum CommandId {
     // File & Changes Actions
     StageFile(String),
     UnstageFile(String),
+    StageAllUnstaged,
+    UnstageAllStaged,
+    CommitOnlyFile(String),
+    CommitSelectedHunks,
+    StageSelectedHunks,
+    UnstageSelectedHunks,
     DiscardFileConfirm(String),
     ExecuteDiscardFile(String),
     AddFileToGitignore {
@@ -72,17 +79,37 @@ pub enum CommandId {
     UndoLastCommit,
     // Branch, Tag & Sync Dialogs
     OpenCreateBranchDialog,
+    OpenCreateBranchAtCommit(String),
     OpenCreateBranchFromRemote(String),
     OpenCreateTagDialog,
+    OpenCreateTagAtCommit(String),
+    SetBranchUpstream {
+        branch: String,
+        upstream: Option<String>,
+    },
+    FastForwardBranchInPlace(String),
+    PushBranchInPlace(String),
     DeleteBranchConfirm(String),
-    ExecuteDeleteBranch(String),
+    DeleteBranchForceConfirm(String),
+    ExecuteDeleteBranch {
+        name: String,
+        force: bool,
+    },
+    DeleteRemoteBranchConfirm(String),
+    ExecuteDeleteRemoteBranch(String),
     DeleteTagConfirm(String),
     ExecuteDeleteTag(String),
     PushTag(String),
+    ExecutePushTag {
+        tag: String,
+        remote: String,
+    },
+    SetHistoryScope(HistoryScope),
     OpenPullStrategyDialog,
     ExecutePull(PullStrategy),
     OpenSmartPushDialog(Option<String>),
     ExecuteSmartPush {
+        plan: Box<PushPlan>,
         force_with_lease: bool,
         up_to_commit: Option<String>,
     },
@@ -168,8 +195,10 @@ pub enum CommandId {
     SkipInProgressOp,
     AbortInProgressOpConfirm,
     ExecuteAbortInProgressOp,
-    // Merge, Interactive Rebase, Cherry-Pick, Revert & Reset
+    // Merge, Rebase, Interactive Rebase, Cherry-Pick, Revert & Reset
     OpenMergeDialog(Option<String>),
+    OpenStandardRebaseDialog(String),
+    CheckoutAndRebaseOntoCurrent(String),
     OpenInteractiveRebaseDialog(String),
     OpenCherryPickDialog(Vec<String>),
     OpenRevertDialog(Vec<String>),
@@ -188,6 +217,11 @@ pub enum CommandId {
         shelf_id: String,
         keep: bool,
     },
+    RestoreSelectedShelfFiles {
+        shelf_id: String,
+        paths: Vec<String>,
+        keep: bool,
+    },
     DeleteShelfConfirm(String),
     ExecuteDeleteShelf(String),
     // Multi-Commit, File History, Blame, Compare & Code Viewer
@@ -197,6 +231,43 @@ pub enum CommandId {
         right: String,
     },
     SelectAllCommits,
+    // Surgical File-Level Commit Operations (P1.6)
+    OpenExtractCommitFileDialog {
+        commit_sha: String,
+        path: String,
+    },
+    DropCommitFile {
+        commit_sha: String,
+        path: String,
+    },
+    CherryPickCommitFile {
+        commit_sha: String,
+        path: String,
+        parent_sha: Option<String>,
+    },
+    RevertCommitFile {
+        commit_sha: String,
+        path: String,
+        parent_sha: Option<String>,
+    },
+    GetFileFromRevision {
+        commit_sha: String,
+        path: String,
+    },
+    CompareRevisionFileWithLocal {
+        commit_sha: String,
+        path: String,
+        before_commit: bool,
+    },
+    CopyPatchFromCommitFile {
+        commit_sha: String,
+        path: String,
+        parent_sha: Option<String>,
+    },
+    OpenRepositoryFileVersion {
+        commit_sha: String,
+        path: String,
+    },
     // Remotes, Git LFS & Submodules
     OpenRepoManageTab,
     OpenAddRemoteDialog,
@@ -323,6 +394,16 @@ pub struct ActiveDeviceFlow {
     pub status_message: String,
 }
 
+/// Pending navigation or close action paused while the built-in file editor has unsaved changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingDirtyAction {
+    OpenFile(String),
+    SwitchRepo(usize),
+    SwitchWorktree { name: String, path: String },
+    ReturnToMainWorktree,
+    CloseWindow,
+}
+
 /// Unified overlay slot: at most one modal/popover is active at a time (`Esc` dismisses).
 #[derive(Debug, Clone)]
 pub enum ActiveOverlay {
@@ -348,6 +429,10 @@ pub enum ActiveOverlay {
     },
     BranchDialog {
         mode: BranchDialogMode,
+    },
+    PushTagDialog {
+        tag: String,
+        selected_remote: String,
     },
     GitHubAuthDialog {
         tab: GitHubAuthTab,
@@ -399,6 +484,10 @@ pub enum ActiveOverlay {
         preview: MergePreview,
         mode: MergeMode,
     },
+    RebaseDialog {
+        preview: RebasePreview,
+        autostash: bool,
+    },
     InteractiveRebaseDialog {
         base_ref: String,
         entries: Vec<RebasePlanEntry>,
@@ -426,6 +515,19 @@ pub enum ActiveOverlay {
     },
     RemoteDialog {
         editing_name: Option<String>,
+    },
+    UnsavedChangesDialog {
+        file_path: String,
+        pending: PendingDirtyAction,
+    },
+    CommitReviewDialog {
+        preview: CommitPreview,
+        request: Box<CommitRequest>,
+        and_push: bool,
+    },
+    ExtractCommitFileDialog {
+        commit_sha: String,
+        path: String,
     },
 }
 

@@ -15,9 +15,8 @@ use gpui::{
 
 #[cfg(feature = "gui")]
 use gitrust_core::{
-    ComputedDiff, ConflictKind, ConflictResolution, DiffTone, GutterMarkerKind, Locale,
-    MarkdownDocBlock, StashLayerKind, SubmoduleState, active_locale, current_unix_secs,
-    format_relative_timestamp, parse_markdown_document, resolve_conflict,
+    ConflictKind, ConflictResolution, GutterMarkerKind, Locale, MarkdownDocBlock, StashLayerKind,
+    SubmoduleState, active_locale, current_unix_secs, format_relative_timestamp, resolve_conflict,
 };
 
 #[cfg(feature = "gui")]
@@ -294,6 +293,10 @@ impl CockpitWorkspace {
                 ConflictKind::BothDeleted => "Both Deleted",
             };
 
+            let editor_text = self.conflict_editor_input.read(cx).text().to_string();
+            let remaining_blocks = gitrust_core::unresolved_conflict_blocks(&editor_text);
+            let remaining_count = remaining_blocks.len();
+
             let action_bar = div()
                 .w_full()
                 .px(px(8.0))
@@ -330,7 +333,40 @@ impl CockpitWorkspace {
                                 .text_size(px(10.5))
                                 .text_color(palette.warning.gpui())
                                 .child(kind_badge),
-                        ),
+                        )
+                        .when(!conflict.is_binary, |el| {
+                            el.child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .bg(palette.card.gpui())
+                                    .border_1()
+                                    .border_color(if remaining_count > 0 {
+                                        palette.danger.gpui()
+                                    } else {
+                                        palette.success.gpui()
+                                    })
+                                    .text_size(px(10.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if remaining_count > 0 {
+                                        palette.danger.gpui()
+                                    } else {
+                                        palette.success.gpui()
+                                    })
+                                    .child(if remaining_count > 0 {
+                                        if is_tr {
+                                            format!("{remaining_count} çözülmemiş blok")
+                                        } else {
+                                            format!("{remaining_count} unresolved")
+                                        }
+                                    } else if is_tr {
+                                        "✓ 0 çakışma bloğu".to_string()
+                                    } else {
+                                        "✓ 0 unresolved".to_string()
+                                    }),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -430,27 +466,163 @@ impl CockpitWorkspace {
                             },
                         )
                         .when(!conflict.is_binary, |el| {
-                            el.child(Self::action_chip(
-                                "cf-save-resolved",
-                                if is_tr {
-                                    "Çözüldü Olarak İşaretle (Stage)"
-                                } else {
-                                    "Mark Resolved (Stage)"
-                                },
-                                true,
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    let text =
-                                        this.conflict_editor_input.read(cx).text().to_string();
-                                    this.apply_conflict_resolution(
-                                        &path_custom,
-                                        &ConflictResolution::CustomContent(text),
-                                        cx,
-                                    );
-                                }),
-                            ))
+                            let locked = remaining_count > 0;
+                            el.child(
+                                div()
+                                    .id("cf-save-resolved")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(if locked {
+                                        palette.card.gpui()
+                                    } else {
+                                        palette.primary.gpui()
+                                    })
+                                    .border_1()
+                                    .border_color(if locked {
+                                        palette.border.gpui()
+                                    } else {
+                                        palette.primary.gpui()
+                                    })
+                                    .text_size(px(11.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if locked {
+                                        palette.subtle.gpui()
+                                    } else {
+                                        palette.primary_text.gpui()
+                                    })
+                                    .when(!locked, Styled::cursor_pointer)
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if locked {
+                                                this.push_warn_notice(
+                                                    if is_tr {
+                                                        format!("Önce kalan {remaining_count} çakışma bloğunu çözün")
+                                                    } else {
+                                                        format!("Resolve the remaining {remaining_count} conflict block(s) first")
+                                                    },
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                            let text = this
+                                                .conflict_editor_input
+                                                .read(cx)
+                                                .text()
+                                                .to_string();
+                                            this.apply_conflict_resolution(
+                                                &path_custom,
+                                                &ConflictResolution::CustomContent(text),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(if is_tr {
+                                        "Kaydet ve Çözüldü İşaretle"
+                                    } else {
+                                        "Save & Mark Resolved"
+                                    }),
+                            )
                         }),
                 );
+
+            let block_bar =
+                (!conflict.is_binary && remaining_count > 0).then(|| {
+                    let first_line = remaining_blocks.first().map_or(1, |b| b.start_line + 1);
+                    let has_diff3 = remaining_blocks.first().is_some_and(|b| b.base.is_some());
+                    let apply_block =
+                        |id: &'static str,
+                         label: &'static str,
+                         choice: gitrust_core::BlockSideChoice,
+                         cx: &mut Context<Self>| {
+                            Self::action_chip(
+                                id,
+                                label,
+                                false,
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    let cur =
+                                        this.conflict_editor_input.read(cx).text().to_string();
+                                    match gitrust_core::resolve_next_conflict_block(&cur, choice) {
+                                        Ok(updated) => {
+                                            this.conflict_editor_input
+                                                .update(cx, |f, cx| f.set_text(updated, cx));
+                                            cx.notify();
+                                        }
+                                        Err(err) => this.push_error_notice(err.to_string(), cx),
+                                    }
+                                }),
+                            )
+                        };
+                    div()
+                    .w_full()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .bg(palette.card.gpui())
+                    .border_b_1()
+                    .border_color(palette.border.gpui())
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .font_family(crate::theme::active_code_font())
+                            .text_color(palette.muted.gpui())
+                            .child(if is_tr {
+                                format!(
+                                    "Sıradaki Blok (1/{remaining_count}, satır {first_line}{}):",
+                                    if has_diff3 { ", diff3" } else { "" }
+                                )
+                            } else {
+                                format!(
+                                    "Next Block (1/{remaining_count}, line {first_line}{}):",
+                                    if has_diff3 { ", diff3" } else { "" }
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(apply_block(
+                                "cf-blk-ours",
+                                if is_tr { "Blok: Benim" } else { "Block: Yours" },
+                                gitrust_core::BlockSideChoice::Ours,
+                                cx,
+                            ))
+                            .child(apply_block(
+                                "cf-blk-theirs",
+                                if is_tr { "Blok: Diğer" } else { "Block: Theirs" },
+                                gitrust_core::BlockSideChoice::Theirs,
+                                cx,
+                            ))
+                            .child(apply_block(
+                                "cf-blk-both1",
+                                if is_tr {
+                                    "Blok: İkisi (Benim→Diğer)"
+                                } else {
+                                    "Block: Both (Y→T)"
+                                },
+                                gitrust_core::BlockSideChoice::BothOursFirst,
+                                cx,
+                            ))
+                            .child(apply_block(
+                                "cf-blk-both2",
+                                if is_tr {
+                                    "Blok: İkisi (Diğer→Benim)"
+                                } else {
+                                    "Block: Both (T→Y)"
+                                },
+                                gitrust_core::BlockSideChoice::BothTheirsFirst,
+                                cx,
+                            )),
+                    )
+                });
 
             let three_cols = if conflict.is_binary {
                 div()
@@ -569,6 +741,7 @@ impl CockpitWorkspace {
                 .flex_col()
                 .overflow_hidden()
                 .child(action_bar)
+                .when_some(block_bar, ParentElement::child)
                 .child(three_cols)
         } else {
             div()
@@ -604,15 +777,24 @@ impl CockpitWorkspace {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
-        match resolve_conflict(&repo_path, rel_path, resolution) {
-            Ok(()) => {
-                self.active_conflict = None;
-                self.active_conflict_path = None;
-                self.push_ok_notice(format!("Resolved and staged {rel_path}"), cx);
-                self.refresh_active_repo(cx);
-            }
-            Err(err) => self.push_error_notice(err.to_string(), cx),
-        }
+        let path_owned = rel_path.to_string();
+        let resolution_owned = resolution.clone();
+        self.spawn_repo_write(
+            format!("Resolving {path_owned}..."),
+            move || {
+                resolve_conflict(&repo_path, &path_owned, &resolution_owned).map(|()| path_owned)
+            },
+            |ws, res, cx| match res {
+                Ok(path) => {
+                    ws.active_conflict = None;
+                    ws.active_conflict_path = None;
+                    ws.push_ok_notice(format!("Resolved and staged {path}"), cx);
+                    ws.refresh_active_repo(cx);
+                }
+                Err(err) => ws.push_error_notice(err.to_string(), cx),
+            },
+            cx,
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -636,10 +818,17 @@ impl CockpitWorkspace {
                 StashLayerKind::Untracked => preview.untracked_files.clone(),
             };
 
-            let r_apply = stash_ref.clone();
-            let r_pop = stash_ref.clone();
+            let stash_target_oid = self
+                .detailed_stashes
+                .iter()
+                .find(|s| s.reference == stash_ref || s.oid == stash_ref)
+                .map_or_else(|| stash_ref.clone(), |s| s.oid.clone());
+            let restore_index = self.stash_restore_index;
+
+            let r_apply = stash_target_oid.clone();
+            let r_pop = stash_target_oid.clone();
             let r_branch = stash_ref.clone();
-            let r_drop = stash_ref.clone();
+            let r_drop = stash_target_oid;
 
             let mut layer_tabs = div().flex().items_center().gap(px(4.0));
             for (kind, label, cnt) in [
@@ -713,6 +902,43 @@ impl CockpitWorkspace {
                         .flex()
                         .items_center()
                         .gap(px(4.0))
+                        .child(
+                            div()
+                                .id("stash-restore-index-toggle")
+                                .px(px(6.0))
+                                .py(px(2.5))
+                                .rounded(px(4.0))
+                                .bg(if restore_index {
+                                    palette.select_soft.gpui()
+                                } else {
+                                    palette.card.gpui()
+                                })
+                                .border_1()
+                                .border_color(if restore_index {
+                                    palette.active_border.gpui()
+                                } else {
+                                    palette.border.gpui()
+                                })
+                                .text_size(px(10.5))
+                                .font_family(crate::theme::active_code_font())
+                                .text_color(if restore_index {
+                                    palette.primary.gpui()
+                                } else {
+                                    palette.muted.gpui()
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.stash_restore_index = !this.stash_restore_index;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(format!(
+                                    "[{}] --index",
+                                    if restore_index { "x" } else { " " }
+                                )),
+                        )
                         .child(Self::action_chip(
                             "stash-act-apply",
                             "Apply",
@@ -844,10 +1070,10 @@ impl CockpitWorkspace {
                         .flex()
                         .overflow_hidden()
                         .child(file_list)
-                        .child(Self::render_compact_computed_diff(
-                            "stash-diff-scroll",
-                            self.active_stash_diff.as_ref(),
-                        )),
+                        .child({
+                            let diff_clone = self.active_stash_diff.clone();
+                            self.render_readonly_diff_pane(diff_clone.as_ref(), cx)
+                        }),
                 );
         }
 
@@ -857,7 +1083,15 @@ impl CockpitWorkspace {
         {
             let sid_keep = shelf.id.clone();
             let sid_pop = shelf.id.clone();
-            let sid_del = shelf.id.clone();
+            let sid_delete = shelf.id.clone();
+            let sid_selected = shelf.id.clone();
+            let selected_paths: Vec<String> = shelf
+                .files
+                .iter()
+                .filter(|f| self.selected_shelf_files.contains(&f.path))
+                .map(|f| f.path.clone())
+                .collect();
+            let selected_count = selected_paths.len();
             let toolbar = div()
                 .w_full()
                 .px(px(8.0))
@@ -898,6 +1132,31 @@ impl CockpitWorkspace {
                         .flex()
                         .items_center()
                         .gap(px(4.0))
+                        .when(selected_count > 0, |el| {
+                            let paths_run = selected_paths.clone();
+                            let sid_run = sid_selected.clone();
+                            el.child(Self::action_chip(
+                                "shelf-restore-selected",
+                                &if is_tr {
+                                    format!("Seçileni Geri Yükle ({selected_count})")
+                                } else {
+                                    format!("Unshelve Selected ({selected_count})")
+                                },
+                                true,
+                                false,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.execute_command(
+                                        CommandId::RestoreSelectedShelfFiles {
+                                            shelf_id: sid_run.clone(),
+                                            paths: paths_run.clone(),
+                                            keep: true,
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                        })
                         .child(Self::action_chip(
                             "shelf-restore-keep",
                             if is_tr {
@@ -945,7 +1204,7 @@ impl CockpitWorkspace {
                             true,
                             cx.listener(move |this, _, window, cx| {
                                 this.execute_command(
-                                    CommandId::DeleteShelfConfirm(sid_del.clone()),
+                                    CommandId::DeleteShelfConfirm(sid_delete.clone()),
                                     window,
                                     cx,
                                 );
@@ -968,7 +1227,9 @@ impl CockpitWorkspace {
             for (idx, f) in shelf.files.iter().enumerate() {
                 let sid = shelf.id.clone();
                 let fpath = f.path.clone();
+                let fpath_chk = f.path.clone();
                 let is_sel = self.selected_stash_file.as_deref() == Some(f.path.as_str());
+                let is_checked = self.selected_shelf_files.contains(&f.path);
                 file_list = file_list.child(
                     div()
                         .id(("shelf-f-row", idx))
@@ -981,10 +1242,9 @@ impl CockpitWorkspace {
                             gpui::rgba(0x0000_0000)
                         })
                         .hover(|s| s.bg(palette.hover.gpui()))
-                        .text_xs()
-                        .font_family(crate::theme::active_code_font())
-                        .text_color(palette.text.gpui())
-                        .truncate()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
@@ -992,7 +1252,52 @@ impl CockpitWorkspace {
                                 this.load_shelf_diff_for_file(&sid, &fpath, cx);
                             }),
                         )
-                        .child(format!("[{}] {}", f.status, f.path)),
+                        .child(
+                            div()
+                                .id(("shelf-f-chk", idx))
+                                .w(px(14.0))
+                                .h(px(14.0))
+                                .flex_shrink_0()
+                                .rounded(px(3.0))
+                                .bg(if is_checked {
+                                    palette.primary.gpui()
+                                } else {
+                                    palette.card.gpui()
+                                })
+                                .border_1()
+                                .border_color(if is_checked {
+                                    palette.primary.gpui()
+                                } else {
+                                    palette.border.gpui()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(9.5))
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(palette.primary_text.gpui())
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if !this.selected_shelf_files.remove(&fpath_chk) {
+                                            this.selected_shelf_files.insert(fpath_chk.clone());
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if is_checked { "✓" } else { "" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .font_family(crate::theme::active_code_font())
+                                .text_color(palette.text.gpui())
+                                .child(format!("[{}] {}", f.status, f.path)),
+                        ),
                 );
             }
 
@@ -1011,10 +1316,10 @@ impl CockpitWorkspace {
                         .flex()
                         .overflow_hidden()
                         .child(file_list)
-                        .child(Self::render_compact_computed_diff(
-                            "shelf-diff-scroll",
-                            self.active_stash_diff.as_ref(),
-                        )),
+                        .child({
+                            let diff_clone = self.active_stash_diff.clone();
+                            self.render_readonly_diff_pane(diff_clone.as_ref(), cx)
+                        }),
                 );
         }
 
@@ -1537,10 +1842,10 @@ impl CockpitWorkspace {
                     .flex()
                     .overflow_hidden()
                     .child(left_files)
-                    .child(Self::render_compact_computed_diff(
-                        "cmp-diff-scroll",
-                        self.compare_file_diff.as_ref(),
-                    )),
+                    .child({
+                        let diff_clone = self.compare_file_diff.clone();
+                        self.render_readonly_diff_pane(diff_clone.as_ref(), cx)
+                    }),
             )
     }
 
@@ -1676,11 +1981,16 @@ impl CockpitWorkspace {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(palette.text.gpui())
                     .truncate()
-                    .child(
-                        rel_path
-                            .clone()
-                            .unwrap_or_else(|| "Select a file from the project tree".to_string()),
-                    ),
+                    .child(rel_path.clone().map_or_else(
+                        || "Select a file from the project tree".to_string(),
+                        |p| {
+                            if self.editor_dirty {
+                                format!("● {p}")
+                            } else {
+                                p
+                            }
+                        },
+                    )),
             )
             .child(
                 div()
@@ -1782,7 +2092,6 @@ impl CockpitWorkspace {
                 .child(self.editor_buffer_input.clone())
                 .into_any_element()
         } else if md_preview {
-            let blocks = parse_markdown_document(&self.editor_file_content);
             let mut md_col = div()
                 .id("ed-md-scroll")
                 .flex_1()
@@ -1792,7 +2101,7 @@ impl CockpitWorkspace {
                 .flex()
                 .flex_col()
                 .gap(px(6.0));
-            for block in blocks {
+            for block in &self.editor_markdown_blocks {
                 md_col = match block {
                     MarkdownDocBlock::Heading { level, text } => md_col.child(
                         div()
@@ -1803,11 +2112,14 @@ impl CockpitWorkspace {
                             }))
                             .font_weight(gpui::FontWeight::BOLD)
                             .text_color(palette.text.gpui())
-                            .child(text),
+                            .child(text.clone()),
                     ),
-                    MarkdownDocBlock::Paragraph(text) => {
-                        md_col.child(div().text_xs().text_color(palette.text.gpui()).child(text))
-                    }
+                    MarkdownDocBlock::Paragraph(text) => md_col.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text.gpui())
+                            .child(text.clone()),
+                    ),
                     MarkdownDocBlock::CodeBlock { language, code } => md_col.child(
                         div()
                             .p(px(8.0))
@@ -1823,7 +2135,7 @@ impl CockpitWorkspace {
                                     div()
                                         .text_size(px(10.0))
                                         .text_color(palette.subtle.gpui())
-                                        .child(language),
+                                        .child(language.clone()),
                                 )
                             })
                             .child(
@@ -1831,7 +2143,7 @@ impl CockpitWorkspace {
                                     .font_family(crate::theme::active_code_font())
                                     .text_size(px(11.0))
                                     .text_color(palette.text.gpui())
-                                    .child(code),
+                                    .child(code.clone()),
                             ),
                     ),
                     MarkdownDocBlock::ListItem { ordered, text } => md_col.child(
@@ -1839,7 +2151,7 @@ impl CockpitWorkspace {
                             .pl(px(10.0))
                             .text_xs()
                             .text_color(palette.text.gpui())
-                            .child(format!("{} {text}", if ordered { "1." } else { "•" })),
+                            .child(format!("{} {text}", if *ordered { "1." } else { "•" })),
                     ),
                     MarkdownDocBlock::BlockQuote(text) => md_col.child(
                         div()
@@ -1848,7 +2160,7 @@ impl CockpitWorkspace {
                             .border_color(palette.primary.gpui())
                             .text_xs()
                             .text_color(palette.muted.gpui())
-                            .child(text),
+                            .child(text.clone()),
                     ),
                     MarkdownDocBlock::HorizontalRule => {
                         md_col.child(div().w_full().h(px(1.0)).bg(palette.border.gpui()))
@@ -2333,100 +2645,8 @@ impl CockpitWorkspace {
     }
 
     // -----------------------------------------------------------------------
-    // Shared compact diff & chip helpers
+    // Shared chip helper
     // -----------------------------------------------------------------------
-
-    fn render_compact_computed_diff(
-        scroll_id: &'static str,
-        diff_opt: Option<&ComputedDiff>,
-    ) -> impl IntoElement + use<> {
-        let palette = active_palette();
-        let Some(diff) = diff_opt else {
-            return div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .text_color(palette.subtle.gpui())
-                .child("Select a file to inspect its diff");
-        };
-
-        let mut list = div()
-            .id(scroll_id)
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col();
-
-        for row in diff.unified_rows.iter().take(1_500) {
-            let (bg, fg, prefix) = if row.is_hunk_header {
-                (
-                    palette.diff.hunk_bg.gpui(),
-                    palette.diff.hunk_text.gpui(),
-                    "@@",
-                )
-            } else {
-                match row.tone {
-                    DiffTone::Added => {
-                        (palette.diff.add_line_bg.gpui(), palette.success.gpui(), "+")
-                    }
-                    DiffTone::Deleted => {
-                        (palette.diff.del_line_bg.gpui(), palette.danger.gpui(), "-")
-                    }
-                    DiffTone::Modified => {
-                        (palette.diff.mod_line_bg.gpui(), palette.remote.gpui(), "~")
-                    }
-                    DiffTone::Context => (gpui::rgba(0x0000_0000), palette.text.gpui(), " "),
-                }
-            };
-            list = list.child(
-                div()
-                    .w_full()
-                    .h(px(19.0))
-                    .px(px(6.0))
-                    .bg(bg)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .font_family(crate::theme::active_code_font())
-                    .text_size(px(11.0))
-                    .child(
-                        div()
-                            .w(px(32.0))
-                            .flex_shrink_0()
-                            .text_color(palette.subtle.gpui())
-                            .child(row.old_line_no.map_or_else(String::new, |n| n.to_string())),
-                    )
-                    .child(
-                        div()
-                            .w(px(32.0))
-                            .flex_shrink_0()
-                            .text_color(palette.subtle.gpui())
-                            .child(row.new_line_no.map_or_else(String::new, |n| n.to_string())),
-                    )
-                    .child(
-                        div()
-                            .w(px(14.0))
-                            .flex_shrink_0()
-                            .text_color(fg)
-                            .child(prefix),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_color(palette.text.gpui())
-                            .truncate()
-                            .child(row.text.clone()),
-                    ),
-            );
-        }
-
-        div().flex_1().min_w_0().h_full().flex().child(list)
-    }
 
     pub(crate) fn action_chip(
         id: impl Into<gpui::ElementId>,

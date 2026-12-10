@@ -43,6 +43,12 @@ impl CockpitWorkspace {
         let count = self.commits.len();
         let active_filter = !self.history_search_input.read(cx).text().trim().is_empty();
 
+        let all_branches_scope =
+            matches!(self.history_scope, gitrust_core::HistoryScope::AllBranches);
+        let ref_scope_label = match &self.history_scope {
+            gitrust_core::HistoryScope::Ref(r) => Some(r.clone()),
+            _ => None,
+        };
         let search_bar = div()
             .w_full()
             .h(px(28.0))
@@ -53,6 +59,64 @@ impl CockpitWorkspace {
             .flex()
             .items_center()
             .gap(px(6.0))
+            .child(
+                div()
+                    .id("log-scope-toggle")
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(4.0))
+                    .bg(if all_branches_scope || ref_scope_label.is_some() {
+                        palette.select_soft.gpui()
+                    } else {
+                        palette.panel.gpui()
+                    })
+                    .border_1()
+                    .border_color(if all_branches_scope || ref_scope_label.is_some() {
+                        palette.active_border.gpui()
+                    } else {
+                        palette.border.gpui()
+                    })
+                    .hover(|s| s.bg(palette.hover.gpui()))
+                    .text_size(px(10.5))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(if all_branches_scope || ref_scope_label.is_some() {
+                        palette.primary.gpui()
+                    } else {
+                        palette.muted.gpui()
+                    })
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            let next = match this.history_scope {
+                                gitrust_core::HistoryScope::Head => {
+                                    gitrust_core::HistoryScope::AllBranches
+                                }
+                                gitrust_core::HistoryScope::AllBranches
+                                | gitrust_core::HistoryScope::Ref(_) => {
+                                    gitrust_core::HistoryScope::Head
+                                }
+                            };
+                            this.execute_command(
+                                crate::components::overlays::CommandId::SetHistoryScope(next),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(if let Some(ref r) = ref_scope_label {
+                        format!("Ref: {r}")
+                    } else if all_branches_scope {
+                        if locale == Locale::Tr {
+                            "Tüm Dallar".to_string()
+                        } else {
+                            "All Branches".to_string()
+                        }
+                    } else {
+                        "HEAD".to_string()
+                    }),
+            )
             .child(render_ui_icon(UiIcon::Search, 12.0, palette.subtle.gpui()))
             .child(
                 div()
@@ -391,7 +455,7 @@ impl CockpitWorkspace {
                                     let y: f32 = ev.position.y.into();
                                     let loc = gitrust_core::active_locale();
                                     let is_tr = loc == gitrust_core::Locale::Tr;
-                                    let shas: Vec<String> = if this.selected_commit_indices.len() >= 2
+                                    let rv_shas: Vec<String> = if this.selected_commit_indices.len() >= 2
                                         && this.selected_commit_indices.contains(&idx)
                                     {
                                         this.selected_commit_indices
@@ -401,70 +465,111 @@ impl CockpitWorkspace {
                                     } else {
                                         vec![sha_for_ctx.clone()]
                                     };
-                                    this.open_context_menu(
-                                        x,
-                                        y,
-                                        vec![
-                                            crate::components::overlays::ContextMenuItem::Action {
-                                                id: crate::components::overlays::CommandId::OpenCherryPickDialog(shas.clone()),
-                                                label: if is_tr {
-                                                    format!("Cherry-Pick Uygula ({} commit)...", shas.len())
-                                                } else {
-                                                    format!("Cherry-Pick ({} commit)...", shas.len())
-                                                },
-                                                shortcut: None,
-                                                danger: false,
+                                    // Cherry-pick replays chronologically (oldest -> newest); revert keeps newest -> oldest.
+                                    let mut cp_shas = rv_shas.clone();
+                                    cp_shas.reverse();
+                                    let mut ctx_items = vec![
+                                        crate::components::overlays::ContextMenuItem::Action {
+                                            id: crate::components::overlays::CommandId::OpenCreateBranchAtCommit(
+                                                sha_for_ctx.clone(),
+                                            ),
+                                            label: if is_tr {
+                                                "Buradan Yeni Branch Oluştur...".to_string()
+                                            } else {
+                                                "New Branch from Here...".to_string()
                                             },
-                                            crate::components::overlays::ContextMenuItem::Action {
-                                                id: crate::components::overlays::CommandId::OpenRevertDialog(shas),
-                                                label: if is_tr {
-                                                    "Revert (Geri Al)...".to_string()
-                                                } else {
-                                                    "Revert Commit(s)...".to_string()
-                                                },
-                                                shortcut: None,
-                                                danger: false,
+                                            shortcut: None,
+                                            danger: false,
+                                        },
+                                        crate::components::overlays::ContextMenuItem::Action {
+                                            id: crate::components::overlays::CommandId::OpenCreateTagAtCommit(
+                                                sha_for_ctx.clone(),
+                                            ),
+                                            label: if is_tr {
+                                                "Bu Commit'e Etiket (Tag) Ekle...".to_string()
+                                            } else {
+                                                "New Tag at Commit...".to_string()
                                             },
-                                            crate::components::overlays::ContextMenuItem::Separator,
-                                            crate::components::overlays::ContextMenuItem::Action {
-                                                id: crate::components::overlays::CommandId::OpenInteractiveRebaseDialog(
-                                                    sha_for_ctx.clone(),
-                                                ),
-                                                label: if is_tr {
-                                                    "Bu Commit'ten İnteraktif Rebase...".to_string()
-                                                } else {
-                                                    "Interactive Rebase from Here...".to_string()
-                                                },
-                                                shortcut: None,
-                                                danger: false,
+                                            shortcut: None,
+                                            danger: false,
+                                        },
+                                        crate::components::overlays::ContextMenuItem::Separator,
+                                        crate::components::overlays::ContextMenuItem::Action {
+                                            id: crate::components::overlays::CommandId::OpenCherryPickDialog(cp_shas),
+                                            label: if is_tr {
+                                                format!("Cherry-Pick Uygula ({} commit)...", rv_shas.len())
+                                            } else {
+                                                format!("Cherry-Pick ({} commit)...", rv_shas.len())
                                             },
-                                            crate::components::overlays::ContextMenuItem::Action {
-                                                id: crate::components::overlays::CommandId::OpenCompareTab {
-                                                    left: sha_for_ctx.clone(),
-                                                    right: "HEAD".to_string(),
-                                                },
-                                                label: if is_tr {
-                                                    "HEAD ile Karşılaştır".to_string()
-                                                } else {
-                                                    "Compare with HEAD".to_string()
-                                                },
-                                                shortcut: None,
-                                                danger: false,
+                                            shortcut: None,
+                                            danger: false,
+                                        },
+                                        crate::components::overlays::ContextMenuItem::Action {
+                                            id: crate::components::overlays::CommandId::OpenRevertDialog(rv_shas.clone()),
+                                            label: if is_tr {
+                                                "Revert (Geri Al)...".to_string()
+                                            } else {
+                                                "Revert Commit(s)...".to_string()
                                             },
-                                            crate::components::overlays::ContextMenuItem::Separator,
-                                            crate::components::overlays::ContextMenuItem::Action {
-                                                id: crate::components::overlays::CommandId::OpenResetDialog(sha_for_ctx.clone()),
-                                                label: if is_tr {
-                                                    "Bu Commit'e Reset (Soft/Mixed/Hard)...".to_string()
-                                                } else {
-                                                    "Reset HEAD to Here (Soft/Mixed/Hard)...".to_string()
-                                                },
-                                                shortcut: None,
-                                                danger: true,
+                                            shortcut: None,
+                                            danger: false,
+                                        },
+                                    ];
+                                    if rv_shas.len() == 2 {
+                                        ctx_items.push(crate::components::overlays::ContextMenuItem::Action {
+                                            id: crate::components::overlays::CommandId::OpenCompareTab {
+                                                left: rv_shas[1].clone(),
+                                                right: rv_shas[0].clone(),
                                             },
-                                        ],
-                                        cx,
-                                    );
+                                            label: if is_tr {
+                                                "Seçili 2 Commit'i Karşılaştır".to_string()
+                                            } else {
+                                                "Compare 2 Selected Commits".to_string()
+                                            },
+                                            shortcut: None,
+                                            danger: false,
+                                        });
+                                    }
+                                    ctx_items.extend([
+                                        crate::components::overlays::ContextMenuItem::Separator,
+                                        crate::components::overlays::ContextMenuItem::Action {
+                                            id: crate::components::overlays::CommandId::OpenInteractiveRebaseDialog(
+                                                sha_for_ctx.clone(),
+                                            ),
+                                            label: if is_tr {
+                                                "Bu Commit'ten İnteraktif Rebase...".to_string()
+                                            } else {
+                                                "Interactive Rebase from Here...".to_string()
+                                            },
+                                            shortcut: None,
+                                            danger: false,
+                                        },
+                                        crate::components::overlays::ContextMenuItem::Action {
+                                            id: crate::components::overlays::CommandId::OpenCompareTab {
+                                                left: sha_for_ctx.clone(),
+                                                right: "HEAD".to_string(),
+                                            },
+                                            label: if is_tr {
+                                                "HEAD ile Karşılaştır".to_string()
+                                            } else {
+                                                "Compare with HEAD".to_string()
+                                            },
+                                            shortcut: None,
+                                            danger: false,
+                                        },
+                                        crate::components::overlays::ContextMenuItem::Separator,
+                                        crate::components::overlays::ContextMenuItem::Action {
+                                            id: crate::components::overlays::CommandId::OpenResetDialog(sha_for_ctx.clone()),
+                                            label: if is_tr {
+                                                "Bu Commit'e Reset (Soft/Mixed/Hard)...".to_string()
+                                            } else {
+                                                "Reset HEAD to Here (Soft/Mixed/Hard)...".to_string()
+                                            },
+                                            shortcut: None,
+                                            danger: true,
+                                        },
+                                    ]);
+                                    this.open_context_menu(x, y, ctx_items, cx);
                                 }),
                             )
                             .child(

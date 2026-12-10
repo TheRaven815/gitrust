@@ -73,6 +73,15 @@ pub struct HighlightedDiff {
     pub elapsed_ms: u64,
 }
 
+/// Highlighting output for a full document or standalone code snippet (file viewer / Markdown).
+#[derive(Debug, Clone)]
+pub struct HighlightedDocument {
+    pub syntax_name: String,
+    pub lines: Vec<Vec<SyntaxTokenSpan>>,
+    pub tripped_breakers: Vec<CircuitBreakerReason>,
+    pub elapsed_ms: u64,
+}
+
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static THEME_SET: OnceLock<ThemeSet> = OnceLock::new();
 
@@ -100,20 +109,259 @@ fn select_theme(dark_mode: bool) -> &'static Theme {
     }
 }
 
+/// Maps extensions missing from syntect's default bundle to the closest bundled grammar.
+fn fallback_extension(ext_lower: &str) -> Option<&'static [&'static str]> {
+    match ext_lower {
+        "ts" | "tsx" | "mts" | "cts" | "jsx" | "mjs" | "cjs" | "jsm" => Some(&["js"]),
+        "toml" | "ini" | "conf" | "cfg" | "properties" | "env" | "editorconfig" | "hcl" | "tf"
+        | "tfvars" => Some(&["toml", "ini", "yaml", "sh"]),
+        "jsonc" | "jsonl" | "ndjson" | "geojson" | "arb" | "webmanifest" | "cjs.map"
+        | "mjs.map" => Some(&["json"]),
+        "kt" | "kts" | "gradle" | "groovy" | "dart" | "swift" | "scala" => Some(&["java"]),
+        "vue" | "svelte" | "astro" | "hbs" | "handlebars" | "ejs" | "njk" | "twig" | "razor"
+        | "cshtml" | "erb" => Some(&["html"]),
+        "scss" | "sass" | "less" | "styl" | "pcss" => Some(&["css"]),
+        "mdx" | "markdown" | "mkd" | "mdown" | "rst" => Some(&["md"]),
+        "zsh" | "fish" | "ksh" | "ash" | "bash" | "ps1" | "psm1" | "psd1" | "dockerfile"
+        | "containerfile" | "nix" => Some(&["sh"]),
+        "yml" => Some(&["yaml"]),
+        "proto" | "zig" | "wgsl" | "glsl" | "hlsl" | "metal" | "v" => Some(&["c"]),
+        "ex" | "exs" | "gemspec" | "podspec" => Some(&["rb"]),
+        "svg" | "xaml" | "plist" | "csproj" | "fsproj" | "vbproj" | "props" | "targets" => {
+            Some(&["xml"])
+        }
+        _ => None,
+    }
+}
+
+fn find_first_ext(ss: &'static SyntaxSet, exts: &[&str]) -> Option<&'static SyntaxReference> {
+    exts.iter().find_map(|ext| ss.find_syntax_by_extension(ext))
+}
+
+fn find_syntax_by_filename(ss: &'static SyntaxSet, name: &str) -> Option<&'static SyntaxReference> {
+    let lower = name.to_ascii_lowercase();
+    if lower == "dockerfile"
+        || lower.starts_with("dockerfile.")
+        || lower == "containerfile"
+        || lower.starts_with("containerfile.")
+        || lower == ".env"
+        || lower.starts_with(".env.")
+        || matches!(
+            lower.as_str(),
+            ".bashrc"
+                | ".bash_profile"
+                | ".zshrc"
+                | ".zprofile"
+                | ".profile"
+                | ".gitignore"
+                | ".gitattributes"
+                | ".gitmodules"
+                | ".dockerignore"
+                | ".npmrc"
+                | ".yarnrc"
+        )
+    {
+        return ss.find_syntax_by_extension("sh");
+    }
+    if matches!(
+        lower.as_str(),
+        "cargo.toml" | "cargo.lock" | ".editorconfig" | "pyproject.toml" | "rust-toolchain.toml"
+    ) {
+        return find_first_ext(ss, &["toml", "ini", "yaml", "sh"]);
+    }
+    if matches!(
+        lower.as_str(),
+        "makefile" | "gnumakefile" | "justfile" | "bsdmakefile"
+    ) {
+        return ss
+            .find_syntax_by_name("Makefile")
+            .or_else(|| ss.find_syntax_by_extension("make"))
+            .or_else(|| ss.find_syntax_by_extension("sh"));
+    }
+    if matches!(
+        lower.as_str(),
+        "gemfile" | "rakefile" | "podfile" | "fastfile" | "vagrantfile" | "brewfile"
+    ) {
+        return ss.find_syntax_by_extension("rb");
+    }
+    if lower == "cmakelists.txt" {
+        return ss
+            .find_syntax_by_extension("cmake")
+            .or_else(|| ss.find_syntax_by_extension("sh"));
+    }
+    if lower == "jenkinsfile" {
+        return ss.find_syntax_by_extension("java");
+    }
+    ss.find_syntax_by_extension(name)
+        .or_else(|| ss.find_syntax_by_extension(&lower))
+}
+
 fn find_syntax_for_path(path: &str) -> &'static SyntaxReference {
     let ss = syntax_set();
     let p = Path::new(path);
-    if let Some(ext) = p.extension().and_then(|s| s.to_str())
+    if let Some(name) = p.file_name().and_then(|s| s.to_str())
+        && let Some(syn) = find_syntax_by_filename(ss, name)
+    {
+        return syn;
+    }
+    if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
+        if let Some(syn) = ss.find_syntax_by_extension(ext) {
+            return syn;
+        }
+        let lower = ext.to_ascii_lowercase();
+        if let Some(syn) = ss.find_syntax_by_extension(&lower) {
+            return syn;
+        }
+        if let Some(fb) = fallback_extension(&lower)
+            && let Some(syn) = find_first_ext(ss, fb)
+        {
+            return syn;
+        }
+    }
+    ss.find_syntax_plain_text()
+}
+
+fn find_syntax_for_lang_hint(lang_hint: &str) -> &'static SyntaxReference {
+    let ss = syntax_set();
+    let token = lang_hint
+        .split(|c: char| c.is_whitespace() || c == ',' || c == '{')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if token.is_empty() {
+        return ss.find_syntax_plain_text();
+    }
+    if let Some(syn) = ss.find_syntax_by_token(&token) {
+        return syn;
+    }
+    if let Some(fb) = fallback_extension(&token)
+        && let Some(syn) = find_first_ext(ss, fb)
+    {
+        return syn;
+    }
+    let mapped = match token.as_str() {
+        "rust" => Some("rs"),
+        "typescript" | "javascript" | "ecmascript" | "node" => Some("js"),
+        "python" | "py3" => Some("py"),
+        "shell" | "sh" | "bash" | "zsh" | "fish" | "console" | "terminal" | "powershell"
+        | "pwsh" | "docker" | "dockerfile" => Some("sh"),
+        "c++" | "cxx" | "cc" => Some("cpp"),
+        "csharp" | "c#" => Some("cs"),
+        "golang" => Some("go"),
+        "kotlin" | "groovy" | "gradle" | "swift" | "dart" => Some("java"),
+        "ruby" | "elixir" => Some("rb"),
+        "plaintext" | "text" | "txt" => return ss.find_syntax_plain_text(),
+        "makefile" | "make" => {
+            if let Some(m) = ss.find_syntax_by_name("Makefile") {
+                return m;
+            }
+            Some("sh")
+        }
+        _ => None,
+    };
+    if let Some(ext) = mapped
         && let Some(syn) = ss.find_syntax_by_extension(ext)
     {
         return syn;
     }
-    if let Some(name) = p.file_name().and_then(|s| s.to_str())
-        && let Some(syn) = ss.find_syntax_by_extension(name)
-    {
-        return syn;
-    }
     ss.find_syntax_plain_text()
+}
+
+/// Returns the resolved syntax grammar name for a given repository path (useful for editor status bar).
+pub fn find_syntax_name_for_path(path: &str) -> &'static str {
+    &find_syntax_for_path(path).name
+}
+
+/// Highlights an entire text document with continuous multi-line parse state (preserving block
+/// comments, raw strings, and HTML `<script>`/`<style>` scopes) under all 5 circuit breakers.
+pub fn highlight_document(
+    path: &str,
+    content: &str,
+    dark_mode: bool,
+    config: SyntaxHighlightConfig,
+) -> HighlightedDocument {
+    let ss = syntax_set();
+    let syntax = find_syntax_for_path(path);
+    highlight_lines_with_syntax(syntax, ss, content, dark_mode, config)
+}
+
+/// Highlights a fenced code block or arbitrary snippet using a language hint (e.g. `"ts"`, `"toml"`,
+/// `"rust"`, `"dockerfile"`).
+pub fn highlight_code_snippet(
+    lang_hint: &str,
+    code: &str,
+    dark_mode: bool,
+    config: SyntaxHighlightConfig,
+) -> HighlightedDocument {
+    let ss = syntax_set();
+    let syntax = find_syntax_for_lang_hint(lang_hint);
+    highlight_lines_with_syntax(syntax, ss, code, dark_mode, config)
+}
+
+fn highlight_lines_with_syntax(
+    syntax: &'static SyntaxReference,
+    ss: &SyntaxSet,
+    content: &str,
+    dark_mode: bool,
+    config: SyntaxHighlightConfig,
+) -> HighlightedDocument {
+    let total_budget = Duration::from_millis(config.total_budget_ms);
+    let slow_line_limit = Duration::from_millis(config.slow_line_threshold_ms);
+    let raw_lines: Vec<&str> = content.lines().collect();
+    let mut lines = vec![Vec::new(); raw_lines.len()];
+    let mut tripped_breakers = Vec::new();
+
+    if raw_lines.is_empty() {
+        return HighlightedDocument {
+            syntax_name: syntax.name.clone(),
+            lines,
+            tripped_breakers,
+            elapsed_ms: 0,
+        };
+    }
+
+    let theme = select_theme(dark_mode);
+    let highlighter = Highlighter::new(theme);
+    let started = Instant::now();
+    let mut stream = SideParseStream::new(syntax, &highlighter);
+
+    for (idx, line) in raw_lines.iter().enumerate() {
+        if idx >= config.max_lines {
+            push_unique(
+                &mut tripped_breakers,
+                CircuitBreakerReason::MaxLinesExceeded,
+            );
+            break;
+        }
+        if idx >= 16 && idx % 16 == 0 && started.elapsed() >= total_budget {
+            push_unique(
+                &mut tripped_breakers,
+                CircuitBreakerReason::TotalBudgetExceeded,
+            );
+            break;
+        }
+        if !line.is_empty() {
+            lines[idx] = stream.highlight_line(
+                line,
+                syntax,
+                ss,
+                &highlighter,
+                dark_mode,
+                &config,
+                slow_line_limit,
+                &mut tripped_breakers,
+            );
+        }
+    }
+
+    HighlightedDocument {
+        syntax_name: syntax.name.clone(),
+        lines,
+        tripped_breakers,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    }
 }
 
 /// Highlights a [`ComputedDiff`] using independent left/right parse streams, per-hunk state
@@ -183,6 +431,7 @@ pub fn highlight_computed_diff(
             syntax,
             ss,
             &highlighter,
+            dark_mode,
             &config,
             slow_line_limit,
             &mut left_stream,
@@ -244,6 +493,7 @@ fn highlight_row_sides(
     syntax: &SyntaxReference,
     ss: &SyntaxSet,
     highlighter: &Highlighter<'_>,
+    dark_mode: bool,
     config: &SyntaxHighlightConfig,
     slow_line_limit: Duration,
     left_stream: &mut SideParseStream,
@@ -258,6 +508,7 @@ fn highlight_row_sides(
             syntax,
             ss,
             highlighter,
+            dark_mode,
             config,
             slow_line_limit,
             tripped_breakers,
@@ -269,6 +520,7 @@ fn highlight_row_sides(
             syntax,
             ss,
             highlighter,
+            dark_mode,
             config,
             slow_line_limit,
             tripped_breakers,
@@ -304,18 +556,26 @@ impl SideParseStream {
         syntax: &SyntaxReference,
         ss: &SyntaxSet,
         highlighter: &Highlighter<'_>,
+        dark_mode: bool,
         config: &SyntaxHighlightConfig,
         slow_line_limit: Duration,
         tripped_breakers: &mut Vec<CircuitBreakerReason>,
     ) -> Vec<SyntaxTokenSpan> {
-        // Circuit breaker 2: Line byte limit (4 KiB protects against minified JS/JSON freezes)
-        if line.len() > config.max_line_bytes {
+        // Circuit breaker 2: Line byte limit (4 KiB protects against minified JS/JSON freezes).
+        // Truncate cleanly at a UTF-8 char boundary and still highlight the visible prefix.
+        let (effective_line, was_truncated) = if line.len() > config.max_line_bytes {
             push_unique(tripped_breakers, CircuitBreakerReason::LineByteLimitSkipped);
+            let cut = floor_char_boundary(line, config.max_line_bytes);
+            (&line[..cut], true)
+        } else {
+            (line, false)
+        };
+        if effective_line.is_empty() {
             return Vec::new();
         }
 
-        let mut with_nl = String::with_capacity(line.len() + 1);
-        with_nl.push_str(line);
+        let mut with_nl = String::with_capacity(effective_line.len() + 1);
+        with_nl.push_str(effective_line);
         with_nl.push('\n');
 
         let line_started = Instant::now();
@@ -350,20 +610,23 @@ impl SideParseStream {
             highlighter,
         ) {
             let len = token_text.len();
-            let start = byte_cursor.min(line.len());
-            let end = (byte_cursor + len).min(line.len());
+            let start = byte_cursor.min(effective_line.len());
+            let end = (byte_cursor + len).min(effective_line.len());
             byte_cursor += len;
             if end > start {
-                spans.push(style_to_span(start, end, style));
+                spans.push(style_to_span(start, end, style, dark_mode));
             }
         }
         if self.highlight_state.path.len() > config.max_scope_depth {
             max_depth_hit = true;
         }
 
-        // Circuit breaker 3: Scope nesting depth cap (<= 24)
+        // Circuit breaker 3: Scope nesting depth cap (<= 24), or reset after truncated line
+        // so an unclosed string/comment in the truncated tail cannot poison subsequent lines.
         if max_depth_hit {
             push_unique(tripped_breakers, CircuitBreakerReason::ScopeDepthReset);
+            self.reset(syntax, highlighter);
+        } else if was_truncated {
             self.reset(syntax, highlighter);
         }
 
@@ -382,9 +645,54 @@ impl SideParseStream {
     }
 }
 
-fn style_to_span(start_byte: usize, end_byte: usize, style: Style) -> SyntaxTokenSpan {
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut end = max_bytes.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+fn relative_luma(r: u8, g: u8, b: u8) -> f32 {
+    0.2126 * f32::from(r) + 0.7152 * f32::from(g) + 0.0722 * f32::from(b)
+}
+
+/// Clamps foreground token brightness so dark comments stay legible on dark slate backgrounds
+/// and pale yellows/cyans remain readable on bright light backgrounds.
+fn adjust_fg_for_mode(red: u8, green: u8, blue: u8, dark_mode: bool) -> (u8, u8, u8) {
+    let luma = relative_luma(red, green, blue);
+    if dark_mode {
+        const MIN_DARK_LUMA: f32 = 122.0;
+        if luma >= MIN_DARK_LUMA {
+            return (red, green, blue);
+        }
+        let denom = (255.0 - luma).max(1.0);
+        let factor = ((MIN_DARK_LUMA - luma) / denom).clamp(0.0, 0.85);
+        let lift = |chan: u8| -> u8 {
+            let lifted = f32::from(chan) + (255.0 - f32::from(chan)) * factor;
+            lifted.round().clamp(0.0, 255.0) as u8
+        };
+        (lift(red), lift(green), lift(blue))
+    } else {
+        const MAX_LIGHT_LUMA: f32 = 148.0;
+        if luma <= MAX_LIGHT_LUMA {
+            return (red, green, blue);
+        }
+        let scale = (MAX_LIGHT_LUMA / luma.max(1.0)).clamp(0.25, 1.0);
+        let darken = |chan: u8| -> u8 { (f32::from(chan) * scale).round().clamp(0.0, 255.0) as u8 };
+        (darken(red), darken(green), darken(blue))
+    }
+}
+
+fn style_to_span(
+    start_byte: usize,
+    end_byte: usize,
+    style: Style,
+    dark_mode: bool,
+) -> SyntaxTokenSpan {
     let c = style.foreground;
-    let rgb = (u32::from(c.r) << 16) | (u32::from(c.g) << 8) | u32::from(c.b);
+    let (r, g, b) = adjust_fg_for_mode(c.r, c.g, c.b, dark_mode);
+    let rgb = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
     let bold = style
         .font_style
         .contains(syntect::highlighting::FontStyle::BOLD);
@@ -464,5 +772,71 @@ diff --git a/src/demo.rs b/src/demo.rs
                 .tripped_breakers
                 .contains(&CircuitBreakerReason::MaxLinesExceeded)
         );
+    }
+
+    #[test]
+    fn maps_modern_extensions_filenames_contrast_truncation_and_documents() {
+        for path in [
+            "src/app.ts",
+            "src/App.tsx",
+            "src/Card.jsx",
+            "Cargo.toml",
+            "src/Main.kt",
+            "src/Page.vue",
+            "src/Widget.svelte",
+            "styles/app.scss",
+            "tsconfig.jsonc",
+            "Dockerfile",
+            "Dockerfile.prod",
+            ".env.local",
+        ] {
+            assert_ne!(
+                find_syntax_name_for_path(path),
+                "Plain Text",
+                "expected non-plain syntax for {path}"
+            );
+        }
+
+        // Dark mode lifts very dark foregrounds; light mode darkens overly bright ones.
+        let (dr, dg, db) = adjust_fg_for_mode(30, 35, 45, true);
+        assert!(relative_luma(dr, dg, db) >= 120.0);
+        let (lr, lg, lb) = adjust_fg_for_mode(240, 240, 200, false);
+        assert!(relative_luma(lr, lg, lb) <= 150.0);
+
+        // Multi-byte UTF-8 line exceeding 4 KiB truncates at a valid char boundary and still highlights prefix.
+        let utf8_long = format!("const msg = \"{}\";", "ş".repeat(2_500));
+        let doc = highlight_document(
+            "src/index.ts",
+            &utf8_long,
+            true,
+            SyntaxHighlightConfig::default(),
+        );
+        assert!(
+            doc.tripped_breakers
+                .contains(&CircuitBreakerReason::LineByteLimitSkipped)
+        );
+        assert!(!doc.lines[0].is_empty());
+        assert!(
+            doc.lines[0]
+                .iter()
+                .all(|sp| utf8_long.is_char_boundary(sp.start_byte)
+                    && utf8_long.is_char_boundary(sp.end_byte))
+        );
+
+        // Multi-line HTML <script> state and fenced snippet highlighting work.
+        let html = "<html>\n<script>\nconst x = 42;\n</script>\n</html>";
+        let html_doc =
+            highlight_document("index.vue", html, true, SyntaxHighlightConfig::default());
+        assert_eq!(html_doc.lines.len(), 5);
+        assert!(html_doc.lines[2].len() >= 2);
+
+        let snippet = highlight_code_snippet(
+            "typescript",
+            "export const add = (a: number, b: number) => a + b;",
+            false,
+            SyntaxHighlightConfig::default(),
+        );
+        assert_ne!(snippet.syntax_name, "Plain Text");
+        assert!(snippet.lines[0].len() >= 3);
     }
 }

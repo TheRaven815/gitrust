@@ -3,8 +3,18 @@
 //! selection ranges, word-wise navigation, and clipboard cut/copy/paste operations.
 
 use std::ops::Range;
+use std::time::{Duration, Instant};
 
-const MAX_UNDO_HISTORY: usize = 128;
+const MAX_UNDO_HISTORY: usize = 100;
+const MAX_UNDO_BYTES: usize = 4 * 1024 * 1024;
+const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(450);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    Insert,
+    Delete,
+    Other,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct EditSnapshot {
@@ -26,6 +36,9 @@ pub struct TextBuffer {
     multiline: bool,
     undo_stack: Vec<EditSnapshot>,
     redo_stack: Vec<EditSnapshot>,
+    undo_bytes: usize,
+    last_edit_at: Option<Instant>,
+    last_edit_kind: Option<EditKind>,
 }
 
 impl TextBuffer {
@@ -39,6 +52,9 @@ impl TextBuffer {
             multiline,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            undo_bytes: 0,
+            last_edit_at: None,
+            last_edit_kind: None,
         }
     }
 
@@ -57,6 +73,9 @@ impl TextBuffer {
             multiline,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            undo_bytes: 0,
+            last_edit_at: None,
+            last_edit_kind: None,
         }
     }
 
@@ -92,8 +111,69 @@ impl TextBuffer {
         self.marked_range.clone()
     }
 
+    /// Returns `true` while an OS IME composition session is active.
+    pub fn is_composing(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
     pub fn selected_text(&self) -> &str {
         &self.text[self.selection.clone()]
+    }
+
+    /// Moves the caret to `offset` (clamped to a valid UTF-8 boundary), optionally extending selection.
+    pub fn set_cursor_utf8(&mut self, offset: usize, extend_selection: bool) {
+        self.move_cursor_to(offset, extend_selection);
+    }
+
+    /// Sets the selected byte range directly (clamped to UTF-8 boundaries).
+    pub fn set_selection_utf8(&mut self, range: Range<usize>, cursor_at_start: bool) {
+        self.selection = self.clamp_utf8_range(range);
+        self.cursor_at_start = cursor_at_start;
+    }
+
+    /// Returns the word byte range surrounding `offset` (for double-click selection).
+    pub fn word_range_at(&self, offset: usize) -> Range<usize> {
+        let pos = self.clamp_utf8_offset(offset);
+        if self.text.is_empty() {
+            return 0..0;
+        }
+        let probe = if pos == self.text.len() {
+            self.prev_char_boundary(pos)
+        } else {
+            pos
+        };
+        let Some(ch) = self.text[probe..].chars().next() else {
+            return pos..pos;
+        };
+        let class = char_word_class(ch);
+        let mut start = probe;
+        while start > 0 {
+            let prev = self.prev_char_boundary(start);
+            let prev_ch = self.text[prev..start].chars().next().unwrap_or(' ');
+            if char_word_class(prev_ch) != class {
+                break;
+            }
+            start = prev;
+        }
+        let mut end = probe + ch.len_utf8();
+        while end < self.text.len() {
+            let next_ch = self.text[end..].chars().next().unwrap_or(' ');
+            if char_word_class(next_ch) != class {
+                break;
+            }
+            end += next_ch.len_utf8();
+        }
+        start..end
+    }
+
+    /// Returns the full line byte range containing `offset` (for triple-click selection).
+    pub fn line_range_at(&self, offset: usize) -> Range<usize> {
+        let pos = self.clamp_utf8_offset(offset);
+        let start = self.text[..pos].rfind('\n').map_or(0, |idx| idx + 1);
+        let end = self.text[pos..]
+            .find('\n')
+            .map_or(self.text.len(), |rel| pos + rel);
+        start..end
     }
 
     /// Replaces the full text programmatically (clears IME composition, records undo).
@@ -105,7 +185,7 @@ impl TextBuffer {
         if next == self.text {
             return;
         }
-        self.push_undo();
+        self.push_undo(EditKind::Other);
         let end = next.len();
         self.text = next;
         self.selection = end..end;
@@ -122,7 +202,7 @@ impl TextBuffer {
     /// Replaces either an explicit UTF-8 range, active IME marked range, or current selection.
     pub fn replace_utf8(&mut self, range: Option<Range<usize>>, new_text: &str) {
         let cleaned = if self.multiline {
-            new_text.replace("\r\n", "\n")
+            new_text.replace("\r\n", "\n").replace('\r', "\n")
         } else {
             sanitize_single_line(new_text)
         };
@@ -131,8 +211,19 @@ impl TextBuffer {
             .or_else(|| self.marked_range.take())
             .unwrap_or_else(|| self.selection.clone());
         let clamped = self.clamp_utf8_range(target);
+        if clamped.is_empty() && cleaned.is_empty() {
+            return;
+        }
 
-        self.push_undo();
+        let kind = if clamped.is_empty() && cleaned.chars().count() == 1 && cleaned != "\n" {
+            EditKind::Insert
+        } else if cleaned.is_empty() && self.text[clamped.clone()].chars().count() == 1 {
+            EditKind::Delete
+        } else {
+            EditKind::Other
+        };
+
+        self.push_undo(kind);
         self.text.replace_range(clamped.clone(), &cleaned);
         let new_caret = clamped.start + cleaned.len();
         self.selection = new_caret..new_caret;
@@ -148,8 +239,9 @@ impl TextBuffer {
         new_text: &str,
         new_selected_utf16: Option<Range<usize>>,
     ) {
+        let was_marked = self.marked_range.is_some();
         let cleaned = if self.multiline {
-            new_text.replace("\r\n", "\n")
+            new_text.replace("\r\n", "\n").replace('\r', "\n")
         } else {
             sanitize_single_line(new_text)
         };
@@ -159,6 +251,10 @@ impl TextBuffer {
             .or_else(|| self.marked_range.take())
             .unwrap_or_else(|| self.selection.clone());
         let clamped = self.clamp_utf8_range(target);
+
+        if !was_marked && (!clamped.is_empty() || !cleaned.is_empty()) {
+            self.push_undo(EditKind::Other);
+        }
 
         self.text.replace_range(clamped.clone(), &cleaned);
         let marked_end = clamped.start + cleaned.len();
@@ -322,11 +418,14 @@ impl TextBuffer {
         let Some(prev) = self.undo_stack.pop() else {
             return false;
         };
+        self.undo_bytes = self.undo_bytes.saturating_sub(prev.text.len());
         self.redo_stack.push(self.snapshot());
         self.text = prev.text;
         self.selection = prev.selection;
         self.cursor_at_start = prev.cursor_at_start;
         self.marked_range = None;
+        self.last_edit_at = None;
+        self.last_edit_kind = None;
         true
     }
 
@@ -335,11 +434,16 @@ impl TextBuffer {
         let Some(next) = self.redo_stack.pop() else {
             return false;
         };
-        self.undo_stack.push(self.snapshot());
+        let snap = self.snapshot();
+        self.undo_bytes = self.undo_bytes.saturating_add(snap.text.len());
+        self.undo_stack.push(snap);
+        self.trim_undo_stack();
         self.text = next.text;
         self.selection = next.selection;
         self.cursor_at_start = next.cursor_at_start;
         self.marked_range = None;
+        self.last_edit_at = None;
+        self.last_edit_kind = None;
         true
     }
 
@@ -370,12 +474,33 @@ impl TextBuffer {
         }
     }
 
-    fn push_undo(&mut self) {
-        self.undo_stack.push(self.snapshot());
-        if self.undo_stack.len() > MAX_UNDO_HISTORY {
-            self.undo_stack.remove(0);
-        }
+    fn push_undo(&mut self, kind: EditKind) {
+        let now = Instant::now();
+        let coalesce = kind != EditKind::Other
+            && self.last_edit_kind == Some(kind)
+            && self
+                .last_edit_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= UNDO_COALESCE_WINDOW)
+            && !self.undo_stack.is_empty();
+        self.last_edit_at = Some(now);
+        self.last_edit_kind = Some(kind);
         self.redo_stack.clear();
+        if coalesce {
+            return;
+        }
+        let snap = self.snapshot();
+        self.undo_bytes = self.undo_bytes.saturating_add(snap.text.len());
+        self.undo_stack.push(snap);
+        self.trim_undo_stack();
+    }
+
+    fn trim_undo_stack(&mut self) {
+        while self.undo_stack.len() > MAX_UNDO_HISTORY
+            || (self.undo_stack.len() > 1 && self.undo_bytes > MAX_UNDO_BYTES)
+        {
+            let removed = self.undo_stack.remove(0);
+            self.undo_bytes = self.undo_bytes.saturating_sub(removed.text.len());
+        }
     }
 
     fn move_cursor_to(&mut self, target: usize, extend_selection: bool) {
@@ -472,6 +597,16 @@ fn sanitize_single_line(input: &str) -> String {
     input.replace(['\r', '\n'], " ")
 }
 
+fn char_word_class(ch: char) -> u8 {
+    if ch.is_whitespace() {
+        0
+    } else if is_word_sep(ch) {
+        1
+    } else {
+        2
+    }
+}
+
 fn is_word_sep(ch: char) -> bool {
     matches!(
         ch,
@@ -541,5 +676,30 @@ mod tests {
         let mut buf = TextBuffer::new(false);
         buf.replace_utf8(None, "hello\r\nworld");
         assert_eq!(buf.text(), "hello  world");
+    }
+
+    #[test]
+    fn coalesces_rapid_typing_enforces_4mib_cap_and_finds_word_and_line_ranges() {
+        let mut buf = TextBuffer::new(true);
+        for ch in ["h", "e", "l", "l", "o"] {
+            buf.replace_utf8(None, ch);
+        }
+        // Rapid single-char inserts within 450ms coalesce into one undo step.
+        assert_eq!(buf.undo_stack.len(), 1);
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "");
+        assert!(buf.redo());
+        assert_eq!(buf.text(), "hello");
+
+        buf.replace_utf8(None, " world\nsecond line");
+        assert_eq!(buf.word_range_at(2), 0..5);
+        assert_eq!(&buf.text()[buf.line_range_at(15)], "second line");
+
+        // Enforce 4 MiB undo byte cap cleanly without unbounded memory growth.
+        let big = "a".repeat(1_500_000);
+        for i in 0..6 {
+            buf.set_text(format!("{i}{big}"));
+        }
+        assert!(buf.undo_bytes <= MAX_UNDO_BYTES);
     }
 }

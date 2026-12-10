@@ -50,9 +50,20 @@ impl AutoFetchInterval {
     }
 }
 
+/// Persisted dock placement for the Commit Inspector panel.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum InspectorDockPref {
+    #[default]
+    Right,
+    Bottom,
+    Hidden,
+}
+
 /// Complete serializable application preferences stored in `preferences.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct AppPreferences {
     pub theme: ThemeMode,
     /// High-contrast accessibility mode (WCAG AAA text & focus ring contrast).
@@ -84,6 +95,31 @@ pub struct AppPreferences {
     pub github_accounts: Vec<GitHubAccount>,
     /// Optional custom GitHub OAuth App Client ID for Device Flow (useful for GHES or custom apps).
     pub github_oauth_client_id: Option<String>,
+    // Persisted cockpit layout geometry (P1.12)
+    pub sidebar_visible: bool,
+    pub sidebar_width: f32,
+    pub branches_drawer_open: bool,
+    pub branches_drawer_height: f32,
+    pub branches_detached_in_log: bool,
+    pub inspector_dock: InspectorDockPref,
+    pub inspector_width: f32,
+    pub inspector_height: f32,
+    pub commit_box_height: f32,
+    /// Whether to show the optional Pre-Commit Review dialog before creating a commit.
+    pub confirm_before_commit: bool,
+    /// Recently opened repository paths (MRU order, capped at 20).
+    pub recent_repos: Vec<String>,
+    /// Persisted favorite branch/tag names per repository path.
+    pub favorite_refs: BTreeMap<String, Vec<String>>,
+    /// Branch drawer display toggles.
+    pub branches_favorites_only: bool,
+    pub branches_show_tags: bool,
+    pub branches_group_by_slash: bool,
+    pub branches_click_filters_log: bool,
+    /// Optional skipped release version string from update checker.
+    pub skipped_update_version: Option<String>,
+    /// Unix epoch seconds of the most recent update check.
+    pub last_update_check_epoch: Option<u64>,
 }
 
 impl Default for AppPreferences {
@@ -105,6 +141,24 @@ impl Default for AppPreferences {
             repo_git_paths: BTreeMap::new(),
             github_accounts: Vec::new(),
             github_oauth_client_id: None,
+            sidebar_visible: true,
+            sidebar_width: 248.0,
+            branches_drawer_open: true,
+            branches_drawer_height: 184.0,
+            branches_detached_in_log: false,
+            inspector_dock: InspectorDockPref::Right,
+            inspector_width: 288.0,
+            inspector_height: 196.0,
+            commit_box_height: 168.0,
+            confirm_before_commit: false,
+            recent_repos: Vec::new(),
+            favorite_refs: BTreeMap::new(),
+            branches_favorites_only: false,
+            branches_show_tags: true,
+            branches_group_by_slash: true,
+            branches_click_filters_log: false,
+            skipped_update_version: None,
+            last_update_check_epoch: None,
         }
     }
 }
@@ -116,6 +170,12 @@ impl AppPreferences {
         self.font_size = self.font_size.clamp(10.0, 24.0);
         self.line_height = self.line_height.clamp(1.1, 2.2);
         self.tab_width = self.tab_width.clamp(2, 8);
+        self.sidebar_width = self.sidebar_width.clamp(196.0, 420.0);
+        self.branches_drawer_height = self.branches_drawer_height.clamp(96.0, 380.0);
+        self.inspector_width = self.inspector_width.clamp(232.0, 460.0);
+        self.inspector_height = self.inspector_height.clamp(140.0, 340.0);
+        self.commit_box_height = self.commit_box_height.clamp(110.0, 420.0);
+        self.recent_repos.truncate(20);
         if self.font_family.trim().is_empty() {
             self.font_family = "JetBrains Mono".to_string();
         }
@@ -126,6 +186,18 @@ impl AppPreferences {
         {
             self.github_oauth_client_id = None;
         }
+    }
+
+    /// Records a repository path in MRU `recent_repos` (deduplicated, capped at 20).
+    pub fn record_recent_repo(&mut self, path: &str) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.recent_repos
+            .retain(|existing| !existing.eq_ignore_ascii_case(trimmed));
+        self.recent_repos.insert(0, trimmed.to_string());
+        self.recent_repos.truncate(20);
     }
 
     /// Synchronizes global runtime singletons (active locale and Git executable routing) with

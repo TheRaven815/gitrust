@@ -3,8 +3,9 @@
 use std::collections::BTreeMap;
 
 use gitrust_core::{
-    CommitFileChange, CommitRecord, CommitRefKind, FileStatusKind, GraphRowLayout, Locale,
-    StatusEntry, WorktreeId, WorktreeRecord, current_unix_secs, format_relative_timestamp,
+    AppPreferences, CommitFileChange, CommitRecord, CommitRefKind, FileStatusKind, GraphRowLayout,
+    InspectorDockPref, Locale, StatusEntry, WorktreeId, WorktreeRecord, current_unix_secs,
+    format_relative_timestamp,
 };
 
 /// Far-left activity rail destinations.
@@ -173,6 +174,9 @@ pub struct BranchEntry {
     pub favorite: bool,
     pub ahead: u32,
     pub behind: u32,
+    pub upstream: Option<String>,
+    pub upstream_gone: bool,
+    pub worktree_path: Option<String>,
 }
 
 impl BranchEntry {
@@ -194,6 +198,8 @@ pub enum FileChangeStatus {
     Added,
     Deleted,
     Renamed,
+    Copied,
+    TypeChanged,
     Untracked,
     Conflicted,
 }
@@ -205,6 +211,8 @@ impl FileChangeStatus {
             Self::Added => "A",
             Self::Deleted => "D",
             Self::Renamed => "R",
+            Self::Copied => "C",
+            Self::TypeChanged => "T",
             Self::Untracked => "U",
             Self::Conflicted => "!",
         }
@@ -216,6 +224,8 @@ impl FileChangeStatus {
             FileStatusKind::Added => Self::Added,
             FileStatusKind::Deleted => Self::Deleted,
             FileStatusKind::Renamed => Self::Renamed,
+            FileStatusKind::Copied => Self::Copied,
+            FileStatusKind::TypeChanged => Self::TypeChanged,
             FileStatusKind::Untracked => Self::Untracked,
             FileStatusKind::Conflicted => Self::Conflicted,
         }
@@ -227,6 +237,8 @@ impl FileChangeStatus {
             Self::Added => FileStatusKind::Added,
             Self::Deleted => FileStatusKind::Deleted,
             Self::Renamed => FileStatusKind::Renamed,
+            Self::Copied => FileStatusKind::Copied,
+            Self::TypeChanged => FileStatusKind::TypeChanged,
             Self::Untracked => FileStatusKind::Untracked,
             Self::Conflicted => FileStatusKind::Conflicted,
         }
@@ -283,6 +295,7 @@ pub struct CommitEntry {
     pub lane: usize,
     pub graph: Option<GraphRowLayout>,
     pub changed_files: Vec<ChangedFileEntry>,
+    pub parent_diffs: Vec<(String, Vec<ChangedFileEntry>)>,
     pub containing_branches: Vec<String>,
     pub containing_tags: Vec<String>,
 }
@@ -323,6 +336,7 @@ impl CommitEntry {
             lane,
             graph: Some(graph),
             changed_files: Vec::new(),
+            parent_diffs: Vec::new(),
             containing_branches: Vec::new(),
             containing_tags: Vec::new(),
         }
@@ -376,6 +390,7 @@ pub struct WorkspaceLayoutState {
     pub inspector_dock: InspectorDock,
     pub inspector_width: f32,
     pub inspector_height: f32,
+    pub commit_box_height: f32,
 }
 
 impl Default for WorkspaceLayoutState {
@@ -389,7 +404,50 @@ impl Default for WorkspaceLayoutState {
             inspector_dock: InspectorDock::Right,
             inspector_width: 288.0,
             inspector_height: 196.0,
+            commit_box_height: 168.0,
         }
+    }
+}
+
+impl WorkspaceLayoutState {
+    pub fn from_preferences(prefs: &AppPreferences) -> Self {
+        let mut s = Self {
+            sidebar_visible: prefs.sidebar_visible,
+            sidebar_width: prefs.sidebar_width,
+            branches_drawer_open: prefs.branches_drawer_open,
+            branches_drawer_height: prefs.branches_drawer_height,
+            branches_detached_in_log: prefs.branches_detached_in_log,
+            inspector_dock: match prefs.inspector_dock {
+                InspectorDockPref::Right => InspectorDock::Right,
+                InspectorDockPref::Bottom => InspectorDock::Bottom,
+                InspectorDockPref::Hidden => InspectorDock::Hidden,
+            },
+            inspector_width: prefs.inspector_width,
+            inspector_height: prefs.inspector_height,
+            commit_box_height: prefs.commit_box_height,
+        };
+        s.set_sidebar_width(s.sidebar_width);
+        s.set_branches_drawer_height(s.branches_drawer_height);
+        s.set_inspector_width(s.inspector_width);
+        s.set_inspector_height(s.inspector_height);
+        s.set_commit_box_height(s.commit_box_height);
+        s
+    }
+
+    pub fn apply_to_preferences(&self, prefs: &mut AppPreferences) {
+        prefs.sidebar_visible = self.sidebar_visible;
+        prefs.sidebar_width = self.sidebar_width;
+        prefs.branches_drawer_open = self.branches_drawer_open;
+        prefs.branches_drawer_height = self.branches_drawer_height;
+        prefs.branches_detached_in_log = self.branches_detached_in_log;
+        prefs.inspector_dock = match self.inspector_dock {
+            InspectorDock::Right => InspectorDockPref::Right,
+            InspectorDock::Bottom => InspectorDockPref::Bottom,
+            InspectorDock::Hidden => InspectorDockPref::Hidden,
+        };
+        prefs.inspector_width = self.inspector_width;
+        prefs.inspector_height = self.inspector_height;
+        prefs.commit_box_height = self.commit_box_height;
     }
 }
 
@@ -412,6 +470,8 @@ impl WorkspaceLayoutState {
     pub const INSPECTOR_MAX_W: f32 = 460.0;
     pub const INSPECTOR_MIN_H: f32 = 140.0;
     pub const INSPECTOR_MAX_H: f32 = 340.0;
+    pub const COMMIT_BOX_MIN_H: f32 = 110.0;
+    pub const COMMIT_BOX_MAX_H: f32 = 420.0;
 
     pub fn set_sidebar_width(&mut self, width: f32) {
         self.sidebar_width = width.clamp(Self::SIDEBAR_MIN_W, Self::SIDEBAR_MAX_W);
@@ -427,6 +487,10 @@ impl WorkspaceLayoutState {
 
     pub fn set_inspector_height(&mut self, height: f32) {
         self.inspector_height = height.clamp(Self::INSPECTOR_MIN_H, Self::INSPECTOR_MAX_H);
+    }
+
+    pub fn set_commit_box_height(&mut self, height: f32) {
+        self.commit_box_height = height.clamp(Self::COMMIT_BOX_MIN_H, Self::COMMIT_BOX_MAX_H);
     }
 
     /// Computes responsive collapse decisions for narrow windows without clobbering user settings.
@@ -517,6 +581,9 @@ pub fn default_preview_data() -> (
             favorite: true,
             ahead: 2,
             behind: 1,
+            upstream: Some("origin/main".to_string()),
+            upstream_gone: false,
+            worktree_path: None,
         },
         BranchEntry {
             name: "feature/ui-cockpit".to_string(),
@@ -524,6 +591,9 @@ pub fn default_preview_data() -> (
             favorite: true,
             ahead: 3,
             behind: 0,
+            upstream: Some("origin/feature/ui-cockpit".to_string()),
+            upstream_gone: false,
+            worktree_path: None,
         },
         BranchEntry {
             name: "feature/diff-engine".to_string(),
@@ -531,6 +601,9 @@ pub fn default_preview_data() -> (
             favorite: false,
             ahead: 1,
             behind: 2,
+            upstream: None,
+            upstream_gone: false,
+            worktree_path: None,
         },
         BranchEntry {
             name: "fix/windows-path-max".to_string(),
@@ -538,6 +611,9 @@ pub fn default_preview_data() -> (
             favorite: false,
             ahead: 0,
             behind: 0,
+            upstream: None,
+            upstream_gone: false,
+            worktree_path: None,
         },
         BranchEntry {
             name: "origin/main".to_string(),
@@ -545,6 +621,9 @@ pub fn default_preview_data() -> (
             favorite: false,
             ahead: 0,
             behind: 0,
+            upstream: None,
+            upstream_gone: false,
+            worktree_path: None,
         },
         BranchEntry {
             name: "origin/release/0.1".to_string(),
@@ -552,6 +631,9 @@ pub fn default_preview_data() -> (
             favorite: false,
             ahead: 0,
             behind: 0,
+            upstream: None,
+            upstream_gone: false,
+            worktree_path: None,
         },
         BranchEntry {
             name: "v0.1.0-alpha.1".to_string(),
@@ -559,6 +641,9 @@ pub fn default_preview_data() -> (
             favorite: false,
             ahead: 0,
             behind: 0,
+            upstream: None,
+            upstream_gone: false,
+            worktree_path: None,
         },
     ];
 
@@ -624,6 +709,7 @@ pub fn default_preview_data() -> (
             changed_files: sample_files.clone(),
             containing_branches: vec!["main".to_string()],
             containing_tags: Vec::new(),
+            parent_diffs: Vec::new(),
         },
         CommitEntry {
             sha: "3a9d71e80b4c2d1f9e6a3052b1749c8d2045ef91".to_string(),
@@ -658,6 +744,7 @@ pub fn default_preview_data() -> (
             ],
             containing_branches: vec!["main".to_string()],
             containing_tags: Vec::new(),
+            parent_diffs: Vec::new(),
         },
         CommitEntry {
             sha: "c51e02b99f18c7d231a40b8e63512a79f4019c3d".to_string(),
@@ -682,6 +769,7 @@ pub fn default_preview_data() -> (
             }],
             containing_branches: vec!["main".to_string()],
             containing_tags: vec!["v0.1.0-alpha.1".to_string()],
+            parent_diffs: Vec::new(),
         },
         CommitEntry {
             sha: "91b4f0c11a2b3c4d5e6f708192a3b4c5d6e7f809".to_string(),
@@ -706,6 +794,7 @@ pub fn default_preview_data() -> (
             }],
             containing_branches: vec!["main".to_string()],
             containing_tags: Vec::new(),
+            parent_diffs: Vec::new(),
         },
         CommitEntry {
             sha: "1108ab400229933445566778899aabbccddeeff0".to_string(),
@@ -740,6 +829,7 @@ pub fn default_preview_data() -> (
             ],
             containing_branches: vec!["main".to_string()],
             containing_tags: Vec::new(),
+            parent_diffs: Vec::new(),
         },
     ];
 
@@ -784,6 +874,9 @@ mod tests {
                 favorite: true,
                 ahead: 0,
                 behind: 0,
+                upstream: None,
+                upstream_gone: false,
+                worktree_path: None,
             },
             BranchEntry {
                 name: "feature/alpha".to_string(),
@@ -791,6 +884,9 @@ mod tests {
                 favorite: false,
                 ahead: 1,
                 behind: 0,
+                upstream: None,
+                upstream_gone: false,
+                worktree_path: None,
             },
             BranchEntry {
                 name: "feature/beta".to_string(),
@@ -798,6 +894,9 @@ mod tests {
                 favorite: false,
                 ahead: 0,
                 behind: 0,
+                upstream: None,
+                upstream_gone: false,
+                worktree_path: None,
             },
             BranchEntry {
                 name: "fix/path".to_string(),
@@ -805,6 +904,9 @@ mod tests {
                 favorite: false,
                 ahead: 0,
                 behind: 0,
+                upstream: None,
+                upstream_gone: false,
+                worktree_path: None,
             },
         ];
         let refs: Vec<&BranchEntry> = branches.iter().collect();

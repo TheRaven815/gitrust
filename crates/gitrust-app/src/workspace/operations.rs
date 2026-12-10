@@ -22,25 +22,26 @@ use gitrust_core::{
     DetailedWorktreeInfo, DiscoveredRepo, InProgressOpState, LfsStatus, Locale, MergeMode,
     NestedScanLimits, OpRecoveryOutcome, RebaseAction, RemoteInfo, ResetMode, ShelfEntry,
     StashLayerKind, SubmoduleInfo, WorktreeSyncOutcome, WorktreeSyncStrategy, abort_in_progress_op,
-    active_locale, add_local_repo, add_remote, apply_stash, batch_fetch_repos, branch_from_stash,
+    active_locale, add_local_repo, add_remote, batch_fetch_repos, branch_from_stash,
     compare_revisions, continue_in_progress_op, create_worktree, delete_shelf,
     detect_in_progress_op, discover_nested_repos_pruned, drop_stash, execute_cherry_pick,
     execute_interactive_rebase, execute_merge, execute_reset, execute_revert,
     execute_sync_with_main_worktree, inspect_lfs_status, inspect_stash_layers, lfs_fetch,
     lfs_prune, lfs_pull, list_project_files, list_remotes, list_shelves, list_stashes_detailed,
     list_submodules, list_worktrees_detailed, load_compare_file_diff, load_file_blame,
-    load_file_gutter_diff, load_file_history, load_interactive_rebase_entries,
-    load_multi_commit_file_diff, load_multi_commit_summary, load_shelf_file_diff,
-    load_stash_layer_file_diff, load_three_way_conflict, lock_worktree,
-    plan_sync_with_main_worktree, pop_stash, preview_merge, preview_reset, prune_worktrees,
-    read_project_file, remove_remote, remove_worktree, rename_remote, restore_shelf,
-    revert_editor_hunk, save_stash, set_remote_urls, shelve_selected_files, skip_in_progress_op,
-    submodule_init, submodule_sync, submodule_update_recursive, unlock_worktree,
-    write_project_file,
+    load_file_gutter_diff, load_file_history, load_multi_commit_file_diff,
+    load_multi_commit_summary, load_shelf_file_diff, load_stash_layer_file_diff,
+    load_three_way_conflict, lock_worktree, parse_markdown_document, plan_sync_with_main_worktree,
+    preview_merge, preview_reset, prune_worktrees, read_project_file, remove_remote,
+    remove_worktree, rename_remote, restore_shelf, revert_editor_hunk, save_stash, set_remote_urls,
+    shelve_selected_files, skip_in_progress_op, submodule_init, submodule_sync,
+    submodule_update_recursive, unlock_worktree, write_project_file,
 };
 
 #[cfg(feature = "gui")]
-use crate::components::overlays::{ActiveOverlay, CommandId, ConfirmDialogSpec, ConfirmSeverity};
+use crate::components::overlays::{
+    ActiveOverlay, CommandId, ConfirmDialogSpec, ConfirmSeverity, PendingDirtyAction,
+};
 #[cfg(feature = "gui")]
 use crate::components::status_bar::NoticeLevel;
 #[cfg(feature = "gui")]
@@ -328,27 +329,16 @@ impl CockpitWorkspace {
                 });
             }
             CommandId::SwitchToWorktreeContext { name, path } => {
-                let is_main = self
-                    .active_repo()
-                    .is_some_and(|r| r.path.eq_ignore_ascii_case(&path));
-                if is_main {
-                    self.active_worktree_override = None;
-                } else {
-                    self.active_worktree_override = Some((name.clone(), PathBuf::from(&path)));
+                if self.guard_unsaved_editor(
+                    PendingDirtyAction::SwitchWorktree {
+                        name: name.clone(),
+                        path: path.clone(),
+                    },
+                    cx,
+                ) {
+                    return true;
                 }
-                self.status_bar.update(cx, |bar, cx| {
-                    bar.set_worktree_path(path.clone(), cx);
-                    bar.push_notice(
-                        NoticeLevel::Info,
-                        if is_main {
-                            format!("Active context: Main Worktree ({name})")
-                        } else {
-                            format!("Switched to Linked Worktree: {name}")
-                        },
-                        cx,
-                    );
-                });
-                self.refresh_active_repo(cx);
+                self.switch_to_worktree_context_unchecked(&name, path, cx);
             }
             CommandId::ReturnToMainWorktree => {
                 self.exit_linked_worktree(cx);
@@ -472,45 +462,57 @@ impl CockpitWorkspace {
                 if let (Some(repo_path), Some(op)) =
                     (self.active_real_repo_path(), self.in_progress_op.clone())
                 {
-                    match continue_in_progress_op(&repo_path, op.kind) {
-                        Ok(OpRecoveryOutcome::Completed) => {
-                            self.push_ok_notice("Operation completed cleanly", cx);
-                            self.refresh_active_repo(cx);
-                        }
-                        Ok(OpRecoveryOutcome::StillConflicted(next)) => {
-                            self.in_progress_op = Some(next.clone());
-                            if let Some(first) = next.conflicted_files.first() {
-                                self.load_conflict_file(first, cx);
+                    let kind = op.kind;
+                    self.spawn_repo_write(
+                        "Continuing operation...",
+                        move || continue_in_progress_op(&repo_path, kind),
+                        |ws, res, cx| match res {
+                            Ok(OpRecoveryOutcome::Completed) => {
+                                ws.push_ok_notice("Operation completed cleanly", cx);
+                                ws.refresh_active_repo(cx);
                             }
-                            self.center_tab = CenterTab::Conflicts;
-                            self.push_warn_notice(
-                                format!(
-                                    "{} conflicted file(s) remaining",
-                                    next.conflicted_files.len()
-                                ),
-                                cx,
-                            );
-                        }
-                        Err(err) => self.push_error_notice(err.to_string(), cx),
-                    }
+                            Ok(OpRecoveryOutcome::StillConflicted(next)) => {
+                                ws.in_progress_op = Some(next.clone());
+                                if let Some(first) = next.conflicted_files.first() {
+                                    ws.load_conflict_file(first, cx);
+                                }
+                                ws.center_tab = CenterTab::Conflicts;
+                                ws.push_warn_notice(
+                                    format!(
+                                        "{} conflicted file(s) remaining",
+                                        next.conflicted_files.len()
+                                    ),
+                                    cx,
+                                );
+                            }
+                            Err(err) => ws.push_error_notice(err.to_string(), cx),
+                        },
+                        cx,
+                    );
                 }
             }
             CommandId::SkipInProgressOp => {
                 if let (Some(repo_path), Some(op)) =
                     (self.active_real_repo_path(), self.in_progress_op.clone())
                 {
-                    match skip_in_progress_op(&repo_path, op.kind) {
-                        Ok(OpRecoveryOutcome::Completed) => {
-                            self.push_ok_notice("Skipped commit; operation completed", cx);
-                            self.refresh_active_repo(cx);
-                        }
-                        Ok(OpRecoveryOutcome::StillConflicted(next)) => {
-                            self.in_progress_op = Some(next);
-                            self.center_tab = CenterTab::Conflicts;
-                            self.refresh_active_repo(cx);
-                        }
-                        Err(err) => self.push_error_notice(err.to_string(), cx),
-                    }
+                    let kind = op.kind;
+                    self.spawn_repo_write(
+                        "Skipping commit...",
+                        move || skip_in_progress_op(&repo_path, kind),
+                        |ws, res, cx| match res {
+                            Ok(OpRecoveryOutcome::Completed) => {
+                                ws.push_ok_notice("Skipped commit; operation completed", cx);
+                                ws.refresh_active_repo(cx);
+                            }
+                            Ok(OpRecoveryOutcome::StillConflicted(next)) => {
+                                ws.in_progress_op = Some(next);
+                                ws.center_tab = CenterTab::Conflicts;
+                                ws.refresh_active_repo(cx);
+                            }
+                            Err(err) => ws.push_error_notice(err.to_string(), cx),
+                        },
+                        cx,
+                    );
                 }
             }
             CommandId::AbortInProgressOpConfirm => {
@@ -552,8 +554,13 @@ impl CockpitWorkspace {
                 if let (Some(repo_path), Some(op)) =
                     (self.active_real_repo_path(), self.in_progress_op.clone())
                 {
-                    let res = abort_in_progress_op(&repo_path, op.kind);
-                    self.finish_simple_op(res, "Operation aborted", cx);
+                    let kind = op.kind;
+                    self.spawn_repo_write(
+                        "Aborting operation...",
+                        move || abort_in_progress_op(&repo_path, kind),
+                        |ws, res, cx| ws.finish_simple_op(res, "Operation aborted", cx),
+                        cx,
+                    );
                 }
             }
 
@@ -589,23 +596,66 @@ impl CockpitWorkspace {
                     }
                 }
             }
+            CommandId::OpenStandardRebaseDialog(onto_ref) => {
+                if let Some(repo_path) = self.active_real_repo_path() {
+                    match gitrust_core::preview_rebase(&repo_path, &onto_ref) {
+                        Ok(preview) => {
+                            let autostash = preview.dirty_working_files > 0;
+                            self.overlay = Some(ActiveOverlay::RebaseDialog { preview, autostash });
+                        }
+                        Err(err) => self.push_error_notice(err.to_string(), cx),
+                    }
+                }
+            }
+            CommandId::CheckoutAndRebaseOntoCurrent(branch) => {
+                if let Some(repo_path) = self.active_real_repo_path() {
+                    let onto = self
+                        .active_repo()
+                        .map(|r| r.active_branch.clone())
+                        .filter(|b| !b.trim().is_empty() && b != "HEAD")
+                        .unwrap_or_else(|| "HEAD".to_string());
+                    let autostash = !self.working_files.is_empty();
+                    self.run_repo_mutation(
+                        "Checkout & rebase",
+                        move || match gitrust_core::checkout_and_rebase(
+                            &repo_path, &branch, &onto, autostash,
+                        )? {
+                            AdvancedOpOutcome::Completed { summary } => Ok(summary),
+                            AdvancedOpOutcome::UpToDate => {
+                                Ok(format!("`{branch}` is already up to date with `{onto}`"))
+                            }
+                            AdvancedOpOutcome::Conflicts { conflicted_files } => Ok(format!(
+                                "Rebase paused with {} conflict(s) — open Conflict Resolver",
+                                conflicted_files.len()
+                            )),
+                        },
+                        cx,
+                    );
+                }
+            }
             CommandId::OpenInteractiveRebaseDialog(base_ref) => {
                 if let Some(repo_path) = self.active_real_repo_path() {
-                    match load_interactive_rebase_entries(&repo_path, &base_ref) {
-                        Ok(entries) if entries.is_empty() => {
+                    let looks_like_sha = (7..=40).contains(&base_ref.len())
+                        && base_ref.bytes().all(|b| b.is_ascii_hexdigit());
+                    match gitrust_core::load_interactive_rebase_plan(
+                        &repo_path,
+                        &base_ref,
+                        looks_like_sha,
+                    ) {
+                        Ok(plan) if plan.entries.is_empty() => {
                             self.push_warn_notice(
                                 "No commits between selected base and HEAD to rebase",
                                 cx,
                             );
                         }
-                        Ok(entries) => {
+                        Ok(plan) => {
                             self.dialog_body_input.update(cx, |f, cx| {
                                 f.set_placeholder("New commit message for Reword / Squash...", cx);
                                 f.clear(cx);
                             });
                             self.overlay = Some(ActiveOverlay::InteractiveRebaseDialog {
-                                base_ref,
-                                entries,
+                                base_ref: plan.base_ref,
+                                entries: plan.entries,
                                 editing_msg_idx: None,
                             });
                         }
@@ -615,12 +665,28 @@ impl CockpitWorkspace {
             }
             CommandId::OpenCherryPickDialog(shas) => {
                 if !shas.is_empty() {
-                    self.overlay = Some(ActiveOverlay::CherryPickDialog {
-                        shas,
-                        append_origin_x: true,
-                        mainline_parent: None,
-                        is_revert: false,
-                    });
+                    let batch_has_merge = shas.len() > 1
+                        && shas.iter().any(|sha| {
+                            self.commits
+                                .iter()
+                                .find(|c| c.sha == *sha)
+                                .is_some_and(|c| c.parents.len() > 1)
+                        });
+                    if batch_has_merge {
+                        let msg = if gitrust_core::active_locale() == gitrust_core::Locale::Tr {
+                            "Toplu cherry-pick bir merge commit içeriyor — merge commit'leri tekil olarak mainline (-m) seçerek cherry-pick yapın."
+                        } else {
+                            "Batch cherry-pick includes a merge commit — cherry-pick merge commits individually with a mainline parent (-m)."
+                        };
+                        self.push_warn_notice(msg, cx);
+                    } else {
+                        self.overlay = Some(ActiveOverlay::CherryPickDialog {
+                            shas,
+                            append_origin_x: true,
+                            mainline_parent: None,
+                            is_revert: false,
+                        });
+                    }
                 }
             }
             CommandId::OpenRevertDialog(shas) => {
@@ -664,17 +730,62 @@ impl CockpitWorkspace {
             }
             CommandId::ApplyStash(stash_ref) => {
                 if let Some(repo_path) = self.active_real_repo_path() {
-                    let res = apply_stash(&repo_path, &stash_ref);
-                    self.finish_simple_op(res, &format!("Applied {stash_ref}"), cx);
+                    let target = self
+                        .detailed_stashes
+                        .iter()
+                        .find(|s| s.reference == stash_ref || s.oid == stash_ref)
+                        .map_or_else(|| stash_ref.clone(), |s| s.oid.clone());
+                    let restore_index = self.stash_restore_index;
+                    let short: String = target.chars().take(7).collect();
+                    let msg = if restore_index {
+                        format!("Applied stash {short} (with --index)")
+                    } else {
+                        format!("Applied stash {short}")
+                    };
+                    self.spawn_repo_write(
+                        format!("Applying stash {short}..."),
+                        move || {
+                            gitrust_core::apply_stash_with_options(
+                                &repo_path,
+                                &target,
+                                restore_index,
+                            )
+                        },
+                        move |ws, res, cx| ws.finish_simple_op(res, &msg, cx),
+                        cx,
+                    );
                 }
             }
             CommandId::PopStash(stash_ref) => {
                 if let Some(repo_path) = self.active_real_repo_path() {
-                    let res = pop_stash(&repo_path, &stash_ref);
-                    self.finish_simple_op(res, &format!("Popped {stash_ref}"), cx);
+                    let target = self
+                        .detailed_stashes
+                        .iter()
+                        .find(|s| s.reference == stash_ref || s.oid == stash_ref)
+                        .map_or_else(|| stash_ref.clone(), |s| s.oid.clone());
+                    let restore_index = self.stash_restore_index;
+                    let short: String = target.chars().take(7).collect();
+                    let msg = if restore_index {
+                        format!("Popped stash {short} (with --index)")
+                    } else {
+                        format!("Popped stash {short}")
+                    };
+                    self.spawn_repo_write(
+                        format!("Popping stash {short}..."),
+                        move || {
+                            gitrust_core::pop_stash_with_options(&repo_path, &target, restore_index)
+                        },
+                        move |ws, res, cx| ws.finish_simple_op(res, &msg, cx),
+                        cx,
+                    );
                 }
             }
             CommandId::DropStashConfirm(stash_ref) => {
+                let pinned = self
+                    .detailed_stashes
+                    .iter()
+                    .find(|s| s.reference == stash_ref || s.oid == stash_ref)
+                    .map_or_else(|| stash_ref.clone(), |s| s.oid.clone());
                 self.overlay = Some(ActiveOverlay::ConfirmDialog(ConfirmDialogSpec {
                     severity: ConfirmSeverity::Danger,
                     title: if locale == Locale::Tr {
@@ -683,22 +794,31 @@ impl CockpitWorkspace {
                         "Drop Stash".to_string()
                     },
                     message: format!("Permanently delete {stash_ref}?"),
-                    target_summary: Some(stash_ref.clone()),
+                    target_summary: Some(stash_ref),
                     safety_note: None,
                     confirm_label: if locale == Locale::Tr {
                         "Sil (Drop)".to_string()
                     } else {
                         "Drop Stash".to_string()
                     },
-                    on_confirm: CommandId::ExecuteDropStash(stash_ref),
+                    on_confirm: CommandId::ExecuteDropStash(pinned),
                 }));
             }
             CommandId::ExecuteDropStash(stash_ref) => {
                 if let Some(repo_path) = self.active_real_repo_path() {
-                    let res = drop_stash(&repo_path, &stash_ref);
-                    self.selected_stash_preview = None;
-                    self.active_stash_diff = None;
-                    self.finish_simple_op(res, &format!("Dropped {stash_ref}"), cx);
+                    let msg = format!("Dropped {stash_ref}");
+                    self.spawn_repo_write(
+                        format!("Dropping {stash_ref}..."),
+                        move || drop_stash(&repo_path, &stash_ref),
+                        move |ws, res, cx| {
+                            if res.is_ok() {
+                                ws.selected_stash_preview = None;
+                                ws.active_stash_diff = None;
+                            }
+                            ws.finish_simple_op(res, &msg, cx);
+                        },
+                        cx,
+                    );
                 }
             }
             CommandId::OpenStashBranchDialog(stash_ref) => {
@@ -724,17 +844,42 @@ impl CockpitWorkspace {
             }
             CommandId::RestoreShelf { shelf_id, keep } => {
                 if let Some(repo_path) = self.active_real_repo_path() {
-                    let res = restore_shelf(&repo_path, &shelf_id, keep);
-                    if !keep {
-                        self.selected_shelf_id = None;
-                        self.active_stash_diff = None;
-                    }
-                    self.finish_simple_op(
-                        res,
-                        if keep {
-                            "Shelf restored (kept in shelf)"
-                        } else {
-                            "Shelf restored and removed"
+                    self.spawn_repo_write(
+                        "Restoring shelf...",
+                        move || restore_shelf(&repo_path, &shelf_id, keep),
+                        move |ws, res, cx| {
+                            if res.is_ok() && !keep {
+                                ws.selected_shelf_id = None;
+                                ws.selected_shelf_files.clear();
+                                ws.active_stash_diff = None;
+                            }
+                            ws.finish_simple_op(
+                                res,
+                                if keep {
+                                    "Shelf restored (kept in shelf)"
+                                } else {
+                                    "Shelf restored and removed"
+                                },
+                                cx,
+                            );
+                        },
+                        cx,
+                    );
+                }
+            }
+            CommandId::RestoreSelectedShelfFiles {
+                shelf_id,
+                paths,
+                keep,
+            } => {
+                if let Some(repo_path) = self.active_real_repo_path() {
+                    self.run_repo_mutation(
+                        "Unshelving selected files",
+                        move || {
+                            let n = gitrust_core::restore_shelf_files(
+                                &repo_path, &shelf_id, &paths, keep,
+                            )?;
+                            Ok(format!("Unshelved {n} selected file(s) (shelf kept)"))
                         },
                         cx,
                     );
@@ -761,10 +906,18 @@ impl CockpitWorkspace {
             }
             CommandId::ExecuteDeleteShelf(shelf_id) => {
                 if let Some(repo_path) = self.active_real_repo_path() {
-                    let res = delete_shelf(&repo_path, &shelf_id);
-                    self.selected_shelf_id = None;
-                    self.active_stash_diff = None;
-                    self.finish_simple_op(res, "Patch Shelf deleted", cx);
+                    self.spawn_repo_write(
+                        "Deleting Patch Shelf...",
+                        move || delete_shelf(&repo_path, &shelf_id),
+                        |ws, res, cx| {
+                            if res.is_ok() {
+                                ws.selected_shelf_id = None;
+                                ws.active_stash_diff = None;
+                            }
+                            ws.finish_simple_op(res, "Patch Shelf deleted", cx);
+                        },
+                        cx,
+                    );
                 }
             }
 
@@ -787,6 +940,214 @@ impl CockpitWorkspace {
                     self.selected_commit_indices.insert(i);
                 }
                 self.refresh_multi_commit_summary(cx);
+            }
+
+            // ---------------- Surgical File-Level Commit Operations (P1.6) ----------------
+            CommandId::OpenExtractCommitFileDialog { commit_sha, path } => {
+                let default_msg = format!("extract({path}): split changes");
+                self.dialog_primary_input.update(cx, |f, cx| {
+                    f.set_placeholder("New commit message for extracted changes...", cx);
+                    f.set_text(default_msg, cx);
+                    f.focus(window);
+                });
+                self.overlay = Some(ActiveOverlay::ExtractCommitFileDialog { commit_sha, path });
+                cx.notify();
+            }
+            CommandId::DropCommitFile { commit_sha, path } => {
+                if let Some(repo) = self.active_real_repo_path() {
+                    self.run_repo_mutation(
+                        "Drop commit file changes",
+                        move || match gitrust_core::drop_commit_files_from_commit(
+                            &repo,
+                            &commit_sha,
+                            std::slice::from_ref(&path),
+                        )? {
+                            gitrust_core::DropCommitFilesOutcome::Dropped { new_head_oid } => {
+                                let short: String = new_head_oid.chars().take(7).collect();
+                                Ok(format!("Dropped `{path}` (HEAD -> {short})"))
+                            }
+                            gitrust_core::DropCommitFilesOutcome::RebaseConflict { details } => {
+                                Ok(format!(
+                                    "Rebase paused with conflicts while dropping `{path}`: {details}"
+                                ))
+                            }
+                        },
+                        cx,
+                    );
+                }
+            }
+            CommandId::CherryPickCommitFile {
+                commit_sha,
+                path,
+                parent_sha,
+            } => {
+                if let Some(repo) = self.active_real_repo_path() {
+                    self.run_repo_mutation(
+                        "Cherry-pick commit file",
+                        move || {
+                            let res = gitrust_core::apply_commit_file_changes(
+                                &repo,
+                                &commit_sha,
+                                &[path],
+                                false,
+                                parent_sha.as_deref(),
+                            )?;
+                            Ok(res.summary)
+                        },
+                        cx,
+                    );
+                }
+            }
+            CommandId::RevertCommitFile {
+                commit_sha,
+                path,
+                parent_sha,
+            } => {
+                if let Some(repo) = self.active_real_repo_path() {
+                    self.run_repo_mutation(
+                        "Revert commit file",
+                        move || {
+                            let res = gitrust_core::apply_commit_file_changes(
+                                &repo,
+                                &commit_sha,
+                                &[path],
+                                true,
+                                parent_sha.as_deref(),
+                            )?;
+                            Ok(res.summary)
+                        },
+                        cx,
+                    );
+                }
+            }
+            CommandId::GetFileFromRevision { commit_sha, path } => {
+                if let Some(repo) = self.active_real_repo_path() {
+                    self.run_repo_mutation(
+                        "Get file from revision",
+                        move || {
+                            gitrust_core::checkout_file_from_revision(&repo, &commit_sha, &path)
+                        },
+                        cx,
+                    );
+                }
+            }
+            CommandId::CompareRevisionFileWithLocal {
+                commit_sha,
+                path,
+                before_commit,
+            } => {
+                if let Some(repo) = self.active_real_repo_path() {
+                    let opts = self.diff_options;
+                    let dark_mode = crate::theme::active_palette().resolved.is_dark();
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let diff = gitrust_core::compare_revision_file_with_local(
+                                    &repo,
+                                    &commit_sha,
+                                    &path,
+                                    before_commit,
+                                    opts,
+                                )?;
+                                let hl = (!diff.is_binary).then(|| {
+                                    gitrust_core::highlight_computed_diff(
+                                        &diff,
+                                        dark_mode,
+                                        gitrust_core::SyntaxHighlightConfig::default(),
+                                    )
+                                });
+                                Ok::<_, gitrust_core::CoreError>((diff, hl))
+                            })
+                            .await;
+                        let _ = this.update(cx, |ws, cx| match res {
+                            Ok((diff, hl)) => {
+                                ws.center_tab = CenterTab::CommitDiff;
+                                ws.active_commit_diff = Some(diff);
+                                ws.active_diff_highlight = hl;
+                                ws.diff_list_state.selected_index = Some(0);
+                                ws.diff_scroll_x = 0.0;
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                ws.push_error_notice(err.to_string(), cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            CommandId::CopyPatchFromCommitFile {
+                commit_sha,
+                path,
+                parent_sha,
+            } => {
+                if let Some(repo) = self.active_real_repo_path() {
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                gitrust_core::create_patch_from_commit_files(
+                                    &repo,
+                                    &commit_sha,
+                                    &[path],
+                                    parent_sha.as_deref(),
+                                )
+                            })
+                            .await;
+                        let _ = this.update(cx, |ws, cx| match res {
+                            Ok(patch) => {
+                                let bytes = patch.len();
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(patch));
+                                ws.status_bar.update(cx, |bar, cx| {
+                                    bar.push_notice(
+                                        NoticeLevel::Success,
+                                        format!("Copied patch ({bytes} bytes) to clipboard"),
+                                        cx,
+                                    );
+                                });
+                            }
+                            Err(err) => {
+                                ws.push_error_notice(err.to_string(), cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            CommandId::OpenRepositoryFileVersion { commit_sha, path } => {
+                if let Some(repo) = self.active_real_repo_path() {
+                    let short: String = commit_sha.chars().take(7).collect();
+                    let label = format!("{short}:{path}");
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                gitrust_core::read_file_at_revision(
+                                    &repo,
+                                    &commit_sha,
+                                    &path,
+                                    2 * 1024 * 1024,
+                                )
+                            })
+                            .await;
+                        let _ = this.update(cx, |ws, cx| match res {
+                            Ok(content) => {
+                                ws.center_tab = CenterTab::FileViewer;
+                                ws.editor_file_path = Some(label);
+                                ws.editor_file_content = content;
+                                ws.editor_edit_mode = false;
+                                ws.editor_dirty = false;
+                                ws.editor_gutter_diff = gitrust_core::FileGutterDiff::default();
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                ws.push_error_notice(err.to_string(), cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
             }
 
             // ---------------- Remotes, LFS & Submodules ----------------
@@ -928,6 +1289,30 @@ impl CockpitWorkspace {
             }
             Err(err) => self.push_error_notice(err.to_string(), cx),
         }
+    }
+
+    pub(crate) fn run_repo_mutation<F>(
+        &mut self,
+        label: &'static str,
+        op: F,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce() -> gitrust_core::CoreResult<String> + Send + 'static,
+    {
+        self.status_bar.update(cx, |bar, cx| {
+            bar.push_notice(NoticeLevel::Info, format!("Running {label}..."), cx);
+        });
+        cx.spawn(async move |this, cx| {
+            let res = cx.background_executor().spawn(async move { op() }).await;
+            let _ = this.update(cx, |ws, cx| match res {
+                Ok(msg) => {
+                    ws.push_ok_notice(msg, cx);
+                    ws.refresh_active_repo(cx);
+                }
+                Err(err) => ws.push_error_notice(err.to_string(), cx),
+            });
+        })
+        .detach();
     }
 
     fn run_repo_mgmt_async(
@@ -1181,6 +1566,7 @@ impl CockpitWorkspace {
         }
         self.selected_stash_preview = None;
         self.selected_shelf_id = Some(shelf_id.to_string());
+        self.selected_shelf_files.clear();
         self.center_tab = CenterTab::StashDiff;
         self.rail_tab = ActivityRailTab::Git;
         let first_file = self
@@ -1383,46 +1769,147 @@ impl CockpitWorkspace {
         .detach();
     }
 
+    pub(crate) fn switch_to_worktree_context_unchecked(
+        &mut self,
+        name: &str,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let is_main = self
+            .active_repo()
+            .is_some_and(|r| r.path.eq_ignore_ascii_case(&path));
+        if is_main {
+            self.active_worktree_override = None;
+        } else {
+            self.active_worktree_override = Some((name.to_string(), PathBuf::from(&path)));
+        }
+        self.editor_file_path = None;
+        self.editor_dirty = false;
+        self.status_bar.update(cx, |bar, cx| {
+            bar.set_worktree_path(path, cx);
+            bar.push_notice(
+                NoticeLevel::Info,
+                if is_main {
+                    format!("Active context: Main Worktree ({name})")
+                } else {
+                    format!("Switched to Linked Worktree: {name}")
+                },
+                cx,
+            );
+        });
+        self.refresh_active_repo(cx);
+    }
+
     pub(crate) fn open_project_file_in_viewer(&mut self, rel_path: &str, cx: &mut Context<Self>) {
+        if self.editor_file_path.as_deref() != Some(rel_path)
+            && self.guard_unsaved_editor(PendingDirtyAction::OpenFile(rel_path.to_string()), cx)
+        {
+            return;
+        }
+        self.open_project_file_in_viewer_unchecked(rel_path, cx);
+    }
+
+    pub(crate) fn open_project_file_in_viewer_unchecked(
+        &mut self,
+        rel_path: &str,
+        cx: &mut Context<Self>,
+    ) {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
-        match read_project_file(&repo_path, rel_path, 2 * 1024 * 1024) {
-            Ok(content) => {
-                self.editor_file_path = Some(rel_path.to_string());
-                self.editor_file_content.clone_from(&content);
-                self.editor_dirty = false;
-                self.editor_markdown_preview = rel_path.to_ascii_lowercase().ends_with(".md");
-                self.editor_edit_mode = false;
-                self.editor_buffer_input
-                    .update(cx, |f, cx| f.set_text(content, cx));
-                self.editor_gutter_diff =
-                    load_file_gutter_diff(&repo_path, rel_path).unwrap_or_default();
-                self.center_tab = CenterTab::FileViewer;
-                cx.notify();
-            }
-            Err(err) => self.push_error_notice(err.to_string(), cx),
-        }
+        self.file_viewer_seq = self.file_viewer_seq.wrapping_add(1);
+        let seq = self.file_viewer_seq;
+        let rel_owned = rel_path.to_string();
+        let repo_for_bg = repo_path.clone();
+
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move {
+                    let content = read_project_file(&repo_for_bg, &rel_owned, 2 * 1024 * 1024)?;
+                    let is_md = rel_owned.to_ascii_lowercase().ends_with(".md");
+                    let md_blocks = if is_md {
+                        parse_markdown_document(&content)
+                    } else {
+                        Vec::new()
+                    };
+                    let gutter =
+                        load_file_gutter_diff(&repo_for_bg, &rel_owned).unwrap_or_default();
+                    Ok::<_, gitrust_core::CoreError>((rel_owned, content, is_md, md_blocks, gutter))
+                })
+                .await;
+
+            let _ = this.update(cx, |ws, cx| {
+                if ws.file_viewer_seq != seq
+                    || ws.active_real_repo_path().as_deref() != Some(repo_path.as_path())
+                {
+                    return;
+                }
+                match loaded {
+                    Ok((path, content, is_md, md_blocks, gutter)) => {
+                        ws.editor_file_path = Some(path);
+                        ws.editor_file_content.clone_from(&content);
+                        ws.editor_dirty = false;
+                        ws.editor_markdown_preview = is_md;
+                        ws.editor_markdown_blocks = md_blocks;
+                        ws.editor_edit_mode = false;
+                        ws.editor_buffer_input
+                            .update(cx, |f, cx| f.set_text(content, cx));
+                        ws.editor_gutter_diff = gutter;
+                        ws.center_tab = CenterTab::FileViewer;
+                        cx.notify();
+                    }
+                    Err(err) => ws.push_error_notice(err.to_string(), cx),
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn save_active_project_file(&mut self, cx: &mut Context<Self>) {
+        self.save_active_project_file_then(None, cx);
+    }
+
+    pub(crate) fn save_active_project_file_then(
+        &mut self,
+        pending_after: Option<PendingDirtyAction>,
+        cx: &mut Context<Self>,
+    ) {
         let (Some(repo_path), Some(rel_path)) =
             (self.active_real_repo_path(), self.editor_file_path.clone())
         else {
             return;
         };
         let text = self.editor_buffer_input.read(cx).text().to_string();
-        match write_project_file(&repo_path, &rel_path, &text) {
-            Ok(()) => {
-                self.editor_file_content = text;
-                self.editor_dirty = false;
-                self.editor_gutter_diff =
-                    load_file_gutter_diff(&repo_path, &rel_path).unwrap_or_default();
-                self.push_ok_notice(format!("Saved {rel_path}"), cx);
-                self.refresh_active_repo(cx);
-            }
-            Err(err) => self.push_error_notice(err.to_string(), cx),
-        }
+        let is_md = rel_path.to_ascii_lowercase().ends_with(".md");
+        self.spawn_repo_write(
+            format!("Saving {rel_path}..."),
+            move || {
+                write_project_file(&repo_path, &rel_path, &text)?;
+                let md_blocks = if is_md {
+                    parse_markdown_document(&text)
+                } else {
+                    Vec::new()
+                };
+                let gutter = load_file_gutter_diff(&repo_path, &rel_path).unwrap_or_default();
+                Ok::<_, gitrust_core::CoreError>((rel_path, text, md_blocks, gutter))
+            },
+            move |ws, res, cx| match res {
+                Ok((rel_path, text, md_blocks, gutter)) => {
+                    ws.editor_file_content = text;
+                    ws.editor_markdown_blocks = md_blocks;
+                    ws.editor_dirty = false;
+                    ws.editor_gutter_diff = gutter;
+                    ws.push_ok_notice(format!("Saved {rel_path}"), cx);
+                    ws.refresh_active_repo(cx);
+                    if let Some(pending) = pending_after {
+                        ws.execute_pending_dirty_action(pending, None, cx);
+                    }
+                }
+                Err(err) => ws.push_error_notice(err.to_string(), cx),
+            },
+            cx,
+        );
     }
 
     pub(crate) fn revert_active_editor_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
@@ -1431,14 +1918,19 @@ impl CockpitWorkspace {
         else {
             return;
         };
-        match revert_editor_hunk(&repo_path, &rel_path, hunk_idx) {
-            Ok(()) => {
-                self.open_project_file_in_viewer(&rel_path, cx);
-                self.push_ok_notice(format!("Reverted hunk #{} in {rel_path}", hunk_idx + 1), cx);
-                self.refresh_active_repo(cx);
-            }
-            Err(err) => self.push_error_notice(err.to_string(), cx),
-        }
+        self.spawn_repo_write(
+            format!("Reverting hunk #{} in {rel_path}...", hunk_idx + 1),
+            move || revert_editor_hunk(&repo_path, &rel_path, hunk_idx).map(|()| rel_path),
+            move |ws, res, cx| match res {
+                Ok(rel_path) => {
+                    ws.open_project_file_in_viewer(&rel_path, cx);
+                    ws.push_ok_notice(format!("Reverted hunk #{} in {rel_path}", hunk_idx + 1), cx);
+                    ws.refresh_active_repo(cx);
+                }
+                Err(err) => ws.push_error_notice(err.to_string(), cx),
+            },
+            cx,
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -2065,44 +2557,207 @@ impl CockpitWorkspace {
                             if is_tr { "Senkronize Et" } else { "Sync Now" },
                             cx.listener(move |this, _, _, cx| {
                                 this.overlay = None;
-                                match execute_sync_with_main_worktree(
-                                    &wt_path,
-                                    &target_ref,
-                                    selected_strategy,
-                                ) {
-                                    Ok(WorktreeSyncOutcome::UpToDate) => {
-                                        this.push_ok_notice("Worktree is already up to date", cx);
-                                    }
-                                    Ok(WorktreeSyncOutcome::Synced { target_ref, .. }) => {
-                                        this.push_ok_notice(
-                                            format!("Synced worktree with {target_ref}"),
-                                            cx,
-                                        );
-                                        this.refresh_active_repo(cx);
-                                    }
-                                    Ok(WorktreeSyncOutcome::Conflicts {
-                                        conflicted_files,
-                                        ..
-                                    }) => {
-                                        let name = wt_path
-                                            .file_name()
-                                            .map_or_else(|| "worktree".to_string(), |s| s.to_string_lossy().into_owned());
-                                        this.active_worktree_override = Some((name, wt_path.clone()));
-                                        this.center_tab = CenterTab::Conflicts;
-                                        this.push_warn_notice(
-                                            format!(
-                                                "Sync paused with {} conflict(s) — opening 3-Way Resolver",
-                                                conflicted_files.len()
-                                            ),
-                                            cx,
-                                        );
-                                        this.refresh_active_repo(cx);
-                                    }
-                                    Err(err) => this.push_error_notice(err.to_string(), cx),
-                                }
+                                let wt_for_bg = wt_path.clone();
+                                let wt_for_cb = wt_path.clone();
+                                let target_for_bg = target_ref.clone();
+                                this.spawn_repo_write(
+                                    format!("Syncing worktree with {target_ref}..."),
+                                    move || {
+                                        execute_sync_with_main_worktree(
+                                            &wt_for_bg,
+                                            &target_for_bg,
+                                            selected_strategy,
+                                        )
+                                    },
+                                    move |ws, res, cx| match res {
+                                        Ok(WorktreeSyncOutcome::UpToDate) => {
+                                            ws.push_ok_notice("Worktree is already up to date", cx);
+                                        }
+                                        Ok(WorktreeSyncOutcome::Synced { target_ref, .. }) => {
+                                            ws.push_ok_notice(
+                                                format!("Synced worktree with {target_ref}"),
+                                                cx,
+                                            );
+                                            ws.refresh_active_repo(cx);
+                                        }
+                                        Ok(WorktreeSyncOutcome::Conflicts {
+                                            conflicted_files,
+                                            ..
+                                        }) => {
+                                            let name = wt_for_cb.file_name().map_or_else(
+                                                || "worktree".to_string(),
+                                                |s| s.to_string_lossy().into_owned(),
+                                            );
+                                            ws.active_worktree_override = Some((name, wt_for_cb));
+                                            ws.center_tab = CenterTab::Conflicts;
+                                            ws.push_warn_notice(
+                                                format!(
+                                                    "Sync paused with {} conflict(s) — opening 3-Way Resolver",
+                                                    conflicted_files.len()
+                                                ),
+                                                cx,
+                                            );
+                                            ws.refresh_active_repo(cx);
+                                        }
+                                        Err(err) => ws.push_error_notice(err.to_string(), cx),
+                                    },
+                                    cx,
+                                );
                             }),
                         )),
                 );
+                Some(Self::dialog_backdrop(card, cx))
+            }
+
+            ActiveOverlay::RebaseDialog { preview, autostash } => {
+                let onto = preview.onto_ref.clone();
+                let mut commits_box = div()
+                    .id("op-rebase-commits")
+                    .max_h(px(140.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .p(px(6.0))
+                    .rounded(px(5.0))
+                    .bg(palette.chrome.gpui())
+                    .border_1()
+                    .border_color(palette.border.gpui());
+                if preview.commits_to_replay.is_empty() {
+                    commits_box =
+                        commits_box.child(div().text_xs().text_color(palette.subtle.gpui()).child(
+                            if preview.already_up_to_date {
+                                "Already up to date."
+                            } else {
+                                "No local commits to replay (fast-forward)."
+                            },
+                        ));
+                } else {
+                    for c in preview.commits_to_replay.iter().take(25) {
+                        commits_box = commits_box.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .font_family(crate::theme::active_code_font())
+                                        .text_color(palette.primary.gpui())
+                                        .child(c.short_sha.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(palette.text.gpui())
+                                        .truncate()
+                                        .child(c.summary.clone()),
+                                ),
+                        );
+                    }
+                }
+
+                let card = Self::dialog_card(480.0)
+                    .child(Self::dialog_title(&format!(
+                        "Rebase {} onto {}",
+                        preview.target_branch, preview.onto_ref
+                    )))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted.gpui())
+                            .child(format!(
+                                "{} commit(s) to replay · {} local modified file(s)",
+                                preview.commits_to_replay.len(),
+                                preview.dirty_working_files
+                            )),
+                    )
+                    .child(commits_box)
+                    .child(
+                        div()
+                            .id("op-rebase-autostash")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .bg(if autostash {
+                                palette.select_soft.gpui()
+                            } else {
+                                palette.card.gpui()
+                            })
+                            .border_1()
+                            .border_color(if autostash {
+                                palette.active_border.gpui()
+                            } else {
+                                palette.border.gpui()
+                            })
+                            .text_xs()
+                            .text_color(palette.text.gpui())
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(ActiveOverlay::RebaseDialog { autostash, .. }) =
+                                        &mut this.overlay
+                                    {
+                                        *autostash = !*autostash;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(format!(
+                                "[{}] --autostash (stash & re-apply local changes)",
+                                if autostash { "x" } else { " " }
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(Self::action_chip(
+                                "op-rebase-cancel",
+                                "Cancel",
+                                false,
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.overlay = None;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(Self::action_chip(
+                                "op-rebase-run",
+                                "Rebase",
+                                true,
+                                false,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.overlay = None;
+                                    if let Some(repo) = this.active_real_repo_path() {
+                                        let target_onto = onto.clone();
+                                        this.run_repo_mutation(
+                                            "Rebase branch",
+                                            move || match gitrust_core::execute_rebase(
+                                                &repo,
+                                                &target_onto,
+                                                autostash,
+                                            )? {
+                                                AdvancedOpOutcome::Completed { summary } => {
+                                                    Ok(summary)
+                                                }
+                                                AdvancedOpOutcome::UpToDate => Ok(format!(
+                                                    "Already up to date with `{target_onto}`"
+                                                )),
+                                                AdvancedOpOutcome::Conflicts {
+                                                    conflicted_files,
+                                                } => Ok(format!(
+                                                    "Rebase paused with {} conflict(s)",
+                                                    conflicted_files.len()
+                                                )),
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                }),
+                            )),
+                    );
                 Some(Self::dialog_backdrop(card, cx))
             }
 
@@ -2237,33 +2892,43 @@ impl CockpitWorkspace {
                                         .text()
                                         .trim()
                                         .to_string();
+                                    let src = source.clone();
                                     this.overlay = None;
-                                    match execute_merge(
-                                        &repo_path,
-                                        &source,
-                                        mode,
-                                        (!msg.is_empty()).then_some(msg.as_str()),
-                                    ) {
-                                        Ok(AdvancedOpOutcome::Completed { summary }) => {
-                                            this.push_ok_notice(summary, cx);
-                                            this.refresh_active_repo(cx);
-                                        }
-                                        Ok(AdvancedOpOutcome::UpToDate) => {
-                                            this.push_ok_notice("Already up to date", cx);
-                                        }
-                                        Ok(AdvancedOpOutcome::Conflicts { conflicted_files }) => {
-                                            this.center_tab = CenterTab::Conflicts;
-                                            this.push_warn_notice(
-                                                format!(
-                                                    "Merge conflicts in {} file(s)",
-                                                    conflicted_files.len()
-                                                ),
-                                                cx,
-                                            );
-                                            this.refresh_active_repo(cx);
-                                        }
-                                        Err(e) => this.push_error_notice(e.to_string(), cx),
-                                    }
+                                    this.spawn_repo_write(
+                                        format!("Merging {src}..."),
+                                        move || {
+                                            execute_merge(
+                                                &repo_path,
+                                                &src,
+                                                mode,
+                                                (!msg.is_empty()).then_some(msg.as_str()),
+                                            )
+                                        },
+                                        |ws, res, cx| match res {
+                                            Ok(AdvancedOpOutcome::Completed { summary }) => {
+                                                ws.push_ok_notice(summary, cx);
+                                                ws.refresh_active_repo(cx);
+                                            }
+                                            Ok(AdvancedOpOutcome::UpToDate) => {
+                                                ws.push_ok_notice("Already up to date", cx);
+                                            }
+                                            Ok(AdvancedOpOutcome::Conflicts {
+                                                conflicted_files,
+                                            }) => {
+                                                ws.center_tab = CenterTab::Conflicts;
+                                                ws.push_warn_notice(
+                                                    format!(
+                                                        "Merge conflicts in {} file(s)",
+                                                        conflicted_files.len()
+                                                    ),
+                                                    cx,
+                                                );
+                                                ws.refresh_active_repo(cx);
+                                            }
+                                            Err(e) => ws.push_error_notice(e.to_string(), cx),
+                                        },
+                                        cx,
+                                    );
                                 }),
                             )),
                     );
@@ -2519,27 +3184,34 @@ impl CockpitWorkspace {
                                 let plan_entries = entries.clone();
                                 let base = base_ref.clone();
                                 this.overlay = None;
-                                match execute_interactive_rebase(&repo_path, &base, &plan_entries) {
-                                    Ok(AdvancedOpOutcome::Completed { summary }) => {
-                                        this.push_ok_notice(summary, cx);
-                                        this.refresh_active_repo(cx);
-                                    }
-                                    Ok(AdvancedOpOutcome::UpToDate) => {
-                                        this.push_ok_notice("Nothing to rebase", cx);
-                                    }
-                                    Ok(AdvancedOpOutcome::Conflicts { conflicted_files }) => {
-                                        this.center_tab = CenterTab::Conflicts;
-                                        this.push_warn_notice(
-                                            format!(
-                                                "Rebase paused with {} conflict(s)",
-                                                conflicted_files.len()
-                                            ),
-                                            cx,
-                                        );
-                                        this.refresh_active_repo(cx);
-                                    }
-                                    Err(err) => this.push_error_notice(err.to_string(), cx),
-                                }
+                                this.spawn_repo_write(
+                                    "Running interactive rebase...",
+                                    move || {
+                                        execute_interactive_rebase(&repo_path, &base, &plan_entries)
+                                    },
+                                    |ws, res, cx| match res {
+                                        Ok(AdvancedOpOutcome::Completed { summary }) => {
+                                            ws.push_ok_notice(summary, cx);
+                                            ws.refresh_active_repo(cx);
+                                        }
+                                        Ok(AdvancedOpOutcome::UpToDate) => {
+                                            ws.push_ok_notice("Nothing to rebase", cx);
+                                        }
+                                        Ok(AdvancedOpOutcome::Conflicts { conflicted_files }) => {
+                                            ws.center_tab = CenterTab::Conflicts;
+                                            ws.push_warn_notice(
+                                                format!(
+                                                    "Rebase paused with {} conflict(s)",
+                                                    conflicted_files.len()
+                                                ),
+                                                cx,
+                                            );
+                                            ws.refresh_active_repo(cx);
+                                        }
+                                        Err(err) => ws.push_error_notice(err.to_string(), cx),
+                                    },
+                                    cx,
+                                );
                             }),
                         )),
                 );
@@ -2664,38 +3336,49 @@ impl CockpitWorkspace {
                                 let Some(repo_path) = this.active_real_repo_path() else {
                                     return;
                                 };
+                                let shas_bg = shas.clone();
                                 this.overlay = None;
-                                let res = if is_revert {
-                                    execute_revert(&repo_path, &shas, mainline_parent)
-                                } else {
-                                    execute_cherry_pick(
-                                        &repo_path,
-                                        &shas,
-                                        CherryPickOptions {
-                                            append_origin_x,
-                                            mainline_parent,
-                                        },
-                                    )
-                                };
-                                match res {
-                                    Ok(AdvancedOpOutcome::Completed { summary }) => {
-                                        this.push_ok_notice(summary, cx);
-                                        this.refresh_active_repo(cx);
-                                    }
-                                    Ok(AdvancedOpOutcome::Conflicts { conflicted_files }) => {
-                                        this.center_tab = CenterTab::Conflicts;
-                                        this.push_warn_notice(
-                                            format!(
-                                                "Conflicts in {} file(s) — opening 3-Way Resolver",
-                                                conflicted_files.len()
-                                            ),
-                                            cx,
-                                        );
-                                        this.refresh_active_repo(cx);
-                                    }
-                                    Ok(AdvancedOpOutcome::UpToDate) => {}
-                                    Err(err) => this.push_error_notice(err.to_string(), cx),
-                                }
+                                this.spawn_repo_write(
+                                    if is_revert {
+                                        "Reverting commit(s)..."
+                                    } else {
+                                        "Cherry-picking commit(s)..."
+                                    },
+                                    move || {
+                                        if is_revert {
+                                            execute_revert(&repo_path, &shas_bg, mainline_parent)
+                                        } else {
+                                            execute_cherry_pick(
+                                                &repo_path,
+                                                &shas_bg,
+                                                CherryPickOptions {
+                                                    append_origin_x,
+                                                    mainline_parent,
+                                                },
+                                            )
+                                        }
+                                    },
+                                    |ws, res, cx| match res {
+                                        Ok(AdvancedOpOutcome::Completed { summary }) => {
+                                            ws.push_ok_notice(summary, cx);
+                                            ws.refresh_active_repo(cx);
+                                        }
+                                        Ok(AdvancedOpOutcome::Conflicts { conflicted_files }) => {
+                                            ws.center_tab = CenterTab::Conflicts;
+                                            ws.push_warn_notice(
+                                                format!(
+                                                    "Conflicts in {} file(s) — opening 3-Way Resolver",
+                                                    conflicted_files.len()
+                                                ),
+                                                cx,
+                                            );
+                                            ws.refresh_active_repo(cx);
+                                        }
+                                        Ok(AdvancedOpOutcome::UpToDate) => {}
+                                        Err(err) => ws.push_error_notice(err.to_string(), cx),
+                                    },
+                                    cx,
+                                );
                             }),
                         )),
                 );
@@ -2835,11 +3518,13 @@ impl CockpitWorkspace {
                                     let Some(repo_path) = this.active_real_repo_path() else {
                                         return;
                                     };
+                                    let target = target_sha.clone();
+                                    let ok_msg = format!("Reset {} to {short}", mode.flag());
                                     this.overlay = None;
-                                    let res = execute_reset(&repo_path, &target_sha, mode);
-                                    this.finish_simple_op(
-                                        res,
-                                        &format!("Reset {} to {short}", mode.flag()),
+                                    this.spawn_repo_write(
+                                        format!("Resetting {}...", mode.flag()),
+                                        move || execute_reset(&repo_path, &target, mode),
+                                        move |ws, res, cx| ws.finish_simple_op(res, &ok_msg, cx),
                                         cx,
                                     );
                                 }),
@@ -2935,13 +3620,21 @@ impl CockpitWorkspace {
                                         .trim()
                                         .to_string();
                                     this.overlay = None;
-                                    let res = save_stash(
-                                        &repo_path,
-                                        (!msg.is_empty()).then_some(msg.as_str()),
-                                        include_untracked,
-                                        keep_index,
+                                    this.spawn_repo_write(
+                                        "Saving stash...",
+                                        move || {
+                                            save_stash(
+                                                &repo_path,
+                                                (!msg.is_empty()).then_some(msg.as_str()),
+                                                include_untracked,
+                                                keep_index,
+                                            )
+                                        },
+                                        |ws, res, cx| {
+                                            ws.finish_simple_op(res, "Saved changes to stash", cx);
+                                        },
+                                        cx,
                                     );
-                                    this.finish_simple_op(res, "Saved changes to stash", cx);
                                 }),
                             )),
                     );
@@ -2981,11 +3674,13 @@ impl CockpitWorkspace {
                                         .text()
                                         .trim()
                                         .to_string();
+                                    let st = stash_ref.clone();
+                                    let ok_msg = format!("Created branch '{br}' from {st}");
                                     this.overlay = None;
-                                    let res = branch_from_stash(&repo_path, &stash_ref, &br);
-                                    this.finish_simple_op(
-                                        res,
-                                        &format!("Created branch '{br}' from {stash_ref}"),
+                                    this.spawn_repo_write(
+                                        format!("Creating branch '{br}' from {st}..."),
+                                        move || branch_from_stash(&repo_path, &st, &br),
+                                        move |ws, res, cx| ws.finish_simple_op(res, &ok_msg, cx),
                                         cx,
                                     );
                                 }),
@@ -3065,16 +3760,30 @@ impl CockpitWorkspace {
                                     let Some(repo_path) = this.active_real_repo_path() else {
                                         return;
                                     };
-                                    let title = this.dialog_primary_input.read(cx).text().trim().to_string();
+                                    let title =
+                                        this.dialog_primary_input.read(cx).text().trim().to_string();
+                                    let paths_bg = effective_paths.clone();
                                     this.overlay = None;
-                                    let res = shelve_selected_files(
-                                        &repo_path,
-                                        &title,
-                                        &effective_paths,
-                                        revert_working_tree,
-                                    )
-                                    .map(|_| ());
-                                    this.finish_simple_op(res, "Files shelved to Patch Shelf", cx);
+                                    this.spawn_repo_write(
+                                        "Shelving files...",
+                                        move || {
+                                            shelve_selected_files(
+                                                &repo_path,
+                                                &title,
+                                                &paths_bg,
+                                                revert_working_tree,
+                                            )
+                                            .map(|_| ())
+                                        },
+                                        |ws, res, cx| {
+                                            ws.finish_simple_op(
+                                                res,
+                                                "Files shelved to Patch Shelf",
+                                                cx,
+                                            );
+                                        },
+                                        cx,
+                                    );
                                 }),
                             )),
                     );
