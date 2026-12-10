@@ -1,7 +1,7 @@
 //! Repository lifecycle management, cloning with live progress, folder drag-and-drop import,
 //! nested repository discovery, and missing/moved path health & repair.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use crate::error::{CoreError, CoreResult};
@@ -27,6 +27,19 @@ const IGNORED_SCAN_DIRS: &[&str] = &[
     ".nuxt",
     ".cargo",
     "vendor",
+    "bower_components",
+    "out",
+    "bin",
+    "obj",
+    "coverage",
+    "Pods",
+    "DerivedData",
+    "CMakeFiles",
+    "site-packages",
+    "__pypackages__",
+    "dist-newstyle",
+    "bazel-out",
+    "_build",
 ];
 
 /// Health status of a registered repository/worktree on disk.
@@ -38,6 +51,8 @@ pub enum RepoHealth {
     MissingOnDisk,
     /// Directory exists, but is no longer a valid Git repository.
     NotAGitRepo,
+    /// Inactive WSL paths are verified only when explicitly opened.
+    DeferredWsl,
 }
 
 /// Options for cloning a remote repository via `git clone --progress`.
@@ -369,6 +384,11 @@ pub fn audit_registered_repos(
     let records = registry.list_worktrees()?;
     let mut results = Vec::with_capacity(records.len());
     for mut rec in records {
+        if crate::wsl::is_wsl_repository_path(&rec.path) {
+            // Leave an inactive distribution asleep. The explicit repository open does the check.
+            results.push((rec, RepoHealth::DeferredWsl));
+            continue;
+        }
         let health = check_repo_health(&rec);
         let is_missing = !matches!(health, RepoHealth::Healthy(_));
         if rec.is_missing != is_missing {
@@ -445,96 +465,105 @@ pub fn discover_nested_repos_pruned(
 
     let mut report = NestedScanReport::default();
     let mut seen_keys = BTreeSet::new();
-    scan_dir_pruned(
-        &clean_root,
-        &clean_root,
-        0,
-        limits.max_depth.max(1),
-        limits.max_dirs_visited.max(1),
-        &mut seen_keys,
-        &mut report,
-    );
+    if is_reparse_or_symlink_dir(&clean_root) {
+        return Ok(report);
+    }
+    let max_dirs = limits.max_dirs_visited.max(1);
+    let max_depth = limits.max_depth.max(1);
+    let mut pending = VecDeque::from([(clean_root.clone(), 0)]);
+    while let Some((dir, depth)) = pending.pop_front() {
+        report.dirs_visited += 1;
+
+        if depth > 0 && dir.join(".git").exists() {
+            if let Ok(resolved) = resolve_git_dirs_fast(&dir)
+                && seen_keys.insert(normalize_prefix_key(&resolved.worktree_root))
+            {
+                let display_name = default_repo_display_name(&resolved.worktree_root);
+                let relative_path = dir.strip_prefix(&clean_root).unwrap_or(&dir).to_path_buf();
+                report.discovered.push(DiscoveredRepo {
+                    root: resolved.worktree_root,
+                    common_dir: resolved.common_dir,
+                    display_name,
+                    relative_path,
+                });
+            }
+            continue;
+        }
+        if depth == max_depth || report.truncated {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.')
+                || IGNORED_SCAN_DIRS
+                    .iter()
+                    .any(|skip| name.eq_ignore_ascii_case(skip))
+                || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                continue;
+            }
+            let path = entry.path();
+            #[cfg(windows)]
+            if is_reparse_or_symlink_dir(&path) {
+                continue;
+            }
+            if report.dirs_visited + pending.len() >= max_dirs {
+                report.truncated = true;
+                break;
+            }
+            pending.push_back((path, depth + 1));
+        }
+    }
     report
         .discovered
         .sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
     Ok(report)
 }
 
-fn scan_dir_pruned(
-    base_root: &Path,
-    dir: &Path,
-    depth: usize,
-    max_depth: usize,
-    max_dirs: usize,
-    seen_keys: &mut BTreeSet<String>,
-    report: &mut NestedScanReport,
-) {
-    if depth > max_depth || is_reparse_or_symlink_dir(dir) {
-        return;
-    }
-    if report.dirs_visited >= max_dirs {
-        report.truncated = true;
-        return;
-    }
-    report.dirs_visited += 1;
+#[derive(Debug, Default)]
+pub struct DropPreview {
+    pub direct: Vec<DiscoveredRepo>,
+    pub containers: Vec<(String, NestedScanReport)>,
+}
 
-    let dot_git = dir.join(".git");
-    if depth > 0 && dot_git.exists() {
-        if let Ok(resolved) = resolve_git_dirs_fast(dir) {
-            let key = normalize_prefix_key(&resolved.worktree_root);
-            if seen_keys.insert(key) {
-                let rel = resolved
-                    .worktree_root
-                    .strip_prefix(base_root)
-                    .unwrap_or(&resolved.worktree_root)
-                    .to_path_buf();
-                let display_name = default_repo_display_name(&resolved.worktree_root);
-                report.discovered.push(DiscoveredRepo {
+pub fn preview_dropped_paths(paths: &[PathBuf]) -> CoreResult<DropPreview> {
+    let mut preview = DropPreview::default();
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        let clean = strip_verbatim_prefix(path);
+        let dir = if clean.is_file() {
+            clean.parent().unwrap_or(&clean)
+        } else {
+            &clean
+        };
+        if !dir.is_dir() || !seen.insert(normalize_prefix_key(dir)) {
+            continue;
+        }
+        if let Ok(resolved) = validate_local_repo(dir) {
+            let canonical = std::fs::canonicalize(dir)
+                .map_or_else(|_| dir.to_path_buf(), |path| strip_verbatim_prefix(&path));
+            if normalize_prefix_key(&resolved.worktree_root) == normalize_prefix_key(&canonical) {
+                preview.direct.push(DiscoveredRepo {
                     root: resolved.worktree_root,
                     common_dir: resolved.common_dir,
-                    display_name,
-                    relative_path: rel,
+                    display_name: default_repo_display_name(dir),
+                    relative_path: PathBuf::new(),
                 });
+                continue;
             }
         }
-        return;
-    }
-
-    if depth == max_depth {
-        return;
-    }
-
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-
-    for entry in entries.flatten() {
-        if report.dirs_visited >= max_dirs {
-            report.truncated = true;
-            break;
+        let report = discover_nested_repos_pruned(dir, NestedScanLimits::default())?;
+        if !report.discovered.is_empty() {
+            preview
+                .containers
+                .push((default_repo_display_name(dir), report));
         }
-        let path = entry.path();
-        if !path.is_dir() || is_reparse_or_symlink_dir(&path) {
-            continue;
-        }
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if IGNORED_SCAN_DIRS
-            .iter()
-            .any(|ignored| name_str.eq_ignore_ascii_case(ignored))
-        {
-            continue;
-        }
-        scan_dir_pruned(
-            base_root,
-            &path,
-            depth + 1,
-            max_depth,
-            max_dirs,
-            seen_keys,
-            report,
-        );
     }
+    Ok(preview)
 }
 
 /// Runs error-isolated `git fetch --prune --porcelain` across `targets` with bounded concurrency.
@@ -545,6 +574,15 @@ pub fn batch_fetch_repos(
     targets: &[BatchFetchTarget],
     max_concurrency: usize,
     cancel: Option<&CancellationToken>,
+) -> Vec<BatchFetchItemResult> {
+    batch_fetch_repos_with_progress(targets, max_concurrency, cancel, |_, _| {})
+}
+
+pub fn batch_fetch_repos_with_progress(
+    targets: &[BatchFetchTarget],
+    max_concurrency: usize,
+    cancel: Option<&CancellationToken>,
+    on_item: impl Fn(usize, &BatchFetchItemResult) + Sync,
 ) -> Vec<BatchFetchItemResult> {
     if targets.is_empty() {
         return Vec::new();
@@ -559,6 +597,7 @@ pub fn batch_fetch_repos(
         for _ in 0..worker_count {
             let next_ref = &next_idx;
             let results_ref = &results;
+            let on_item = &on_item;
             scope.spawn(move || {
                 loop {
                     let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -573,17 +612,17 @@ pub fn batch_fetch_repos(
                         fetch_remote(&target.path, None, cancel, |_| {})
                             .map_err(|err| err.to_string())
                     };
-                    if let Ok(mut guard) = results_ref.lock() {
-                        guard.push((
-                            idx,
-                            BatchFetchItemResult {
-                                worktree_id: target.worktree_id,
-                                display_name: target.display_name.clone(),
-                                path: target.path.clone(),
-                                outcome,
-                            },
-                        ));
-                    }
+                    let item = BatchFetchItemResult {
+                        worktree_id: target.worktree_id,
+                        display_name: target.display_name.clone(),
+                        path: target.path.clone(),
+                        outcome,
+                    };
+                    on_item(idx, &item);
+                    results_ref
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((idx, item));
                 }
             });
         }

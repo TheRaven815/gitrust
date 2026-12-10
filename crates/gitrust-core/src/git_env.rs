@@ -1,16 +1,153 @@
 //! Global and per-repository Git executable routing (`OnceLock<RwLock<...>>`, zero disk I/O
 //! on the hot path) plus Git version parsing and capability verification.
 
-use std::fmt;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{OnceLock, RwLock};
+use std::{env, fmt};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
 use crate::i18n::LocalizedText;
 use crate::platform::{configure_background_command, normalize_prefix_key, strip_verbatim_prefix};
+use crate::wsl::{WslPath, for_repo};
+
+#[derive(Debug, Clone)]
+pub(crate) enum ResolvedGitTarget {
+    Native(PathBuf),
+    Wsl { location: WslPath, program: PathBuf },
+}
+
+pub(crate) fn resolve_git_target(repo: Option<&Path>) -> ResolvedGitTarget {
+    match repo.and_then(for_repo) {
+        Some(location) => {
+            let table = routing_lock()
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let program = repo
+                .and_then(|path| table.repo_override(path))
+                .and_then(|program| {
+                    if let Some(unc) = for_repo(program) {
+                        return unc
+                            .distro
+                            .eq_ignore_ascii_case(&location.distro)
+                            .then(|| PathBuf::from(unc.linux_path));
+                    }
+                    let name = program.to_str()?;
+                    (name.starts_with('/')
+                        && !name.starts_with("//")
+                        && !program
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")))
+                    .then(|| program.clone())
+                })
+                .unwrap_or_else(|| PathBuf::from("git"));
+            ResolvedGitTarget::Wsl { location, program }
+        }
+        None => ResolvedGitTarget::Native(resolve_git_executable(repo)),
+    }
+}
+
+pub(crate) fn enriched_path() -> &'static OsString {
+    static PATH: OnceLock<OsString> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let inherited = env::var_os("PATH").unwrap_or_default();
+        let mut paths: Vec<_> = env::split_paths(&inherited).collect();
+        if cfg!(unix) {
+            let mut extra = vec![
+                PathBuf::from("/usr/local/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ];
+            if cfg!(target_os = "macos") {
+                extra.push(PathBuf::from("/opt/homebrew/bin"));
+            }
+            if let Some(home) = std::env::home_dir() {
+                extra.push(home.join(".local/bin"));
+            }
+            for path in extra {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+        env::join_paths(paths).unwrap_or(inherited)
+    })
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
+}
+
+fn locate_system_git() -> PathBuf {
+    static GIT: OnceLock<PathBuf> = OnceLock::new();
+    GIT.get_or_init(|| {
+        let name = if cfg!(windows) { "git.exe" } else { "git" };
+        let from_path = env::split_paths(enriched_path())
+            .filter(|path| path.is_absolute())
+            .map(|dir| dir.join(name))
+            .find(|path| is_executable(path));
+        from_path
+            .or_else(|| {
+                if !cfg!(windows) {
+                    return None;
+                }
+                ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
+                    .into_iter()
+                    .filter_map(env::var_os)
+                    .flat_map(|base| {
+                        [
+                            PathBuf::from(&base).join("Git"),
+                            PathBuf::from(base).join("Programs/Git"),
+                        ]
+                    })
+                    .map(|base| base.join("cmd/git.exe"))
+                    .find(|path| is_executable(path))
+            })
+            .unwrap_or_else(|| PathBuf::from(name))
+    })
+    .clone()
+}
+
+fn resolve_git_input(path: &Path) -> PathBuf {
+    let mut components = path.components();
+    let expanded = if components
+        .next()
+        .is_some_and(|first| first.as_os_str() == "~")
+    {
+        std::env::home_dir().map(|home| home.join(components.as_path()))
+    } else {
+        None
+    };
+    let path = strip_verbatim_prefix(expanded.as_deref().unwrap_or(path));
+    if path.is_dir() {
+        let candidates = if cfg!(windows) {
+            ["cmd/git.exe", "bin/git.exe", "git.exe"]
+        } else {
+            ["bin/git", "git", "usr/bin/git"]
+        };
+        if let Some(candidate) = candidates
+            .into_iter()
+            .map(|entry| path.join(entry))
+            .find(|p| is_executable(p))
+        {
+            return candidate;
+        }
+    }
+    path
+}
 
 /// Hard minimum Git version supported by `GitRust`.
 pub const MIN_REQUIRED_GIT_VERSION: GitVersionTuple = GitVersionTuple::new(2, 35, 0);
@@ -141,8 +278,10 @@ pub struct GitProbeReport {
 
 /// Probes a Git executable synchronously using `--version` (hardened non-interactive call).
 pub fn probe_git_executable(executable: &Path) -> CoreResult<GitProbeReport> {
-    let mut cmd = Command::new(executable);
+    let executable = resolve_git_input(executable);
+    let mut cmd = Command::new(&executable);
     cmd.arg("--version")
+        .env("PATH", enriched_path())
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
@@ -188,7 +327,7 @@ pub fn probe_git_executable(executable: &Path) -> CoreResult<GitProbeReport> {
     }
 
     Ok(GitProbeReport {
-        executable: executable.to_path_buf(),
+        executable,
         version,
         capabilities,
         meets_minimum,
@@ -224,18 +363,21 @@ struct GitRoutingTable {
 
 impl GitRoutingTable {
     fn resolve(&self, repo_dir: Option<&Path>) -> PathBuf {
-        if let Some(dir) = repo_dir {
-            let key = normalize_prefix_key(dir);
-            for (prefix, git_bin) in &self.repo_overrides {
-                if path_prefix_matches(&key, prefix) {
-                    return git_bin.clone();
-                }
-            }
+        if let Some(executable) = repo_dir.and_then(|dir| self.repo_override(dir)) {
+            return executable.clone();
         }
         if let Some(global) = &self.global_override {
             return global.clone();
         }
-        PathBuf::from("git")
+        locate_system_git()
+    }
+
+    fn repo_override(&self, repo: &Path) -> Option<&PathBuf> {
+        let key = normalize_prefix_key(repo);
+        self.repo_overrides
+            .iter()
+            .find(|(prefix, _)| path_prefix_matches(&key, prefix))
+            .map(|(_, executable)| executable)
     }
 }
 
@@ -266,7 +408,7 @@ pub fn resolve_git_executable(repo_dir: Option<&Path>) -> PathBuf {
 /// Sets or clears the global custom `git` executable path.
 pub fn set_global_git_executable(executable: Option<PathBuf>) {
     let normalized = executable
-        .map(|p| strip_verbatim_prefix(&p))
+        .map(|p| resolve_git_input(&p))
         .filter(|p| !p.as_os_str().is_empty());
     let mut table = match routing_lock().write() {
         Ok(guard) => guard,
@@ -287,18 +429,32 @@ where
 {
     let mut entries: Vec<(String, PathBuf)> = overrides
         .into_iter()
-        .filter_map(|(repo, git_bin)| {
-            let key = normalize_prefix_key(repo.as_ref());
-            let bin = strip_verbatim_prefix(git_bin.as_ref());
-            if key.is_empty() || bin.as_os_str().is_empty() {
-                None
+        .flat_map(|(repo, git_bin)| {
+            let repo = repo.as_ref();
+            let lexical = normalize_prefix_key(repo);
+            let canonical = if for_repo(repo).is_none() {
+                std::fs::canonicalize(repo)
+                    .ok()
+                    .map(|path| normalize_prefix_key(&path))
             } else {
-                Some((key, bin))
-            }
+                None
+            };
+            let bin = if for_repo(repo).is_some() {
+                git_bin.as_ref().to_path_buf()
+            } else {
+                resolve_git_input(git_bin.as_ref())
+            };
+            [Some(lexical), canonical]
+                .into_iter()
+                .flatten()
+                .filter_map(move |key| {
+                    (!key.is_empty() && !bin.as_os_str().is_empty()).then(|| (key, bin.clone()))
+                })
         })
         .collect();
 
     entries.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    entries.dedup_by(|a, b| a.0 == b.0);
 
     let mut table = match routing_lock().write() {
         Ok(guard) => guard,

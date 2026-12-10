@@ -8,14 +8,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::error::{CoreError, CoreResult};
 use crate::platform::strip_verbatim_prefix;
 use crate::worktree::{PathRevision, SyncCounts, WorktreeId};
 
 /// Current SQLite registry schema version.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 const PATH_TAG_UTF8: u8 = 0x01;
 #[cfg(windows)]
@@ -60,7 +60,82 @@ pub struct NestedRepoRecord {
     pub discovered_at: i64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct RegistryBoard {
+    pub worktrees: Vec<WorktreeRecord>,
+    pub groups: Vec<RepoGroup>,
+    pub memberships: Vec<(i64, WorktreeId)>,
+    pub nested: Vec<NestedRepoRecord>,
+    pub collapsed_nested: Vec<WorktreeId>,
+    pub ungrouped_order: Vec<WorktreeId>,
+}
+
+#[derive(Debug, Clone)]
+pub enum BatchGroup {
+    Existing(i64),
+    Named(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RemovalTarget {
+    Unregister(WorktreeId),
+    ClearGroup(i64),
+    DeleteGroupWithRepos(i64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RemovalImpact {
+    pub target: RemovalTarget,
+    pub worktrees: Vec<(WorktreeId, PathRevision, String)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpstreamComparison {
+    pub branch_ref: String,
+    pub remote: String,
+    pub merge_ref: String,
+    pub tracking_ref: String,
+    pub counts: SyncCounts,
+    pub captured_at: i64,
+}
+
 enum RegistryOp {
+    Board {
+        reply: Sender<CoreResult<RegistryBoard>>,
+    },
+    RegisterBatch {
+        entries: Vec<crate::repo_ops::DiscoveredRepo>,
+        group: Option<BatchGroup>,
+        parent: Option<WorktreeId>,
+        reply: Sender<CoreResult<Vec<WorktreeRecord>>>,
+    },
+    MoveMember {
+        id: WorktreeId,
+        group: Option<i64>,
+        before: Option<WorktreeId>,
+        reply: Sender<CoreResult<()>>,
+    },
+    UpdateComparison {
+        id: WorktreeId,
+        revision: PathRevision,
+        comparison: UpstreamComparison,
+        reply: Sender<CoreResult<()>>,
+    },
+    ToggleNested {
+        parent: WorktreeId,
+        collapsed: bool,
+        reply: Sender<CoreResult<()>>,
+    },
+    DetachNested {
+        parent: WorktreeId,
+        child: WorktreeId,
+        reply: Sender<CoreResult<()>>,
+    },
+    RemoveWithImpact {
+        target: RemovalTarget,
+        expected: Option<RemovalImpact>,
+        reply: Sender<CoreResult<RemovalImpact>>,
+    },
     SchemaVersion {
         reply: Sender<CoreResult<u32>>,
     },
@@ -90,6 +165,7 @@ enum RegistryOp {
     },
     UpdateSyncCache {
         id: WorktreeId,
+        revision: Option<PathRevision>,
         branch: Option<String>,
         upstream: Option<String>,
         counts: SyncCounts,
@@ -98,6 +174,7 @@ enum RegistryOp {
     },
     RecordFetch {
         id: WorktreeId,
+        revision: Option<PathRevision>,
         started_at: i64,
         finished_at: i64,
         succeeded: bool,
@@ -228,9 +305,9 @@ impl RegistryHandle {
         let handle = thread::Builder::new()
             .name("gitrust-registry".to_string())
             .spawn(move || match open_and_migrate_connection(&location) {
-                Ok(conn) => {
+                Ok(mut conn) => {
                     let _ = init_tx.send(Ok(()));
-                    actor_loop(&conn, &rx);
+                    actor_loop(&mut conn, &rx);
                 }
                 Err(err) => {
                     let _ = init_tx.send(Err(err));
@@ -261,6 +338,83 @@ impl RegistryHandle {
 
     pub fn schema_version(&self) -> CoreResult<u32> {
         self.call(|reply| RegistryOp::SchemaVersion { reply })
+    }
+
+    pub fn board(&self) -> CoreResult<RegistryBoard> {
+        self.call(|reply| RegistryOp::Board { reply })
+    }
+
+    pub fn update_comparison(
+        &self,
+        target: &crate::worktree::WorktreeTarget,
+        comparison: UpstreamComparison,
+    ) -> CoreResult<()> {
+        self.call(|reply| RegistryOp::UpdateComparison {
+            id: target.id,
+            revision: target.path_revision,
+            comparison,
+            reply,
+        })
+    }
+
+    pub fn register_batch(
+        &self,
+        entries: Vec<crate::repo_ops::DiscoveredRepo>,
+        group: Option<BatchGroup>,
+        parent: Option<WorktreeId>,
+    ) -> CoreResult<Vec<WorktreeRecord>> {
+        self.call(|reply| RegistryOp::RegisterBatch {
+            entries,
+            group,
+            parent,
+            reply,
+        })
+    }
+
+    pub fn move_member(
+        &self,
+        id: WorktreeId,
+        group: Option<i64>,
+        before: Option<WorktreeId>,
+    ) -> CoreResult<()> {
+        self.call(|reply| RegistryOp::MoveMember {
+            id,
+            group,
+            before,
+            reply,
+        })
+    }
+
+    pub fn set_nested_collapsed(&self, parent: WorktreeId, collapsed: bool) -> CoreResult<()> {
+        self.call(|reply| RegistryOp::ToggleNested {
+            parent,
+            collapsed,
+            reply,
+        })
+    }
+
+    pub fn detach_nested_repo(&self, parent: WorktreeId, child: WorktreeId) -> CoreResult<()> {
+        self.call(|reply| RegistryOp::DetachNested {
+            parent,
+            child,
+            reply,
+        })
+    }
+
+    pub fn preview_removal(&self, target: RemovalTarget) -> CoreResult<RemovalImpact> {
+        self.call(|reply| RegistryOp::RemoveWithImpact {
+            target,
+            expected: None,
+            reply,
+        })
+    }
+
+    pub fn apply_removal(&self, expected: RemovalImpact) -> CoreResult<RemovalImpact> {
+        self.call(|reply| RegistryOp::RemoveWithImpact {
+            target: expected.target,
+            expected: Some(expected),
+            reply,
+        })
     }
 
     pub fn register_worktree(
@@ -321,6 +475,7 @@ impl RegistryHandle {
     ) -> CoreResult<()> {
         self.call(|reply| RegistryOp::UpdateSyncCache {
             id,
+            revision: None,
             branch,
             upstream,
             counts,
@@ -339,6 +494,45 @@ impl RegistryHandle {
     ) -> CoreResult<()> {
         self.call(|reply| RegistryOp::RecordFetch {
             id,
+            revision: None,
+            started_at,
+            finished_at,
+            succeeded,
+            summary,
+            reply,
+        })
+    }
+
+    pub fn update_target_sync_cache(
+        &self,
+        target: &crate::worktree::WorktreeTarget,
+        branch: Option<String>,
+        upstream: Option<String>,
+        counts: SyncCounts,
+        captured_at_unix: i64,
+    ) -> CoreResult<()> {
+        self.call(|reply| RegistryOp::UpdateSyncCache {
+            id: target.id,
+            revision: Some(target.path_revision),
+            branch,
+            upstream,
+            counts,
+            captured_at_unix,
+            reply,
+        })
+    }
+
+    pub fn record_target_fetch(
+        &self,
+        target: &crate::worktree::WorktreeTarget,
+        started_at: i64,
+        finished_at: i64,
+        succeeded: bool,
+        summary: Option<String>,
+    ) -> CoreResult<()> {
+        self.call(|reply| RegistryOp::RecordFetch {
+            id: target.id,
+            revision: Some(target.path_revision),
             started_at,
             finished_at,
             succeeded,
@@ -462,7 +656,7 @@ impl RegistryHandle {
 }
 
 fn open_and_migrate_connection(location: &DbLocation) -> CoreResult<Connection> {
-    let conn = match location {
+    let mut conn = match location {
         DbLocation::File(path) => Connection::open(path)
             .map_err(|e| CoreError::persistence("opening sqlite database", e.to_string()))?,
         DbLocation::InMemory => Connection::open_in_memory()
@@ -471,45 +665,71 @@ fn open_and_migrate_connection(location: &DbLocation) -> CoreResult<Connection> 
 
     conn.execute_batch(
         "
+        PRAGMA busy_timeout = 5000;
         PRAGMA journal_mode = WAL;
         PRAGMA synchronous = NORMAL;
         PRAGMA foreign_keys = ON;
         PRAGMA temp_store = MEMORY;
-        PRAGMA busy_timeout = 5000;
         ",
     )
     .map_err(|e| CoreError::persistence("configuring sqlite pragmas", e.to_string()))?;
 
-    run_migrations(&conn)?;
+    run_migrations(&mut conn)?;
     Ok(conn)
 }
 
-fn run_migrations(conn: &Connection) -> CoreResult<()> {
-    let current: u32 = conn
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .map_err(|e| CoreError::persistence("reading user_version", e.to_string()))?;
+fn run_migrations(conn: &mut Connection) -> CoreResult<()> {
+    immediate(conn, |tx| {
+        let current: u32 = tx
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .map_err(|e| CoreError::persistence("reading user_version", e.to_string()))?;
 
-    if current > CURRENT_SCHEMA_VERSION {
-        return Err(CoreError::persistence(
-            "schema version check",
-            format!(
-                "database schema version {current} is newer than supported version {CURRENT_SCHEMA_VERSION}"
-            ),
-        ));
-    }
+        if current > CURRENT_SCHEMA_VERSION {
+            return Err(CoreError::persistence(
+                "schema version check",
+                format!(
+                    "database schema version {current} is newer than supported version {CURRENT_SCHEMA_VERSION}"
+                ),
+            ));
+        }
 
-    if current < 1 {
-        apply_migration_v1(conn)?;
-    }
-
-    Ok(())
+        if current < 1 {
+            apply_migration_v1(tx)?;
+        }
+        if current < 2 {
+            tx.execute_batch(
+            "CREATE UNIQUE INDEX idx_worktrees_revision ON worktrees (id, path_revision);
+             CREATE INDEX idx_group_memberships_worktree ON group_memberships (worktree_id);
+             CREATE INDEX idx_nested_repos_child ON nested_repos (child_worktree_id);
+             CREATE TABLE comparisons (
+                 worktree_id INTEGER NOT NULL, path_revision INTEGER NOT NULL,
+                 branch_ref TEXT NOT NULL, remote TEXT NOT NULL, merge_ref TEXT NOT NULL,
+                 tracking_ref TEXT NOT NULL, ahead INTEGER NOT NULL, behind INTEGER NOT NULL,
+                 captured_at INTEGER NOT NULL,
+                 PRIMARY KEY (worktree_id, path_revision, branch_ref, remote, merge_ref, tracking_ref),
+                 FOREIGN KEY (worktree_id, path_revision) REFERENCES worktrees (id, path_revision)
+                     ON DELETE CASCADE
+             ) STRICT;
+             CREATE TABLE dismissed_nested (
+                 parent_worktree_id INTEGER NOT NULL REFERENCES worktrees(id) ON DELETE CASCADE,
+                 relative_path_blob BLOB NOT NULL,
+                 PRIMARY KEY (parent_worktree_id, relative_path_blob)
+             ) STRICT;
+             CREATE TABLE nested_preferences (
+                 parent_worktree_id INTEGER PRIMARY KEY REFERENCES worktrees(id) ON DELETE CASCADE,
+                 collapsed INTEGER NOT NULL DEFAULT 0
+             ) STRICT;
+             CREATE TABLE board_preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;",
+        ).map_err(|e| CoreError::persistence("applying schema migration v2", e.to_string()))?;
+            record_migration(tx, 2)?;
+        }
+        Ok(())
+    })
 }
 
 fn apply_migration_v1(conn: &Connection) -> CoreResult<()> {
-    let now = unix_now();
     conn.execute_batch(
         "
-        BEGIN IMMEDIATE;
 
         CREATE TABLE IF NOT EXISTS schema_migrations (
             version INTEGER PRIMARY KEY,
@@ -570,27 +790,238 @@ fn apply_migration_v1(conn: &Connection) -> CoreResult<()> {
 
         CREATE INDEX IF NOT EXISTS idx_fetch_history_wt ON fetch_history (worktree_id, finished_at DESC);
 
-        COMMIT;
         ",
     )
     .map_err(|e| CoreError::persistence("applying schema migration v1", e.to_string()))?;
 
+    record_migration(conn, 1)
+}
+
+fn record_migration(conn: &Connection, version: u32) -> CoreResult<()> {
     conn.execute(
         "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-        params![1_i64, now],
+        params![version, unix_now()],
     )
-    .map_err(|e| CoreError::persistence("recording migration v1", e.to_string()))?;
+    .map_err(|e| CoreError::persistence("recording migration", e.to_string()))?;
 
-    conn.pragma_update(None, "user_version", 1_u32)
+    conn.pragma_update(None, "user_version", version)
         .map_err(|e| CoreError::persistence("updating user_version", e.to_string()))?;
 
     Ok(())
 }
 
+fn immediate<T>(
+    conn: &mut Connection,
+    operation: impl FnOnce(&Connection) -> CoreResult<T>,
+) -> CoreResult<T> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| CoreError::persistence("starting registry transaction", e.to_string()))?;
+    let result = operation(&tx)?;
+    tx.commit()
+        .map_err(|e| CoreError::persistence("committing registry transaction", e.to_string()))?;
+    Ok(result)
+}
+
 #[allow(clippy::too_many_lines)]
-fn actor_loop(conn: &Connection, rx: &Receiver<RegistryOp>) {
+fn actor_loop(conn: &mut Connection, rx: &Receiver<RegistryOp>) {
     while let Ok(op) = rx.recv() {
         match op {
+            RegistryOp::UpdateComparison {
+                id,
+                revision,
+                comparison,
+                reply,
+            } => {
+                let res = conn.execute(
+                    "INSERT INTO comparisons (worktree_id, path_revision, branch_ref, remote, merge_ref, tracking_ref, ahead, behind, captured_at)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE EXISTS (SELECT 1 FROM worktrees WHERE id = ?1 AND path_revision = ?2)
+                     ON CONFLICT(worktree_id, path_revision, branch_ref, remote, merge_ref, tracking_ref) DO UPDATE
+                       SET ahead = excluded.ahead, behind = excluded.behind, captured_at = excluded.captured_at
+                       WHERE comparisons.captured_at <= excluded.captured_at",
+                    params![id.0, revision.0, comparison.branch_ref, comparison.remote, comparison.merge_ref, comparison.tracking_ref,
+                        comparison.counts.ahead, comparison.counts.behind, comparison.captured_at],
+                ).map(|_| ()).map_err(|err| CoreError::persistence("saving upstream comparison", err.to_string()));
+                let _ = reply.send(res);
+            }
+            RegistryOp::RemoveWithImpact {
+                target,
+                expected,
+                reply,
+            } => {
+                let result = immediate(conn, |tx| {
+                    let actual = removal_impact(tx, target)?;
+                    let Some(expected) = expected else {
+                        return Ok(actual);
+                    };
+                    if expected != actual {
+                        return Err(CoreError::invalid_input(
+                            "the repository board changed; review the removal again",
+                        ));
+                    }
+                    for (id, _, _) in &actual.worktrees {
+                        handle_remove_worktree(tx, *id)?;
+                    }
+                    match target {
+                        RemovalTarget::Unregister(_) => {}
+                        RemovalTarget::ClearGroup(id) => {
+                            tx.execute(
+                                "DELETE FROM group_memberships WHERE group_id = ?1",
+                                params![id],
+                            )
+                            .map_err(|err| {
+                                CoreError::persistence("clearing group", err.to_string())
+                            })?;
+                        }
+                        RemovalTarget::DeleteGroupWithRepos(id) => handle_delete_group(tx, id)?,
+                    }
+                    Ok(actual)
+                });
+                let _ = reply.send(result);
+            }
+            RegistryOp::ToggleNested {
+                parent,
+                collapsed,
+                reply,
+            } => {
+                let result = conn.execute("INSERT INTO nested_preferences (parent_worktree_id, collapsed) VALUES (?1, ?2)
+                    ON CONFLICT(parent_worktree_id) DO UPDATE SET collapsed = excluded.collapsed", params![parent.0, collapsed])
+                    .map(|_| ()).map_err(|err| CoreError::persistence("saving nested preference", err.to_string()));
+                let _ = reply.send(result);
+            }
+            RegistryOp::DetachNested {
+                parent,
+                child,
+                reply,
+            } => {
+                let result = immediate(conn, |tx| {
+                    tx.execute("INSERT OR IGNORE INTO dismissed_nested (parent_worktree_id, relative_path_blob)
+                        SELECT parent_worktree_id, relative_path_blob FROM nested_repos WHERE parent_worktree_id = ?1 AND child_worktree_id = ?2", params![parent.0, child.0])
+                        .and_then(|_| tx.execute("DELETE FROM nested_repos WHERE parent_worktree_id = ?1 AND child_worktree_id = ?2", params![parent.0, child.0]))
+                        .map(|_| ()).map_err(|err| CoreError::persistence("detaching nested repository", err.to_string()))
+                });
+                let _ = reply.send(result);
+            }
+            RegistryOp::RegisterBatch {
+                entries,
+                group,
+                parent,
+                reply,
+            } => {
+                let result = immediate(conn, |tx| {
+                    if entries.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let group_id = match group {
+                        Some(BatchGroup::Existing(id)) => Some(id),
+                        Some(BatchGroup::Named(name)) => {
+                            let existing = tx
+                                .query_row(
+                                    "SELECT id FROM repo_groups WHERE name = ?1",
+                                    params![name],
+                                    |row| row.get(0),
+                                )
+                                .optional()
+                                .map_err(|err| {
+                                    CoreError::persistence(
+                                        "looking up import group",
+                                        err.to_string(),
+                                    )
+                                })?;
+                            Some(match existing {
+                                Some(id) => id,
+                                None => handle_create_group(tx, &name)?.id,
+                            })
+                        }
+                        None => None,
+                    };
+                    entries
+                        .into_iter()
+                        .map(|entry| {
+                            let record = handle_register_worktree(
+                                tx,
+                                &entry.root,
+                                Some(&entry.common_dir),
+                                &entry.display_name,
+                            )?;
+                            if let Some(group) = group_id {
+                                handle_add_worktree_to_group(tx, group, record.id)?;
+                            }
+                            if let Some(parent) = parent.filter(|parent| *parent != record.id) {
+                                handle_record_nested_repo(
+                                    tx,
+                                    parent,
+                                    record.id,
+                                    &entry.relative_path,
+                                )?;
+                            }
+                            Ok(record)
+                        })
+                        .collect()
+                });
+                let _ = reply.send(result);
+            }
+            RegistryOp::MoveMember {
+                id,
+                group,
+                before,
+                reply,
+            } => {
+                let result = immediate(conn, |tx| {
+                    tx.execute(
+                        "DELETE FROM group_memberships WHERE worktree_id = ?1",
+                        params![id.0],
+                    )
+                    .map_err(|err| {
+                        CoreError::persistence("moving group member", err.to_string())
+                    })?;
+                    if let Some(group) = group {
+                        let mut members = handle_list_group_worktrees(tx, group)?;
+                        let position = before
+                            .and_then(|before| members.iter().position(|id| *id == before))
+                            .unwrap_or(members.len());
+                        members.insert(position, id);
+                        handle_add_worktree_to_group(tx, group, id)?;
+                        handle_reorder_group_worktrees(tx, group, &members)?;
+                    } else {
+                        let mut ids = load_ungrouped_order(tx)?;
+                        for record in handle_list_worktrees(tx)? {
+                            if !ids.contains(&record.id) {
+                                ids.push(record.id);
+                            }
+                        }
+                        ids.retain(|&value| value != id);
+                        let index = before
+                            .and_then(|before| ids.iter().position(|&value| value == before))
+                            .unwrap_or(ids.len());
+                        ids.insert(index, id);
+                        let order = serde_json::to_string(&ids).map_err(|err| {
+                            CoreError::persistence("serializing board order", err.to_string())
+                        })?;
+                        tx.execute("INSERT INTO board_preferences (key, value) VALUES ('ungrouped_order', ?1)
+                            ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![order])
+                            .map_err(|err| CoreError::persistence("saving board order", err.to_string()))?;
+                    }
+                    Ok(())
+                });
+                let _ = reply.send(result);
+            }
+            RegistryOp::Board { reply } => {
+                let result = conn
+                    .transaction()
+                    .map_err(|e| CoreError::persistence("reading registry board", e.to_string()))
+                    .and_then(|tx| {
+                        Ok(RegistryBoard {
+                            worktrees: handle_list_worktrees(&tx)?,
+                            groups: handle_list_groups(&tx)?,
+                            memberships: handle_list_all_group_memberships(&tx)?,
+                            nested: handle_list_all_nested_repos(&tx)?,
+                            collapsed_nested: load_collapsed_nested(&tx)?,
+                            ungrouped_order: load_ungrouped_order(&tx)?,
+                        })
+                    });
+                let _ = reply.send(result);
+            }
             RegistryOp::SchemaVersion { reply } => {
                 let res = conn
                     .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -603,12 +1034,9 @@ fn actor_loop(conn: &Connection, rx: &Receiver<RegistryOp>) {
                 display_name,
                 reply,
             } => {
-                let _ = reply.send(handle_register_worktree(
-                    conn,
-                    &path,
-                    common_dir.as_deref(),
-                    &display_name,
-                ));
+                let _ = reply.send(immediate(conn, |tx| {
+                    handle_register_worktree(tx, &path, common_dir.as_deref(), &display_name)
+                }));
             }
             RegistryOp::ListWorktrees { reply } => {
                 let _ = reply.send(handle_list_worktrees(conn));
@@ -619,12 +1047,9 @@ fn actor_loop(conn: &Connection, rx: &Receiver<RegistryOp>) {
                 new_common_dir,
                 reply,
             } => {
-                let _ = reply.send(handle_repair_worktree_path(
-                    conn,
-                    id,
-                    &new_path,
-                    new_common_dir.as_deref(),
-                ));
+                let _ = reply.send(immediate(conn, |tx| {
+                    handle_repair_worktree_path(tx, id, &new_path, new_common_dir.as_deref())
+                }));
             }
             RegistryOp::MarkWorktreeMissing {
                 id,
@@ -638,6 +1063,7 @@ fn actor_loop(conn: &Connection, rx: &Receiver<RegistryOp>) {
             }
             RegistryOp::UpdateSyncCache {
                 id,
+                revision,
                 branch,
                 upstream,
                 counts,
@@ -647,6 +1073,7 @@ fn actor_loop(conn: &Connection, rx: &Receiver<RegistryOp>) {
                 let _ = reply.send(handle_update_sync_cache(
                     conn,
                     id,
+                    revision,
                     branch.as_deref(),
                     upstream.as_deref(),
                     counts,
@@ -655,20 +1082,24 @@ fn actor_loop(conn: &Connection, rx: &Receiver<RegistryOp>) {
             }
             RegistryOp::RecordFetch {
                 id,
+                revision,
                 started_at,
                 finished_at,
                 succeeded,
                 summary,
                 reply,
             } => {
-                let _ = reply.send(handle_record_fetch(
-                    conn,
-                    id,
-                    started_at,
-                    finished_at,
-                    succeeded,
-                    summary.as_deref(),
-                ));
+                let _ = reply.send(immediate(conn, |tx| {
+                    handle_record_fetch(
+                        tx,
+                        id,
+                        revision,
+                        started_at,
+                        finished_at,
+                        succeeded,
+                        summary.as_deref(),
+                    )
+                }));
             }
             RegistryOp::CreateGroup { name, reply } => {
                 let _ = reply.send(handle_create_group(conn, &name));
@@ -694,7 +1125,9 @@ fn actor_loop(conn: &Connection, rx: &Receiver<RegistryOp>) {
                 ordered_group_ids,
                 reply,
             } => {
-                let _ = reply.send(handle_reorder_groups(conn, &ordered_group_ids));
+                let _ = reply.send(immediate(conn, |tx| {
+                    handle_reorder_groups(tx, &ordered_group_ids)
+                }));
             }
             RegistryOp::ListGroups { reply } => {
                 let _ = reply.send(handle_list_groups(conn));
@@ -722,11 +1155,9 @@ fn actor_loop(conn: &Connection, rx: &Receiver<RegistryOp>) {
                 ordered_worktree_ids,
                 reply,
             } => {
-                let _ = reply.send(handle_reorder_group_worktrees(
-                    conn,
-                    group_id,
-                    &ordered_worktree_ids,
-                ));
+                let _ = reply.send(immediate(conn, |tx| {
+                    handle_reorder_group_worktrees(tx, group_id, &ordered_worktree_ids)
+                }));
             }
             RegistryOp::ListGroupWorktrees { group_id, reply } => {
                 let _ = reply.send(handle_list_group_worktrees(conn, group_id));
@@ -758,6 +1189,43 @@ fn actor_loop(conn: &Connection, rx: &Receiver<RegistryOp>) {
     }
 }
 
+fn removal_impact(conn: &Connection, target: RemovalTarget) -> CoreResult<RemovalImpact> {
+    let (root, group) = match target {
+        RemovalTarget::Unregister(id) => (Some(id.0), None),
+        RemovalTarget::ClearGroup(id) | RemovalTarget::DeleteGroupWithRepos(id) => (None, Some(id)),
+    };
+    let load = || -> rusqlite::Result<_> {
+        let mut statement = conn.prepare(
+            "WITH RECURSIVE removal(id) AS (
+                SELECT id FROM worktrees WHERE id = ?1
+                UNION
+                SELECT worktree_id FROM group_memberships AS member WHERE group_id = ?2
+                    AND NOT EXISTS (SELECT 1 FROM group_memberships AS other
+                        WHERE other.worktree_id = member.worktree_id AND other.group_id != ?2)
+                UNION
+                SELECT edge.child_worktree_id FROM nested_repos AS edge JOIN removal ON edge.parent_worktree_id = removal.id
+                    WHERE NOT EXISTS (SELECT 1 FROM group_memberships AS member
+                        WHERE member.worktree_id = edge.child_worktree_id AND (?2 IS NULL OR member.group_id != ?2))
+                    AND NOT EXISTS (SELECT 1 FROM nested_repos AS other
+                        WHERE other.child_worktree_id = edge.child_worktree_id AND other.parent_worktree_id != edge.parent_worktree_id)
+             )
+             SELECT worktrees.id, worktrees.path_revision, worktrees.display_name FROM worktrees JOIN removal USING(id) ORDER BY worktrees.id",
+        )?;
+        statement
+            .query_map(params![root, group], |row| {
+                Ok((
+                    WorktreeId(row.get(0)?),
+                    PathRevision(row.get(1)?),
+                    row.get(2)?,
+                ))
+            })?
+            .collect()
+    };
+    let worktrees = load()
+        .map_err(|err| CoreError::persistence("previewing registry removal", err.to_string()))?;
+    Ok(RemovalImpact { target, worktrees })
+}
+
 fn handle_mark_worktree_missing(
     conn: &Connection,
     id: WorktreeId,
@@ -780,6 +1248,7 @@ fn handle_remove_worktree(conn: &Connection, id: WorktreeId) -> CoreResult<()> {
 fn handle_update_sync_cache(
     conn: &Connection,
     id: WorktreeId,
+    revision: Option<PathRevision>,
     branch: Option<&str>,
     upstream: Option<&str>,
     counts: SyncCounts,
@@ -792,14 +1261,16 @@ fn handle_update_sync_cache(
              cached_ahead = ?3,
              cached_behind = ?4,
              cached_sync_at = ?5
-         WHERE id = ?6",
+         WHERE id = ?6 AND (?7 IS NULL OR path_revision = ?7)
+           AND (cached_sync_at IS NULL OR cached_sync_at <= ?5)",
         params![
             branch,
             upstream,
             i64::from(counts.ahead),
             i64::from(counts.behind),
             captured_at_unix,
-            id.0
+            id.0,
+            revision.map(|rev| rev.0)
         ],
     )
     .map(|_| ())
@@ -830,7 +1301,7 @@ fn handle_record_nested_repo(
     let now = unix_now();
     conn.execute(
         "INSERT INTO nested_repos (parent_worktree_id, child_worktree_id, relative_path_blob, discovered_at)
-         VALUES (?1, ?2, ?3, ?4)
+         SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM dismissed_nested WHERE parent_worktree_id = ?1 AND relative_path_blob = ?3)
          ON CONFLICT(parent_worktree_id, child_worktree_id)
          DO UPDATE SET relative_path_blob = excluded.relative_path_blob, discovered_at = excluded.discovered_at",
         params![parent_id.0, child_id.0, rel_blob, now],
@@ -891,13 +1362,24 @@ fn handle_repair_worktree_path(
 ) -> CoreResult<WorktreeRecord> {
     let path_blob = encode_os_path(new_path);
     let common_blob = new_common_dir.map(encode_os_path);
+    conn.execute(
+        "DELETE FROM comparisons WHERE worktree_id = ?1",
+        params![id.0],
+    )
+    .map_err(|e| CoreError::persistence("clearing stale worktree comparisons", e.to_string()))?;
 
     let updated = conn
         .execute(
             "UPDATE worktrees
              SET path_blob = ?1,
-                 common_dir_blob = COALESCE(?2, common_dir_blob),
-                 path_revision = path_revision + 1,
+                  common_dir_blob = ?2,
+                  path_revision = path_revision + 1,
+                  last_fetch_at = NULL,
+                  cached_branch = NULL,
+                  cached_upstream = NULL,
+                  cached_ahead = 0,
+                  cached_behind = 0,
+                  cached_sync_at = NULL,
                  is_missing = 0
              WHERE id = ?3",
             params![path_blob, common_blob, id.0],
@@ -917,11 +1399,27 @@ fn handle_repair_worktree_path(
 fn handle_record_fetch(
     conn: &Connection,
     id: WorktreeId,
+    revision: Option<PathRevision>,
     started_at: i64,
     finished_at: i64,
     succeeded: bool,
     summary: Option<&str>,
 ) -> CoreResult<()> {
+    if let Some(revision) = revision {
+        let current: Option<u64> = conn
+            .query_row(
+                "SELECT path_revision FROM worktrees WHERE id = ?1",
+                params![id.0],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|err| {
+                CoreError::persistence("checking fetch path revision", err.to_string())
+            })?;
+        if current != Some(revision.0) {
+            return Ok(());
+        }
+    }
     conn.execute(
         "INSERT INTO fetch_history (worktree_id, started_at, finished_at, succeeded, summary)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -931,7 +1429,7 @@ fn handle_record_fetch(
 
     if succeeded {
         conn.execute(
-            "UPDATE worktrees SET last_fetch_at = ?1 WHERE id = ?2",
+            "UPDATE worktrees SET last_fetch_at = ?1 WHERE id = ?2 AND (last_fetch_at IS NULL OR last_fetch_at <= ?1)",
             params![finished_at, id.0],
         )
         .map_err(|e| CoreError::persistence("updating last_fetch_at", e.to_string()))?;
@@ -990,8 +1488,8 @@ fn map_worktree_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WorktreeRecord>
     let cached_behind: i64 = row.get(12)?;
     let cached_sync_at: Option<i64> = row.get(13)?;
 
-    let path = decode_os_path(&path_blob).unwrap_or_default();
-    let common_dir = common_blob.and_then(|b| decode_os_path(&b));
+    let path = decode_path_column(&path_blob, 1)?;
+    let common_dir = common_blob.map(|b| decode_path_column(&b, 2)).transpose()?;
 
     Ok(WorktreeRecord {
         id: WorktreeId(id),
@@ -1114,7 +1612,7 @@ fn handle_list_nested_repos(
             Ok(NestedRepoRecord {
                 parent_worktree_id: WorktreeId(parent),
                 child_worktree_id: WorktreeId(child),
-                relative_path: decode_os_path(&rel_blob).unwrap_or_default(),
+                relative_path: decode_path_column(&rel_blob, 2)?,
                 discovered_at,
             })
         })
@@ -1234,7 +1732,7 @@ fn handle_list_all_nested_repos(conn: &Connection) -> CoreResult<Vec<NestedRepoR
             Ok(NestedRepoRecord {
                 parent_worktree_id: WorktreeId(parent),
                 child_worktree_id: WorktreeId(child),
-                relative_path: decode_os_path(&rel_blob).unwrap_or_default(),
+                relative_path: decode_path_column(&rel_blob, 2)?,
                 discovered_at,
             })
         })
@@ -1304,6 +1802,51 @@ pub fn decode_os_path(blob: &[u8]) -> Option<PathBuf> {
     }
 }
 
+fn load_collapsed_nested(conn: &Connection) -> CoreResult<Vec<WorktreeId>> {
+    let load = || -> rusqlite::Result<_> {
+        let mut query =
+            conn.prepare("SELECT parent_worktree_id FROM nested_preferences WHERE collapsed != 0")?;
+        query
+            .query_map([], |row| Ok(WorktreeId(row.get(0)?)))?
+            .collect()
+    };
+    load().map_err(|err| CoreError::persistence("reading nested preferences", err.to_string()))
+}
+
+fn load_ungrouped_order(conn: &Connection) -> CoreResult<Vec<WorktreeId>> {
+    let order: Option<String> = conn
+        .query_row(
+            "SELECT value FROM board_preferences WHERE key = 'ungrouped_order'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|err| CoreError::persistence("reading board order", err.to_string()))?;
+    order.map_or_else(
+        || Ok(Vec::new()),
+        |value| {
+            serde_json::from_str(&value)
+                .map_err(|err| CoreError::persistence("decoding board order", err.to_string()))
+        },
+    )
+}
+
+fn decode_path_column(blob: &[u8], column: usize) -> rusqlite::Result<PathBuf> {
+    decode_os_path(blob)
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| {
+            rusqlite::Error::FromSqlConversionFailure(
+                column,
+                rusqlite::types::Type::Blob,
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid registry path encoding",
+                )
+                .into(),
+            )
+        })
+}
+
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1313,6 +1856,50 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v1_rows_survive_migration_and_old_background_results_are_ignored() {
+        let mut db = Connection::open_in_memory().unwrap();
+        apply_migration_v1(&db).unwrap();
+        let entry = handle_register_worktree(&db, Path::new("old-repo"), None, "repo").unwrap();
+        run_migrations(&mut db).unwrap();
+        run_migrations(&mut db).unwrap();
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
+                .unwrap(),
+            2
+        );
+        assert_eq!(load_worktree_by_id(&db, entry.id).unwrap(), entry);
+
+        let registry = RegistryHandle::open_in_memory().unwrap();
+        let entry = registry
+            .register_worktree("old-repo", None, "repo")
+            .unwrap();
+        let target =
+            crate::worktree::WorktreeTarget::new(entry.id, &entry.path, entry.path_revision, None);
+        registry
+            .repair_worktree_path(entry.id, "new-repo", None)
+            .unwrap();
+        registry
+            .update_target_sync_cache(
+                &target,
+                Some("old".into()),
+                None,
+                SyncCounts {
+                    ahead: 3,
+                    behind: 2,
+                },
+                10,
+            )
+            .unwrap();
+        registry
+            .record_target_fetch(&target, 1, 10, true, None)
+            .unwrap();
+        let board = registry.board().unwrap();
+        assert_eq!(board.worktrees[0].path, Path::new("new-repo"));
+        assert_eq!(board.worktrees[0].cached_counts, SyncCounts::default());
+        assert!(board.worktrees[0].last_fetch_at.is_none());
+    }
 
     #[test]
     fn registry_crud_groups_nested_and_path_repair() {

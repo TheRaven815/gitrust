@@ -4,6 +4,8 @@
 //! - Command Palette, Repo/Branch Quick-Switch Popovers, Context Menu & Confirmation Dialogs
 //!   (`overlays`)
 
+#[cfg(feature = "gui")]
+pub(crate) mod markdown_preview;
 pub mod overlays;
 pub mod status_bar;
 pub mod ui_icons;

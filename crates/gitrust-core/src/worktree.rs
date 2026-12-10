@@ -155,6 +155,9 @@ pub struct ResolvedGitDirs {
 /// file with `gitdir: ...` and `<git_dir>/commondir`).
 pub fn resolve_git_dirs_fast(start_path: &Path) -> CoreResult<ResolvedGitDirs> {
     let clean_start = strip_verbatim_prefix(start_path);
+    if crate::wsl::for_repo(&clean_start).is_some() {
+        return resolve_git_dirs_via_git(&clean_start);
+    }
     if !clean_start.exists() {
         return Err(CoreError::PathNotFound { path: clean_start });
     }
@@ -215,7 +218,8 @@ pub fn resolve_git_dirs_fast(start_path: &Path) -> CoreResult<ResolvedGitDirs> {
 /// non-standard layouts or verification during repo import.
 pub fn resolve_git_dirs_via_git(path: &Path) -> CoreResult<ResolvedGitDirs> {
     let clean = strip_verbatim_prefix(path);
-    if !clean.exists() {
+    let wsl = crate::wsl::for_repo(&clean);
+    if wsl.is_none() && !clean.exists() {
         return Err(CoreError::PathNotFound { path: clean });
     }
 
@@ -239,18 +243,20 @@ pub fn resolve_git_dirs_via_git(path: &Path) -> CoreResult<ResolvedGitDirs> {
             other => other,
         })?;
 
-    let lines: Vec<&str> = out
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
+    let lines: Vec<&str> = out.lines().collect();
     if lines.len() < 3 {
         return Err(CoreError::NotAGitRepository { path: clean });
     }
 
-    let worktree_root = canonicalize_clean(Path::new(lines[0]));
-    let git_dir = canonicalize_clean(Path::new(lines[1]));
-    let common_dir = canonicalize_clean(Path::new(lines[2]));
+    let convert = |path| {
+        wsl.as_ref().map_or_else(
+            || canonicalize_clean(Path::new(path)),
+            |wsl| wsl.repository_path(path),
+        )
+    };
+    let worktree_root = convert(lines[0]);
+    let git_dir = convert(lines[1]);
+    let common_dir = convert(lines[2]);
     let is_linked_worktree = git_dir != common_dir;
 
     Ok(ResolvedGitDirs {
@@ -264,7 +270,62 @@ pub fn resolve_git_dirs_via_git(path: &Path) -> CoreResult<ResolvedGitDirs> {
 /// Resolves Git directories using the zero-subprocess fast path first, falling back to `git`
 /// if needed.
 pub fn resolve_git_dirs(path: &Path) -> CoreResult<ResolvedGitDirs> {
+    if crate::wsl::for_repo(path).is_some() {
+        return resolve_git_dirs_via_git(path);
+    }
     resolve_git_dirs_fast(path).or_else(|_| resolve_git_dirs_via_git(path))
+}
+
+/// Counts registered linked-worktree metadata without spawning Git or following WSL paths.
+pub fn count_linked_worktrees_fast(dirs: &ResolvedGitDirs) -> Option<usize> {
+    if crate::wsl::for_repo(&dirs.worktree_root).is_some() {
+        return None;
+    }
+    match std::fs::read_dir(dirs.common_dir.join("worktrees")) {
+        Ok(entries) => Some(
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .count(),
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(0),
+        Err(_) => None,
+    }
+}
+
+/// Reads a direct loose ref; packed refs, symbolic tracking refs and reftable fall back to Git.
+pub(crate) fn read_loose_oid(dirs: &ResolvedGitDirs, name: &str) -> Option<String> {
+    use std::io::Read;
+    if crate::wsl::is_wsl_repository_path(&dirs.worktree_root)
+        || dirs.common_dir.join("reftable").is_dir()
+    {
+        return None;
+    }
+    let path = if name == "HEAD" {
+        dirs.git_dir.join(name)
+    } else {
+        if !name.starts_with("refs/")
+            || name.contains(['\\', ':', '\0'])
+            || name.split('/').any(|part| matches!(part, "" | "." | ".."))
+        {
+            return None;
+        }
+        dirs.common_dir.join(name)
+    };
+    let mut output = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(160)
+        .read_to_string(&mut output)
+        .ok()?;
+    let value = output.trim();
+    if name == "HEAD"
+        && let Some(reference) = value.strip_prefix("ref: ")
+    {
+        return read_loose_oid(dirs, reference);
+    }
+    (matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| value.to_owned())
 }
 
 fn parse_gitdir_file(dot_git_file: &Path, worktree_root: &Path) -> CoreResult<PathBuf> {

@@ -26,6 +26,7 @@ struct EditSnapshot {
 /// Complete state of a single-line or multi-line text field.
 #[derive(Debug, Clone)]
 pub struct TextBuffer {
+    undo_byte_limit: usize,
     text: String,
     /// Selected byte range (`start <= end`, always on UTF-8 char boundaries).
     selection: Range<usize>,
@@ -45,6 +46,7 @@ impl TextBuffer {
     /// Creates an empty text buffer in single-line or multi-line mode.
     pub fn new(multiline: bool) -> Self {
         Self {
+            undo_byte_limit: MAX_UNDO_BYTES,
             text: String::new(),
             selection: 0..0,
             cursor_at_start: false,
@@ -58,6 +60,11 @@ impl TextBuffer {
         }
     }
 
+    #[cfg(feature = "gui")]
+    pub(crate) fn set_code_undo_budget(&mut self) {
+        self.undo_byte_limit = 24 * 1024 * 1024;
+    }
+
     /// Creates a buffer initialized with `initial` text and caret at the end.
     pub fn with_text(initial: impl Into<String>, multiline: bool) -> Self {
         let mut text = initial.into();
@@ -66,6 +73,7 @@ impl TextBuffer {
         }
         let end = text.len();
         Self {
+            undo_byte_limit: MAX_UNDO_BYTES,
             text,
             selection: end..end,
             cursor_at_start: false,
@@ -496,7 +504,7 @@ impl TextBuffer {
 
     fn trim_undo_stack(&mut self) {
         while self.undo_stack.len() > MAX_UNDO_HISTORY
-            || (self.undo_stack.len() > 1 && self.undo_bytes > MAX_UNDO_BYTES)
+            || (self.undo_stack.len() > 1 && self.undo_bytes > self.undo_byte_limit)
         {
             let removed = self.undo_stack.remove(0);
             self.undo_bytes = self.undo_bytes.saturating_sub(removed.text.len());

@@ -162,25 +162,33 @@ impl CockpitWorkspace {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .cursor_pointer()
-                    .on_hover(move |hovered, _, cx| {
-                        let hint = hovered.then(|| strings.worktree_exit_hint.to_string());
-                        status_bar_wt.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.exit_linked_worktree(cx);
-                        }),
-                    )
                     .child(
                         div()
+                            .id("top-worktree-open")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rail_tab = crate::workspace::model::ActivityRailTab::Git;
+                                this.sidebar_tab = crate::workspace::model::SidebarTab::Worktrees;
+                                this.layout.sidebar_visible = true;
+                                cx.notify();
+                            }))
                             .text_size(px(11.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.primary.gpui())
                             .child(format!("WT · {wt_name}")),
                     )
-                    .child(render_ui_icon(UiIcon::Close, 9.0, palette.muted.gpui())),
+                    .child(
+                        div()
+                            .id("top-worktree-exit")
+                            .cursor_pointer()
+                            .px(px(2.0))
+                            .on_hover(move |hovered, _, cx| {
+                                let hint = hovered.then(|| strings.worktree_exit_hint.to_string());
+                                status_bar_wt.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.exit_linked_worktree(cx)))
+                            .child(render_ui_icon(UiIcon::Close, 9.0, palette.muted.gpui())),
+                    ),
             );
         }
 

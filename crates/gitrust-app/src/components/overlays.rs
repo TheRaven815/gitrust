@@ -19,6 +19,32 @@ use crate::workspace::model::CenterTab;
 /// Semantic identifier of an executable command in the Command Palette or Context Menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CommandId {
+    DetachNestedRepo {
+        parent: WorktreeId,
+        child: WorktreeId,
+    },
+    PreviewRegistryRemoval(gitrust_core::registry::RemovalTarget),
+    ApplyRegistryRemoval(gitrust_core::registry::RemovalImpact),
+    WorktreePathAction {
+        path: String,
+        action: u8,
+    },
+    RepoBoardPathAction {
+        index: usize,
+        action: u8,
+    },
+    RevertProjectHunk(usize),
+    PreviewProjectHunk(usize),
+    CopyProjectLocation(String),
+    OpenProjectEntryDialog {
+        path: String,
+        action: gitrust_core::project_files::ProjectEntryAction,
+    },
+    ApplyProjectEntry {
+        path: String,
+        action: gitrust_core::project_files::ProjectEntryAction,
+    },
+    SubmitProjectEntry,
     OpenCommandPalette,
     OpenRepoPicker,
     OpenBranchPicker,
@@ -398,6 +424,8 @@ pub struct ActiveDeviceFlow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingDirtyAction {
     OpenFile(String),
+    CloseFile(String),
+    OpenRevision { commit_sha: String, path: String },
     SwitchRepo(usize),
     SwitchWorktree { name: String, path: String },
     ReturnToMainWorktree,
@@ -407,6 +435,22 @@ pub enum PendingDirtyAction {
 /// Unified overlay slot: at most one modal/popover is active at a time (`Esc` dismisses).
 #[derive(Debug, Clone)]
 pub enum ActiveOverlay {
+    RemoveWorktreeDialog {
+        path: String,
+        branch: String,
+        dirty_count: usize,
+        force: bool,
+        delete_branch: bool,
+    },
+    ContainerImportDialog {
+        containers: Vec<(String, gitrust_core::NestedScanReport)>,
+        selected: Vec<bool>,
+        target_group: Option<i64>,
+    },
+    ProjectEntryDialog {
+        path: String,
+        action: gitrust_core::project_files::ProjectEntryAction,
+    },
     QuickPicker {
         kind: QuickPickerKind,
         query: String,

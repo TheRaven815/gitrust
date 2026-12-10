@@ -2,13 +2,13 @@
 //! / `Rebase --autostash`), and Smart Push planning & execution with fork `pushRemote` detection
 //! and OID-locked `--force-with-lease`.
 
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::{CancellationToken, GitCommand, GitProgress};
 use crate::runtime::repo_write_lock;
 use crate::status::read_working_tree_status;
-use crate::worktree::resolve_git_dirs;
+use crate::worktree::{ResolvedGitDirs, resolve_git_dirs};
 
 /// Local or remote branch reference metadata.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +22,45 @@ pub struct BranchRef {
     pub ahead: u32,
     pub behind: u32,
     pub tip_oid: String,
+}
+
+pub fn read_upstream_comparison(
+    repo: &Path,
+    branch: &str,
+    counts: crate::worktree::SyncCounts,
+    captured_at: i64,
+) -> CoreResult<Option<crate::registry::UpstreamComparison>> {
+    let branch_ref = format!("refs/heads/{branch}");
+    let config = GitCommand::in_repo(repo)
+        .read_only()
+        .args([
+            "for-each-ref",
+            "--format=%(refname)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)",
+            "--",
+            &branch_ref,
+        ])
+        .run_stdout_string()?;
+    for line in config.lines() {
+        let cols: Vec<_> = line.split('\0').collect();
+        let [local, remote, merge_ref, tracking] = cols.as_slice() else {
+            continue;
+        };
+        if *local == branch_ref
+            && !remote.is_empty()
+            && !merge_ref.is_empty()
+            && !tracking.is_empty()
+        {
+            return Ok(Some(crate::registry::UpstreamComparison {
+                branch_ref,
+                remote: (*remote).into(),
+                merge_ref: (*merge_ref).into(),
+                tracking_ref: (*tracking).into(),
+                counts,
+                captured_at,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Lightweight or annotated tag metadata.
@@ -69,6 +108,8 @@ pub struct FetchSummary {
     pub updated_tags: usize,
     pub pruned_tags: usize,
     pub changed_refs: Vec<String>,
+    pub warnings: Vec<String>,
+    pub remotes_attempted: usize,
 }
 
 /// Pull reconciliation strategy offered in the Pull Strategy Dialog.
@@ -109,6 +150,8 @@ pub struct PushPlan {
     pub push_remote_differs_from_pull: bool,
     /// Exact local `HEAD` commit OID captured when the plan was prepared (for stale-preview checks).
     pub expected_head_oid: Option<String>,
+    pub push_tip_oid: String,
+    pub tracking_ref: String,
     pub expected_remote_oid: Option<String>,
     pub outgoing_commits: Vec<PushCommitPreview>,
     pub is_new_remote_branch: bool,
@@ -151,7 +194,12 @@ pub fn list_branches_and_tags(repo_root: &Path) -> CoreResult<RefsSnapshot> {
             .next()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .map(|path| {
+                crate::wsl::for_repo(&dirs.worktree_root).map_or_else(
+                    || path.to_owned(),
+                    |wsl| wsl.repository_path(path).to_string_lossy().into_owned(),
+                )
+            });
 
         // Skip symbolic refs (such as `refs/remotes/origin/HEAD`).
         if full_ref.is_empty() || !symref.is_empty() {
@@ -754,26 +802,113 @@ pub fn fetch_remote<F>(
     on_progress: F,
 ) -> CoreResult<FetchSummary>
 where
-    F: Fn(GitProgress) + Send + 'static,
+    F: Fn(GitProgress) + Send + Sync + 'static,
 {
     let dirs = resolve_git_dirs(repo_root)?;
-    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fetch_locked(&dirs, remote, false, cancel, on_progress)
+}
+
+pub(crate) fn auto_fetch(dirs: &ResolvedGitDirs) -> Option<CoreResult<FetchSummary>> {
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = match lock.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(fetch_locked(dirs, None, true, None, |_| {}))
+}
+
+fn fetch_locked<F>(
+    dirs: &ResolvedGitDirs,
+    remote: Option<&str>,
+    quiet: bool,
+    cancel: Option<&CancellationToken>,
+    on_progress: F,
+) -> CoreResult<FetchSummary>
+where
+    F: Fn(GitProgress) + Send + Sync + 'static,
+{
+    let command = GitCommand::in_repo(&dirs.worktree_root)
         .anchored_git_dir(&dirs.git_dir)
         .network_timeouts()
-        .args(["fetch", "--prune", "--porcelain", "--progress"]);
-    if let Some(r) = remote.map(str::trim).filter(|s| !s.is_empty()) {
-        if r.starts_with('-') {
+        .args(["fetch", "--atomic", "--prune"]);
+    let command = if quiet {
+        command.args([
+            "--no-write-fetch-head",
+            "--no-recurse-submodules",
+            "--no-auto-maintenance",
+            "--no-write-commit-graph",
+        ])
+    } else {
+        command.arg("--progress")
+    };
+    let remotes = if let Some(remote) = remote.map(str::trim).filter(|r| !r.is_empty()) {
+        vec![remote.to_owned()]
+    } else {
+        let list = GitCommand::in_repo(&dirs.worktree_root)
+            .anchored_git_dir(&dirs.git_dir)
+            .read_only()
+            .arg("remote")
+            .run_stdout_string()?;
+        list.lines()
+            .filter(|remote| !remote.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let on_progress = Arc::new(on_progress);
+    let mut summary = FetchSummary::default();
+    let mut failures = Vec::new();
+    let mut successes = 0;
+    let multiple = remotes.len() > 1;
+    for (index, remote) in remotes.into_iter().enumerate() {
+        summary.remotes_attempted += 1;
+        if remote.starts_with('-') {
             return Err(CoreError::invalid_input(
                 "remote name cannot start with '-'",
             ));
         }
-        cmd = cmd.args(["--", r]);
-    } else {
-        cmd = cmd.arg("--all");
+        let mut command = command.clone();
+        if !quiet && multiple && index != 0 {
+            command = command.arg("--append");
+        }
+        let cb = on_progress.clone();
+        let git = command.clone().args(["--porcelain", "--", &remote]);
+        let result = git.run_with_progress(cancel, move |update| cb(update)).or_else(|err| {
+            // `--porcelain` was introduced after the minimum supported Git version.
+            if matches!(&err, CoreError::GitCommandFailed { stderr, .. } if stderr.contains("unknown option `porcelain'")) {
+                let cb = on_progress.clone();
+                return command.args(["--", &remote]).run_with_progress(cancel, move |update| cb(update));
+            }
+            Err(err)
+        });
+        match result {
+            Ok(output) => {
+                successes += 1;
+                let delta = parse_fetch_porcelain(&output.stdout_lossy());
+                summary.new_branches += delta.new_branches;
+                summary.updated_branches += delta.updated_branches;
+                summary.pruned_branches += delta.pruned_branches;
+                summary.new_tags += delta.new_tags;
+                summary.updated_tags += delta.updated_tags;
+                summary.pruned_tags += delta.pruned_tags;
+                summary.changed_refs.extend(delta.changed_refs);
+            }
+            Err(err @ CoreError::Cancelled { .. }) => return Err(err),
+            Err(err) => failures.push((remote, err)),
+        }
     }
-
-    let out = cmd.run_with_progress(cancel, on_progress)?;
-    Ok(parse_fetch_porcelain(&out.stdout_lossy()))
+    if successes == 0 && !failures.is_empty() {
+        return Err(failures.remove(0).1);
+    }
+    summary.warnings = failures
+        .into_iter()
+        .map(|(remote, err)| format!("{remote}: {err}"))
+        .collect();
+    Ok(summary)
 }
 
 /// Parses stdout emitted by `git fetch --prune --porcelain`.
@@ -841,7 +976,25 @@ where
     let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
         .anchored_git_dir(&dirs.git_dir)
         .network_timeouts()
-        .args(["pull", "--progress"]);
+        .args(["-c", "submodule.recurse=false"]);
+    if crate::conflicts::detect_in_progress_op(&dirs.worktree_root)?.is_some() {
+        return Err(CoreError::invalid_input(
+            "finish the current Git operation before pulling",
+        ));
+    }
+    if let Ok(branch) = cmd
+        .clone()
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .run_stdout_string()
+    {
+        cmd = cmd
+            .arg("-c")
+            .arg(format!("branch.{}.mergeoptions=", branch.trim()));
+    }
+    if strategy == PullStrategy::FastForwardOnly {
+        return pull_fast_forward(&cmd, cancel, on_progress);
+    }
+    cmd = cmd.args(["pull", "--progress", "--no-recurse-submodules"]);
     cmd = match strategy {
         PullStrategy::FastForwardOnly => cmd.arg("--ff-only"),
         PullStrategy::Merge => cmd.arg("--no-rebase"),
@@ -878,6 +1031,151 @@ where
     }
 }
 
+fn pull_fast_forward<F>(
+    git: &GitCommand,
+    cancel: Option<&CancellationToken>,
+    on_progress: F,
+) -> CoreResult<PullOutcome>
+where
+    F: Fn(GitProgress) + Send + 'static,
+{
+    let old = rev_parse_commit(git, "HEAD")?;
+    let branch = git
+        .clone()
+        .args(["symbolic-ref", "HEAD"])
+        .run_stdout_string()?;
+    git.clone()
+        .args(["fetch", "--atomic", "--progress", "--no-recurse-submodules"])
+        .run_with_progress(cancel, on_progress)?;
+    let incoming = rev_parse_commit(git, "@{upstream}")?;
+    if git
+        .clone()
+        .args(["merge-base", "--is-ancestor", &incoming, &old])
+        .output()?
+        .success()
+    {
+        return Ok(PullOutcome::UpToDate);
+    }
+    git.clone()
+        .args(["merge-base", "--is-ancestor", &old, &incoming])
+        .run_checked()?;
+    let before = local_change_fingerprints(git, &old)?;
+    let still_on_original_head = || -> CoreResult<bool> {
+        Ok(rev_parse_commit(git, "HEAD")? == old
+            && git
+                .clone()
+                .args(["symbolic-ref", "HEAD"])
+                .run_stdout_string()?
+                == branch)
+    };
+    if !still_on_original_head()? || cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(CoreError::invalid_input(
+            "pull stopped before merging because HEAD changed or the operation was cancelled",
+        ));
+    }
+    let result = git
+        .clone()
+        .args([
+            "merge",
+            "--ff-only",
+            "--no-autostash",
+            "--no-overwrite-ignore",
+            "--",
+            &incoming,
+        ])
+        .run_checked();
+    match result {
+        Ok(out) => Ok(PullOutcome::Updated {
+            summary: out.stdout_lossy().trim().to_string(),
+        }),
+        Err(original) => {
+            let recovery = (|| {
+                if !still_on_original_head()? || local_change_fingerprints(git, &old)? == before {
+                    return Ok(());
+                }
+                // An unsuccessful ref transaction can leave the index and files at the new tip.
+                // Only reverse the checkout when it contains exactly the user's original edits.
+                if local_change_fingerprints(git, &incoming)? != before
+                    || !still_on_original_head()?
+                {
+                    return Err(CoreError::invalid_input(
+                        "local changes do not match a completed fast-forward checkout",
+                    ));
+                }
+                git.clone()
+                    .args(["read-tree", "-m", "-u", &incoming, &old])
+                    .run_checked()?;
+                if !still_on_original_head()? || local_change_fingerprints(git, &old)? != before {
+                    return Err(CoreError::invalid_input(
+                        "the original local state could not be verified after recovery",
+                    ));
+                }
+                Ok(())
+            })();
+            match recovery {
+                Ok(()) => Err(original),
+                Err(err) => Err(CoreError::invalid_input(format!(
+                    "{original}; could not safely restore the checkout from {incoming} to {old}: {err}"
+                ))),
+            }
+        }
+    }
+}
+
+fn local_change_fingerprints(git: &GitCommand, base: &str) -> CoreResult<[(u64, u64); 2]> {
+    let diff = git.clone().read_only().args([
+        "diff",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "--ignore-submodules=none",
+    ]);
+    let staged = diff
+        .clone()
+        .args(["--cached", "--raw", "--no-abbrev", "-z", base, "--"])
+        .run_stdout_capped(0)?;
+    let unstaged = diff
+        .args(["--binary", "--full-index", base, "--"])
+        .run_stdout_capped(0)?;
+    Ok([
+        (staged.stdout_fingerprint, staged.stdout_total_bytes),
+        (unstaged.stdout_fingerprint, unstaged.stdout_total_bytes),
+    ])
+}
+
+fn rev_parse_commit(git: &GitCommand, revision: &str) -> CoreResult<String> {
+    Ok(git
+        .clone()
+        .read_only()
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{revision}^{{commit}}"),
+        ])
+        .run_stdout_string()?
+        .trim()
+        .to_string())
+}
+
+fn checked_push_tip(git: &GitCommand, revision: Option<&str>, head: &str) -> CoreResult<String> {
+    let Some(revision) = revision.filter(|value| !value.trim().is_empty()) else {
+        return Ok(head.to_owned());
+    };
+    let oid = rev_parse_commit(git, revision.trim())?;
+    if !git
+        .clone()
+        .args(["merge-base", "--is-ancestor", &oid, head])
+        .output()?
+        .success()
+    {
+        return Err(CoreError::invalid_input(
+            "push target must be an ancestor of the active branch",
+        ));
+    }
+    Ok(oid)
+}
+
 /// Inspects Git config (`branch.<name>.pushRemote`, `remote.pushDefault`, `branch.<name>.remote`),
 /// pull upstream, outgoing commits, and remote tracking OID to build a Smart Push Confirmation plan.
 #[allow(clippy::too_many_lines)]
@@ -893,60 +1191,48 @@ pub fn prepare_push_plan(repo_root: &Path, up_to_commit: Option<&str>) -> CoreRe
     // 2. remote.pushDefault
     // 3. branch.<name>.remote
     // 4. first configured remote (preferring `origin`)
-    let push_remote = git_config_get(
-        &dirs.worktree_root,
-        &format!("branch.{local_branch}.pushRemote"),
-    )
-    .or_else(|| git_config_get(&dirs.worktree_root, "remote.pushDefault"))
-    .or_else(|| {
-        git_config_get(
-            &dirs.worktree_root,
-            &format!("branch.{local_branch}.remote"),
-        )
-    })
-    .or_else(|| first_configured_remote(&dirs.worktree_root))
-    .ok_or_else(|| CoreError::invalid_input("no Git remote is configured for this repository"))?;
+    let push_remote = configured_push_remote(&dirs.worktree_root, &local_branch)?;
 
     let pull_upstream = status.upstream.clone();
-    let pull_remote = pull_upstream
-        .as_deref()
-        .and_then(|u| u.split_once('/').map(|(r, _)| r.to_string()));
+    let pull_remote = git_config_get(
+        &dirs.worktree_root,
+        &format!("branch.{local_branch}.remote"),
+    );
     let push_remote_differs_from_pull = pull_remote
         .as_deref()
         .is_some_and(|pr| pr != push_remote.as_str());
 
-    // Target branch name on push_remote
-    let target_branch = if !push_remote_differs_from_pull
-        && let Some(merge_ref) =
-            git_config_get(&dirs.worktree_root, &format!("branch.{local_branch}.merge"))
-    {
-        merge_ref
-            .strip_prefix("refs/heads/")
-            .unwrap_or(&merge_ref)
-            .to_string()
-    } else {
-        local_branch.clone()
-    };
+    let target_branch = smart_push_target(
+        &dirs.worktree_root,
+        &local_branch,
+        &push_remote,
+        push_remote_differs_from_pull,
+    )?;
+    let git = GitCommand::in_repo(&dirs.worktree_root).anchored_git_dir(&dirs.git_dir);
+    GitCommand::in_repo(&dirs.worktree_root)
+        .args(["check-ref-format", &format!("refs/heads/{target_branch}")])
+        .run_checked()?;
+    let tracking_ref = local_tracking_ref(&git, &push_remote, &target_branch)?;
+    let expected_remote_oid =
+        if let Some(oid) = crate::worktree::read_loose_oid(&dirs, &tracking_ref) {
+            Some(oid)
+        } else {
+            let result = git
+                .clone()
+                .args(["rev-parse", "--verify", "--end-of-options", &tracking_ref])
+                .output()?;
+            result
+                .success()
+                .then(|| result.stdout_lossy().trim().to_owned())
+                .filter(|oid| !oid.is_empty())
+        };
 
-    let tracking_ref = format!("refs/remotes/{push_remote}/{target_branch}");
-    let oid_out = GitCommand::in_repo(&dirs.worktree_root)
-        .args(["rev-parse", "--verify", &tracking_ref])
-        .output()?;
-    let expected_remote_oid = if oid_out.success() {
-        let s = oid_out.stdout_lossy().trim().to_string();
-        (!s.is_empty()).then_some(s)
-    } else {
-        None
-    };
-
-    let push_tip = up_to_commit
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("HEAD");
+    let head = rev_parse_commit(&git, "HEAD")?;
+    let push_tip = checked_push_tip(&git, up_to_commit, &head)?;
 
     let range = expected_remote_oid
         .as_deref()
-        .map_or_else(|| push_tip.to_string(), |oid| format!("{oid}..{push_tip}"));
+        .map_or_else(|| push_tip.clone(), |oid| format!("{oid}..{push_tip}"));
 
     let log_out = GitCommand::in_repo(&dirs.worktree_root)
         .args(["log", "-n50", "--format=%h%x00%s", &range])
@@ -967,7 +1253,9 @@ pub fn prepare_push_plan(repo_root: &Path, up_to_commit: Option<&str>) -> CoreRe
         Vec::new()
     };
 
-    let behind_remote = if let Some(ref oid) = expected_remote_oid {
+    let behind_remote = if let Some(ref oid) = expected_remote_oid
+        && oid != &push_tip
+    {
         GitCommand::in_repo(&dirs.worktree_root)
             .args(["rev-list", "--count", &format!("{push_tip}..{oid}")])
             .run_stdout_string()
@@ -980,30 +1268,128 @@ pub fn prepare_push_plan(repo_root: &Path, up_to_commit: Option<&str>) -> CoreRe
 
     let is_new_remote_branch = expected_remote_oid.is_none();
 
-    let expected_head_oid = status.head_oid.clone().or_else(|| {
-        let out = GitCommand::in_repo(&dirs.worktree_root)
-            .anchored_git_dir(&dirs.git_dir)
-            .read_only()
-            .args(["rev-parse", "--verify", "HEAD"])
-            .output()
-            .ok()?;
-        out.success()
-            .then(|| out.stdout_lossy().trim().to_string())
-            .filter(|s| !s.is_empty())
-    });
-
     Ok(PushPlan {
         local_branch,
         push_remote,
         target_branch,
         pull_upstream,
         push_remote_differs_from_pull,
-        expected_head_oid,
+        expected_head_oid: Some(head),
+        push_tip_oid: push_tip,
+        tracking_ref,
         expected_remote_oid,
         outgoing_commits,
         is_new_remote_branch,
         behind_remote,
     })
+}
+
+fn configured_push_remote(repo: &Path, branch: &str) -> CoreResult<String> {
+    git_config_get(repo, &format!("branch.{branch}.pushRemote"))
+        .or_else(|| git_config_get(repo, "remote.pushDefault"))
+        .or_else(|| git_config_get(repo, &format!("branch.{branch}.remote")))
+        .or_else(|| first_configured_remote(repo))
+        .ok_or_else(|| CoreError::invalid_input("no Git remote is configured for this repository"))
+}
+
+fn smart_push_target(
+    repo: &Path,
+    branch: &str,
+    remote: &str,
+    triangular: bool,
+) -> CoreResult<String> {
+    let git = GitCommand::in_repo(repo).read_only();
+    let mirror = git
+        .clone()
+        .args([
+            "config",
+            "--bool",
+            "--get",
+            &format!("remote.{remote}.mirror"),
+        ])
+        .output()?;
+    if mirror.success() && mirror.stdout_lossy().trim() == "true" {
+        return Err(CoreError::invalid_input(
+            "Smart Push only previews a single branch; this remote is configured as a mirror",
+        ));
+    }
+    let push_config = git
+        .clone()
+        .args(["config", "--get-all", &format!("remote.{remote}.push")])
+        .output()?;
+    if push_config.success() {
+        let values = push_config.stdout_lossy();
+        let source = format!("refs/heads/{branch}");
+        if let Some(spec) = values
+            .lines()
+            .next()
+            .filter(|_| values.lines().count() == 1)
+            && !spec.starts_with('+')
+            && let Some((from, to)) = spec.split_once(':')
+            && (from == source || from == branch || from == "HEAD")
+            && let Some(name) = to
+                .strip_prefix("refs/heads/")
+                .or_else(|| (!to.starts_with("refs/")).then_some(to))
+                .filter(|name| !name.is_empty() && !name.contains('*'))
+        {
+            return Ok(name.to_string());
+        }
+        return Err(CoreError::invalid_input(
+            "Smart Push cannot preview this remote's configured push refspecs as a single branch",
+        ));
+    }
+    let upstream = git_config_get(repo, &format!("branch.{branch}.merge"));
+    match git_config_get(repo, "push.default")
+        .as_deref()
+        .unwrap_or("simple")
+    {
+        "current" => Ok(branch.to_owned()),
+        "simple" if triangular || upstream.is_none() => Ok(branch.to_owned()),
+        "simple"
+            if upstream
+                .as_deref()
+                .and_then(|r| r.strip_prefix("refs/heads/"))
+                == Some(branch) =>
+        {
+            Ok(branch.to_owned())
+        }
+        "upstream" | "tracking" if !triangular => upstream
+            .as_deref()
+            .and_then(|r| r.strip_prefix("refs/heads/"))
+            .map(str::to_owned)
+            .ok_or_else(|| {
+                CoreError::invalid_input("push.default=upstream requires a branch upstream")
+            }),
+        mode => Err(CoreError::invalid_input(format!(
+            "Smart Push cannot use push.default={mode} for this branch and remote"
+        ))),
+    }
+}
+
+fn local_tracking_ref(git: &GitCommand, remote: &str, branch: &str) -> CoreResult<String> {
+    let source = format!("refs/heads/{branch}");
+    let fetch = git
+        .clone()
+        .args(["config", "--get-all", &format!("remote.{remote}.fetch")])
+        .output()?;
+    for spec in fetch.stdout_lossy().lines() {
+        let Some((from, to)) = spec.trim_start_matches('+').split_once(':') else {
+            continue;
+        };
+        if from == source && to.starts_with("refs/") {
+            return Ok(to.to_owned());
+        }
+        if let Some((prefix, suffix)) = from.split_once('*')
+            && let Some(value) = source
+                .strip_prefix(prefix)
+                .and_then(|head| head.strip_suffix(suffix))
+            && to.starts_with("refs/")
+            && to.contains('*')
+        {
+            return Ok(to.replacen('*', value, 1));
+        }
+    }
+    Ok(format!("refs/remotes/{remote}/{branch}"))
 }
 
 /// Executes a push based on [`PushPlan`], supporting:
@@ -1012,6 +1398,7 @@ pub fn prepare_push_plan(repo_root: &Path, up_to_commit: Option<&str>) -> CoreRe
 /// - Push up to a specific commit (`<commit>:refs/heads/<target>`)
 /// - Automatic `-u` upstream tracking for newly published branches
 /// - Real-time progress streaming & cancellation
+#[allow(clippy::too_many_lines)]
 pub fn execute_push<F>(
     repo_root: &Path,
     plan: &PushPlan,
@@ -1058,11 +1445,31 @@ where
             ));
         }
     }
-    let tracking_ref = format!("refs/remotes/{}/{}", plan.push_remote, plan.target_branch);
+    let git = GitCommand::in_repo(&dirs.worktree_root).anchored_git_dir(&dirs.git_dir);
+    let head = rev_parse_commit(&git, "HEAD")?;
+    if configured_push_remote(&dirs.worktree_root, &plan.local_branch)? != plan.push_remote
+        || checked_push_tip(&git, up_to_commit, &head)? != plan.push_tip_oid
+        || local_tracking_ref(&git, &plan.push_remote, &plan.target_branch)? != plan.tracking_ref
+        || smart_push_target(
+            &dirs.worktree_root,
+            &plan.local_branch,
+            &plan.push_remote,
+            plan.push_remote_differs_from_pull,
+        )? != plan.target_branch
+    {
+        return Err(CoreError::invalid_input(
+            "Stale push preview: the destination or reviewed commit changed",
+        ));
+    }
     let tracking_out = GitCommand::in_repo(&dirs.worktree_root)
         .anchored_git_dir(&dirs.git_dir)
         .read_only()
-        .args(["rev-parse", "--verify", &tracking_ref])
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &plan.tracking_ref,
+        ])
         .output()?;
     let current_tracking_oid = if tracking_out.success() {
         let s = tracking_out.stdout_lossy().trim().to_string();
@@ -1080,9 +1487,16 @@ where
     let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
         .anchored_git_dir(&dirs.git_dir)
         .network_timeouts()
-        .args(["push", "--progress"]);
+        .args([
+            "push",
+            "--progress",
+            "--no-follow-tags",
+            "--recurse-submodules=no",
+        ]);
 
-    if plan.is_new_remote_branch && !plan.push_remote_differs_from_pull && up_to_commit.is_none() {
+    let set_upstream =
+        plan.is_new_remote_branch && !plan.push_remote_differs_from_pull && up_to_commit.is_none();
+    if set_upstream {
         cmd = cmd.arg("--set-upstream");
     }
 
@@ -1096,10 +1510,11 @@ where
         cmd = cmd.arg(lease_arg).arg("--force-if-includes");
     }
 
-    let source_spec = up_to_commit
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&plan.local_branch);
+    let source_spec = if set_upstream {
+        format!("refs/heads/{}", plan.local_branch)
+    } else {
+        plan.push_tip_oid.clone()
+    };
     let refspec = format!("{source_spec}:refs/heads/{}", plan.target_branch);
 
     cmd.args(["--", &plan.push_remote, &refspec])

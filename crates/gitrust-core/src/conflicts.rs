@@ -41,7 +41,10 @@ pub(crate) fn cleanup_rebase_msg_dir(git_dir: &Path) {
 
 pub(crate) fn shell_quote_path(path: &Path) -> String {
     let clean = strip_verbatim_prefix(path);
-    let posix = clean.to_string_lossy().replace('\\', "/");
+    let posix = crate::wsl::for_repo(&clean).map_or_else(
+        || clean.to_string_lossy().replace('\\', "/"),
+        |wsl| wsl.linux_path,
+    );
     format!("'{}'", posix.replace('\'', "'\\''"))
 }
 

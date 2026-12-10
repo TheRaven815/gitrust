@@ -2,7 +2,7 @@
 //! line-by-line Git Blame, Revision Compare, Project Files tree + inline gutter diff +
 //! single-hunk revert, and `pulldown-cmark` Markdown rendering AST.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -15,7 +15,7 @@ use crate::history::{CommitFileChange, CommitRecord, parse_nul_git_log};
 use crate::platform::{
     is_reparse_or_symlink_dir, resolve_existing_inside_root, resolve_nofollow_leaf,
 };
-use crate::staging::{discard_hunk, load_raw_file_patch};
+use crate::staging::{RawPatchHunk, discard_hunk, parse_raw_file_patch};
 use crate::status::FileStatusKind;
 
 /// Maximum stdout bytes buffered when running `git blame --porcelain` (16 MiB).
@@ -115,6 +115,7 @@ pub struct EditorGutterHunk {
     pub new_count: usize,
     pub kind: GutterMarkerKind,
     pub header: String,
+    pub patch: RawPatchHunk,
 }
 
 /// Complete inline Git gutter diff state for an open project file.
@@ -136,8 +137,8 @@ pub enum MarkdownDocBlock {
     HorizontalRule,
 }
 
-/// Loads combined metadata and aggregated file changes across `shas` in a **single** Git
-/// subprocess (`git log --no-walk=unsorted --stdin --raw --numstat`).
+/// Loads the net tree change for a contiguous first-parent selection, or aggregate statistics
+/// for disjoint commits for which no single base describes the selection.
 pub fn load_multi_commit_summary(
     repo_root: &Path,
     shas: &[String],
@@ -148,6 +149,21 @@ pub fn load_multi_commit_summary(
 
     let stdin_payload = format!("{}\n", shas.join("\n"));
 
+    let log = GitCommand::in_repo(repo_root)
+        .read_only()
+        .args([
+            "log",
+            "--no-walk=unsorted",
+            "--stdin",
+            "--format=%H%x00%P%x00%an%x00%as%x00%at%x00%D%x00%s%x1e",
+        ])
+        .stdin_bytes(stdin_payload.as_bytes().to_vec())
+        .run_stdout_string()?;
+    let commits = parse_nul_git_log(&log);
+    if let Some((base, tip)) = contiguous_range_base(repo_root, &commits)? {
+        let files = diff_files(repo_root, &[base, tip])?;
+        return Ok(summarize_commits(commits, files));
+    }
     let combined = GitCommand::in_repo(repo_root)
         .args([
             "log",
@@ -158,20 +174,14 @@ pub fn load_multi_commit_summary(
             "--first-parent",
             "--raw",
             "--numstat",
-            "--format=%x1f%H%x00%P%x00%an%x00%as%x00%at%x00%D%x00%s",
+            "--format=",
         ])
         .stdin_bytes(stdin_payload.as_bytes().to_vec())
         .run_stdout_string()?;
 
-    let mut log_records = String::new();
     let mut file_map: BTreeMap<String, CommitFileChange> = BTreeMap::new();
 
     for line in combined.lines() {
-        if let Some(meta) = line.strip_prefix('\u{1f}') {
-            log_records.push_str(meta);
-            log_records.push('\u{1e}');
-            continue;
-        }
         if line.is_empty() {
             continue;
         }
@@ -182,18 +192,23 @@ pub fn load_multi_commit_summary(
             let status_tok = meta_part.split_whitespace().last().unwrap_or("M");
             let status = parse_status_char(status_tok.chars().next().unwrap_or('M'));
             let mut paths = path_part.split('\t');
-            let clean_path = match (paths.next(), paths.next()) {
-                (Some(_), Some(new_p)) => new_p.trim(),
-                (Some(p), None) => p.trim(),
+            let (old, clean_path) = match (paths.next(), paths.next()) {
+                (Some(old), Some(new_p)) => (Some(old.to_owned()), new_p),
+                (Some(p), None) => (None, p),
                 _ => continue,
             };
             if !clean_path.is_empty() {
                 file_map
                     .entry(clean_path.to_string())
-                    .and_modify(|e| e.status = status)
+                    .and_modify(|e| {
+                        e.status = status;
+                        if old.is_some() {
+                            e.old_path.clone_from(&old);
+                        }
+                    })
                     .or_insert_with(|| CommitFileChange {
                         path: clean_path.to_string(),
-                        old_path: None,
+                        old_path: old,
                         status,
                         additions: 0,
                         deletions: 0,
@@ -226,17 +241,153 @@ pub fn load_multi_commit_summary(
         entry.deletions = entry.deletions.saturating_add(del);
     }
 
-    let commits = parse_nul_git_log(&log_records);
-    let files: Vec<CommitFileChange> = file_map.into_values().collect();
+    Ok(summarize_commits(commits, file_map.into_values().collect()))
+}
+
+fn summarize_commits(
+    commits: Vec<CommitRecord>,
+    files: Vec<CommitFileChange>,
+) -> MultiCommitSummary {
     let total_additions = files.iter().map(|f| f.additions).sum();
     let total_deletions = files.iter().map(|f| f.deletions).sum();
 
-    Ok(MultiCommitSummary {
+    MultiCommitSummary {
         commits,
         files,
         total_additions,
         total_deletions,
-    })
+    }
+}
+
+fn contiguous_range_base(
+    repo: &Path,
+    commits: &[CommitRecord],
+) -> CoreResult<Option<(String, String)>> {
+    let by_oid: HashMap<_, _> = commits
+        .iter()
+        .map(|commit| (commit.sha.as_str(), commit))
+        .collect();
+    let first_parents: HashSet<_> = commits
+        .iter()
+        .filter_map(|commit| commit.parents.first().map(String::as_str))
+        .collect();
+    let mut tips = commits
+        .iter()
+        .filter(|commit| !first_parents.contains(commit.sha.as_str()));
+    let Some(tip) = tips.next() else {
+        return Ok(None);
+    };
+    if tips.next().is_some() {
+        return Ok(None);
+    }
+    let mut current = tip;
+    let mut length = 1;
+    while let Some(parent) = current
+        .parents
+        .first()
+        .and_then(|oid| by_oid.get(oid.as_str()))
+    {
+        current = parent;
+        length += 1;
+    }
+    if length != commits.len() {
+        return Ok(None);
+    }
+    let base = match current.parents.first() {
+        Some(parent) => parent.clone(),
+        None => GitCommand::in_repo(repo)
+            .args(["hash-object", "-t", "tree", "--stdin"])
+            .stdin_bytes(Vec::new())
+            .run_stdout_string()?
+            .trim()
+            .to_string(),
+    };
+    Ok(Some((base, tip.sha.clone())))
+}
+
+fn diff_files(repo: &Path, revisions: &[String]) -> CoreResult<Vec<CommitFileChange>> {
+    let command = GitCommand::in_repo(repo).read_only().args([
+        "diff",
+        "-z",
+        "-M",
+        "--no-ext-diff",
+        "--no-textconv",
+    ]);
+    let diff = command
+        .args(["--raw", "--numstat"])
+        .args(revisions)
+        .arg("--")
+        .run_checked()?;
+    let mut records = diff.stdout.split(|byte| *byte == 0).peekable();
+    let mut files = Vec::new();
+    while records
+        .peek()
+        .is_some_and(|record| record.starts_with(b":"))
+    {
+        let header = String::from_utf8_lossy(records.next().unwrap_or_default());
+        let status = parse_status_char(
+            header
+                .split_whitespace()
+                .last()
+                .and_then(|code| code.chars().next())
+                .unwrap_or('M'),
+        );
+        let Some(path) = records.next() else {
+            break;
+        };
+        let mut path = String::from_utf8_lossy(path).into_owned();
+        let old_path = if matches!(status, FileStatusKind::Renamed | FileStatusKind::Copied) {
+            let Some(destination) = records.next() else {
+                break;
+            };
+            Some(std::mem::replace(
+                &mut path,
+                String::from_utf8_lossy(destination).into_owned(),
+            ))
+        } else {
+            None
+        };
+        files.push(CommitFileChange {
+            path,
+            old_path,
+            status,
+            additions: 0,
+            deletions: 0,
+        });
+    }
+    let mut by_path = HashMap::new();
+    while let Some(record) = records.next().filter(|record| !record.is_empty()) {
+        let record = String::from_utf8_lossy(record);
+        let mut fields = record.splitn(3, '\t');
+        let adds = fields
+            .next()
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(0);
+        let dels = fields
+            .next()
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(0);
+        let Some(path) = fields.next() else {
+            continue;
+        };
+        let path = if path.is_empty() {
+            records.next(); // source of a rename or copy
+            let Some(destination) = records.next() else {
+                break;
+            };
+            String::from_utf8_lossy(destination).into_owned()
+        } else {
+            path.to_owned()
+        };
+        by_path.insert(path, (adds, dels));
+    }
+    for file in &mut files {
+        if let Some(&(adds, dels)) = by_path.get(&file.path) {
+            file.additions = adds;
+            file.deletions = dels;
+        }
+    }
+    Ok(files)
 }
 
 /// Loads the combined diff for `file_path` across multiple selected commits (`shas`).
@@ -256,8 +407,43 @@ pub fn load_multi_commit_file_diff(
         "--unified=3"
     };
 
-    // Use a single diff-tree --stdin -p call to stay single-process even for disjoint selections.
     let stdin_payload = format!("{}\n", shas.join("\n"));
+    let log = GitCommand::in_repo(repo_root)
+        .read_only()
+        .args([
+            "log",
+            "--no-walk=unsorted",
+            "--stdin",
+            "--format=%H%x00%P%x00%an%x00%as%x00%at%x00%D%x00%s%x1e",
+        ])
+        .stdin_bytes(stdin_payload.as_bytes().to_vec())
+        .run_stdout_string()?;
+    if let Some((base, tip)) = contiguous_range_base(repo_root, &parse_nul_git_log(&log))? {
+        let revisions = [base, tip];
+        let files = diff_files(repo_root, &revisions)?;
+        let mut git = GitCommand::in_repo(repo_root).read_only().args([
+            "diff",
+            "-M",
+            "--no-ext-diff",
+            "--no-textconv",
+            unified,
+        ]);
+        if opts.ignore_whitespace {
+            git = git.arg("-w");
+        }
+        git = git.args(&revisions).args(["--", file_path]);
+        if let Some(previous) = files
+            .iter()
+            .find(|file| file.path == file_path)
+            .and_then(|file| file.old_path.as_deref())
+        {
+            git = git.arg(previous);
+        }
+        let raw = git.run_stdout_capped(opts.max_file_bytes.saturating_add(1))?;
+        return Ok(parse_unified_diff(file_path, &raw.stdout, *opts));
+    }
+
+    // Disjoint selections have no single meaningful base; show their individual patches.
     let mut cmd = GitCommand::in_repo(repo_root).args([
         "diff-tree",
         "--stdin",
@@ -274,9 +460,9 @@ pub fn load_multi_commit_file_diff(
     let raw = cmd
         .args(["--", file_path])
         .stdin_bytes(stdin_payload.into_bytes())
-        .run_stdout_string()?;
+        .run_stdout_capped(opts.max_file_bytes.saturating_add(1))?;
 
-    Ok(parse_unified_diff(file_path, raw.as_bytes(), *opts))
+    Ok(parse_unified_diff(file_path, &raw.stdout, *opts))
 }
 
 /// Loads commit history for a single file path (following renames via `--follow`).
@@ -444,63 +630,7 @@ pub fn compare_revisions(
         }
     }
 
-    let mut numstat_cmd = GitCommand::in_repo(repo_root).args(["diff", "--numstat"]);
-    let mut status_cmd = GitCommand::in_repo(repo_root).args(["diff", "--name-status"]);
-    for arg in &diff_args {
-        numstat_cmd = numstat_cmd.arg(arg);
-        status_cmd = status_cmd.arg(arg);
-    }
-
-    let numstat_out = numstat_cmd.run_stdout_string()?;
-    let status_out = status_cmd.run_stdout_string()?;
-
-    let mut file_map: BTreeMap<String, CommitFileChange> = BTreeMap::new();
-    for line in numstat_out.lines() {
-        let mut parts = line.splitn(3, '\t');
-        let Some(add_s) = parts.next() else { continue };
-        let Some(del_s) = parts.next() else { continue };
-        let Some(path) = parts.next() else { continue };
-        let clean = path.trim();
-        if clean.is_empty() {
-            continue;
-        }
-        file_map.insert(
-            clean.to_string(),
-            CommitFileChange {
-                path: clean.to_string(),
-                old_path: None,
-                status: FileStatusKind::Modified,
-                additions: add_s.parse::<u32>().unwrap_or(0),
-                deletions: del_s.parse::<u32>().unwrap_or(0),
-            },
-        );
-    }
-
-    for line in status_out.lines() {
-        let mut parts = line.split('\t');
-        let Some(code) = parts.next() else { continue };
-        let path = match (parts.next(), parts.next()) {
-            (Some(_), Some(new_p)) => new_p.trim(),
-            (Some(p), None) => p.trim(),
-            _ => continue,
-        };
-        if path.is_empty() {
-            continue;
-        }
-        let st = parse_status_char(code.chars().next().unwrap_or('M'));
-        file_map
-            .entry(path.to_string())
-            .and_modify(|e| e.status = st)
-            .or_insert_with(|| CommitFileChange {
-                path: path.to_string(),
-                old_path: None,
-                status: st,
-                additions: 0,
-                deletions: 0,
-            });
-    }
-
-    let files: Vec<CommitFileChange> = file_map.into_values().collect();
+    let files = diff_files(repo_root, &diff_args)?;
     let total_additions = files.iter().map(|f| f.additions).sum();
     let total_deletions = files.iter().map(|f| f.deletions).sum();
 
@@ -661,12 +791,18 @@ pub fn read_project_file(repo_root: &Path, rel_path: &str, max_bytes: usize) -> 
             "file '{rel_path}' appears to be binary"
         )));
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    String::from_utf8(bytes)
+        .map_err(|_| CoreError::invalid_input(format!("file '{rel_path}' is not valid UTF-8")))
 }
 
 /// Saves edited content back to `rel_path` inside `repo_root`, rejecting path traversal, `.git`
 /// writes, and symlink/junction targets.
 pub fn write_project_file(repo_root: &Path, rel_path: &str, content: &str) -> CoreResult<()> {
+    let dirs = crate::worktree::resolve_git_dirs(repo_root)?;
+    let lock = crate::runtime::repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let full = resolve_nofollow_leaf(repo_root, rel_path)?;
     std::fs::write(&full, content.as_bytes())
         .map_err(|e| CoreError::io(format!("saving project file '{rel_path}'"), e))
@@ -674,8 +810,58 @@ pub fn write_project_file(repo_root: &Path, rel_path: &str, content: &str) -> Co
 
 /// Computes inline Git gutter change markers (Added / Modified / Deleted) for `rel_path` against
 /// the Git index/HEAD so the Project File editor can show gutter markers and revert single hunks.
+#[allow(clippy::too_many_lines)]
 pub fn load_file_gutter_diff(repo_root: &Path, rel_path: &str) -> CoreResult<FileGutterDiff> {
-    let Some(raw_patch) = load_raw_file_patch(repo_root, rel_path, false)? else {
+    let git = GitCommand::in_repo(repo_root).read_only();
+    let has_head = git
+        .clone()
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()?
+        .success();
+    let mut diff = git
+        .clone()
+        .args(["diff", "-U0", "--no-ext-diff", "--no-textconv"]);
+    if has_head {
+        diff = diff.arg("HEAD");
+    } else {
+        diff = diff.arg("--cached");
+    }
+    let raw = diff
+        .args(["--", rel_path])
+        .run_stdout_capped(4 * 1024 * 1024)?;
+    if raw.stdout_truncated {
+        return Ok(FileGutterDiff::default());
+    }
+    let mut raw_patch = parse_raw_file_patch(&raw.stdout);
+    if raw_patch.is_none()
+        && git
+            .args([
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                rel_path,
+            ])
+            .run_stdout_capped(8192)?
+            .stdout
+            .starts_with(rel_path.as_bytes())
+        && let Ok(text) = read_project_file(repo_root, rel_path, 2 * 1024 * 1024)
+        && !text.is_empty()
+    {
+        let count = text.lines().count();
+        let mut patch =
+            format!("diff --git a/file b/file\n--- /dev/null\n+++ b/file\n@@ -0,0 +1,{count} @@\n");
+        for line in text.split_inclusive('\n') {
+            patch.push('+');
+            patch.push_str(line);
+        }
+        if !text.ends_with('\n') {
+            patch.push_str("\n\\ No newline at end of file\n");
+        }
+        raw_patch = parse_raw_file_patch(patch.as_bytes());
+    }
+    let Some(raw_patch) = raw_patch else {
         return Ok(FileGutterDiff::default());
     };
     let mut gutter = FileGutterDiff::default();
@@ -728,10 +914,61 @@ pub fn load_file_gutter_diff(repo_root: &Path, rel_path: &str) -> CoreResult<Fil
                 "@@ -{},{} +{},{} @@",
                 hunk.old_start, hunk.old_count, hunk.new_start, hunk.new_count
             ),
+            patch: hunk.clone(),
         });
     }
 
     Ok(gutter)
+}
+
+/// Inverts a Git hunk in the editor buffer only after verifying the exact postimage.
+pub fn rollback_hunk_in_text(text: &str, hunk: &EditorGutterHunk) -> CoreResult<String> {
+    use crate::staging::RawPatchLineKind::{Added, Context, NoNewline, Removed};
+    let patch = &hunk.patch;
+    let mut paths = text.split_inclusive('\n');
+    let line_index = if patch.new_count == 0 {
+        patch.new_start
+    } else {
+        patch.new_start.saturating_sub(1)
+    };
+    let start = paths.by_ref().take(line_index).map(str::len).sum::<usize>();
+    let actual: String = paths.take(patch.new_count).collect();
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut last = None;
+    for line in &patch.lines {
+        let value = &line.raw_bytes[1..];
+        match line.kind {
+            Context => {
+                before.extend(value);
+                after.extend(value);
+            }
+            Added => after.extend(value),
+            Removed => before.extend(value),
+            NoNewline => {
+                if matches!(last, Some(Context | Removed)) && before.last() == Some(&b'\n') {
+                    before.pop();
+                }
+                if matches!(last, Some(Context | Added)) && after.last() == Some(&b'\n') {
+                    after.pop();
+                }
+            }
+        }
+        last = Some(line.kind);
+    }
+    let normalized = |value: &[u8]| -> CoreResult<String> {
+        let text = std::str::from_utf8(value)
+            .map_err(|_| CoreError::invalid_input("hunk is not UTF-8"))?;
+        Ok(text.replace("\r\n", "\n"))
+    };
+    if normalized(&after)? != actual.replace("\r\n", "\n") {
+        return Err(CoreError::invalid_input(
+            "the editor no longer matches this hunk; reopen the file to refresh its gutter",
+        ));
+    }
+    let mut output = text.to_string();
+    output.replace_range(start..start + actual.len(), &normalized(&before)?);
+    Ok(output)
 }
 
 /// Reverts a single unstaged hunk inside `rel_path` directly from the Project File editor gutter.
@@ -880,7 +1117,9 @@ const fn parse_status_char(ch: char) -> FileStatusKind {
     match ch {
         'A' => FileStatusKind::Added,
         'D' => FileStatusKind::Deleted,
-        'R' | 'C' => FileStatusKind::Renamed,
+        'R' => FileStatusKind::Renamed,
+        'C' => FileStatusKind::Copied,
+        'T' => FileStatusKind::TypeChanged,
         'U' => FileStatusKind::Conflicted,
         _ => FileStatusKind::Modified,
     }

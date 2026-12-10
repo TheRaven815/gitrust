@@ -8,10 +8,13 @@ pub mod graph_view;
 pub mod inspector;
 pub mod model;
 pub mod operations;
+mod project_view;
+mod repository_board;
 pub mod sidebar;
 pub mod tool_views;
 pub mod top_bar;
 pub mod updater_ui;
+mod worktree_board;
 
 #[cfg(feature = "gui")]
 use std::collections::{BTreeSet, HashMap};
@@ -38,11 +41,11 @@ use gitrust_core::{
     CiStatusSummary, CommitDraftStore, CommitRecord, CompareSummary, ComputedDiff, CoreRuntime,
     DetailedStashEntry, DetailedWorktreeInfo, DiffOptions, FileGutterDiff, FocusRefreshGuard,
     GitHubRemoteId, GitHubRepoInfo, HighlightedDiff, HistoryScope, InProgressOpState, LfsStatus,
-    Locale, LocalePreference, MarkdownDocBlock, MultiCommitSummary, NestedRepoRecord, PrFilter,
-    PreferencesStore, ProjectFileEntry, PullRequestDetail, PullRequestSummary, RecentCommitMessage,
-    RegistryHandle, RemoteInfo, RepoFileWatcher, RepoGroup, ShelfEntry, StagingMode,
-    StashLayerKind, StashLayerPreview, StatusEntry, SubmoduleInfo, ThemeMode, ThreeWayConflict,
-    UnifiedSelection, WorktreeId, active_locale,
+    Locale, LocalePreference, MultiCommitSummary, NestedRepoRecord, PrFilter, PreferencesStore,
+    ProjectFileEntry, PullRequestDetail, PullRequestSummary, RecentCommitMessage, RegistryHandle,
+    RemoteInfo, RepoFileWatcher, RepoGroup, ShelfEntry, StagingMode, StashLayerKind,
+    StashLayerPreview, StatusEntry, SubmoduleInfo, ThemeMode, ThreeWayConflict, UnifiedSelection,
+    WorktreeId, active_locale,
 };
 
 #[cfg(feature = "gui")]
@@ -91,6 +94,7 @@ pub(crate) enum DragTarget {
     BranchesDrawerHeight,
     InspectorSize,
     CommitBoxHeight,
+    MarkdownSplit,
 }
 
 /// Root GPUI desktop view for `GitRust`.
@@ -108,6 +112,7 @@ pub struct CockpitWorkspace {
     pub(crate) auto_fetch: Option<AutoFetchScheduler>,
     pub(crate) active_cancel: Option<CancellationToken>,
     pub(crate) refresh_generation: u64,
+    pub(crate) worktree_metrics_cancel: CancellationToken,
     pub(crate) refresh_in_flight: bool,
     pub(crate) refresh_pending: bool,
     pub(crate) write_in_flight: bool,
@@ -242,6 +247,29 @@ pub struct CockpitWorkspace {
     pub(crate) compare_selected_file: Option<String>,
     pub(crate) compare_file_diff: Option<ComputedDiff>,
     pub(crate) project_files: Vec<ProjectFileEntry>,
+    pub(crate) project_dirs: std::collections::HashMap<String, Vec<ProjectFileEntry>>,
+    pub(crate) project_expanded: std::collections::HashSet<String>,
+    pub(crate) project_loading: std::collections::HashSet<String>,
+    pub(crate) project_search_input: Entity<TextField>,
+    pub(crate) project_search_results: Vec<ProjectFileEntry>,
+    pub(crate) project_search_task: Option<gpui::Task<()>>,
+    pub(crate) project_status: std::collections::HashMap<String, gitrust_core::FileStatusKind>,
+    pub(crate) project_list_state: VirtualListState,
+    pub(crate) project_tree_generation: u64,
+    pub(crate) repo_board: repository_board::SidebarBoardCache,
+    pub(crate) repo_filter_input: Entity<TextField>,
+    pub(crate) repo_filter_mode: repository_board::RepoFilterMode,
+    pub(crate) repo_list_state: VirtualListState,
+    pub(crate) worktree_filter_input: Entity<TextField>,
+    pub(crate) worktree_list_state: VirtualListState,
+    pub(crate) editor_tabs: Vec<String>,
+    pub(crate) editor_tab_buffers:
+        std::collections::HashMap<String, crate::text_field::CodeTabBuffer>,
+    pub(crate) editor_replace_input: Entity<TextField>,
+    pub(crate) editor_find_case: bool,
+    pub(crate) editor_match_ranges: Vec<std::ops::Range<usize>>,
+    pub(crate) editor_show_replace: bool,
+    pub(crate) editor_inline_blame: bool,
     pub(crate) editor_file_path: Option<String>,
     pub(crate) editor_file_content: String,
     pub(crate) editor_buffer_input: Entity<TextField>,
@@ -249,8 +277,13 @@ pub struct CockpitWorkspace {
     pub(crate) editor_goto_input: Entity<TextField>,
     pub(crate) editor_dirty: bool,
     pub(crate) editor_edit_mode: bool,
-    pub(crate) editor_markdown_preview: bool,
-    pub(crate) editor_markdown_blocks: Vec<MarkdownDocBlock>,
+    pub(crate) editor_markdown_mode: operations::MarkdownMode,
+    pub(crate) editor_markdown: Arc<gitrust_core::markdown::Document>,
+    pub(crate) editor_markdown_list: gpui::ListState,
+    pub(crate) editor_split_ratio: f32,
+    pub(crate) editor_markdown_scroll_index: usize,
+    pub(crate) editor_preview_task: Option<gpui::Task<()>>,
+    pub(crate) editor_crlf: bool,
     pub(crate) editor_gutter_diff: FileGutterDiff,
     pub(crate) remotes: Vec<RemoteInfo>,
     pub(crate) lfs_status: LfsStatus,
@@ -372,8 +405,52 @@ impl CockpitWorkspace {
             tf.set_text("HEAD".to_string(), cx);
             tf
         });
-        let editor_buffer_input = cx.new(|cx| TextField::new("", true, cx));
+        let editor_buffer_input = cx.new(|cx| TextField::new("", true, cx).with_code_editor());
+        let project_search_input = cx.new(|cx| {
+            TextField::new(
+                if active_locale() == Locale::Tr {
+                    "Dosya bul…"
+                } else {
+                    "Find a file…"
+                },
+                false,
+                cx,
+            )
+        });
+        let repo_filter_input = cx.new(|cx| {
+            TextField::new(
+                if active_locale() == Locale::Tr {
+                    "Depo ara…"
+                } else {
+                    "Find a repository…"
+                },
+                false,
+                cx,
+            )
+        });
+        let worktree_filter_input = cx.new(|cx| {
+            TextField::new(
+                if active_locale() == Locale::Tr {
+                    "Worktree ara…"
+                } else {
+                    "Find a worktree…"
+                },
+                false,
+                cx,
+            )
+        });
         let editor_find_input = cx.new(|cx| TextField::new("Find (Ctrl+F)...", false, cx));
+        let editor_replace_input = cx.new(|cx| {
+            TextField::new(
+                if active_locale() == Locale::Tr {
+                    "Yeni metin"
+                } else {
+                    "Replace with"
+                },
+                false,
+                cx,
+            )
+        });
         let editor_goto_input = cx.new(|cx| TextField::new("Line #", false, cx));
 
         let runtime = Arc::new(CoreRuntime::with_defaults());
@@ -422,16 +499,25 @@ impl CockpitWorkspace {
         }));
         subscriptions.push(cx.subscribe(&editor_buffer_input, |this, _, event, cx| {
             if let TextFieldEvent::Changed(new_text) = event {
-                let dirty =
-                    this.editor_file_path.is_some() && new_text != &this.editor_file_content;
-                if this.editor_dirty != dirty {
-                    this.editor_dirty = dirty;
-                    cx.notify();
-                }
+                let dirty = this.editor_edit_mode
+                    && this.editor_file_path.is_some()
+                    && new_text != &this.editor_file_content;
+                this.editor_dirty = dirty;
+                this.schedule_editor_preview(cx);
+                this.refresh_editor_matches(cx);
+                cx.notify();
             }
         }));
-        subscriptions.push(cx.subscribe(&editor_find_input, |_, _, event, cx| {
+        subscriptions.push(cx.subscribe(&project_search_input, |this, _, event, cx| {
+            if let TextFieldEvent::Changed(query) = event {
+                this.search_project_tree(query, cx);
+            }
+        }));
+        subscriptions.push(cx.subscribe(&repo_filter_input, |_, _, _, cx| cx.notify()));
+        subscriptions.push(cx.subscribe(&worktree_filter_input, |_, _, _, cx| cx.notify()));
+        subscriptions.push(cx.subscribe(&editor_find_input, |this, _, event, cx| {
             if matches!(event, TextFieldEvent::Changed(_)) {
+                this.refresh_editor_matches(cx);
                 cx.notify();
             }
         }));
@@ -557,6 +643,7 @@ impl CockpitWorkspace {
             auto_fetch,
             active_cancel: None,
             refresh_generation: 0,
+            worktree_metrics_cancel: CancellationToken::new(),
             refresh_in_flight: false,
             refresh_pending: false,
             write_in_flight: false,
@@ -677,6 +764,28 @@ impl CockpitWorkspace {
             compare_selected_file: None,
             compare_file_diff: None,
             project_files: Vec::new(),
+            project_dirs: std::collections::HashMap::new(),
+            project_expanded: std::collections::HashSet::new(),
+            project_loading: std::collections::HashSet::new(),
+            project_search_input,
+            project_search_results: Vec::new(),
+            project_search_task: None,
+            project_status: std::collections::HashMap::new(),
+            project_list_state: VirtualListState::default(),
+            project_tree_generation: 0,
+            repo_board: repository_board::SidebarBoardCache::default(),
+            repo_filter_input,
+            repo_filter_mode: repository_board::RepoFilterMode::All,
+            repo_list_state: VirtualListState::default(),
+            worktree_filter_input,
+            worktree_list_state: VirtualListState::default(),
+            editor_tabs: Vec::new(),
+            editor_tab_buffers: std::collections::HashMap::new(),
+            editor_replace_input,
+            editor_find_case: false,
+            editor_match_ranges: Vec::new(),
+            editor_show_replace: false,
+            editor_inline_blame: false,
             editor_file_path: None,
             editor_file_content: String::new(),
             editor_buffer_input,
@@ -684,8 +793,13 @@ impl CockpitWorkspace {
             editor_goto_input,
             editor_dirty: false,
             editor_edit_mode: false,
-            editor_markdown_preview: false,
-            editor_markdown_blocks: Vec::new(),
+            editor_markdown_mode: operations::MarkdownMode::Source,
+            editor_markdown: Arc::default(),
+            editor_markdown_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(450.0)),
+            editor_split_ratio: 0.5,
+            editor_markdown_scroll_index: 0,
+            editor_preview_task: None,
+            editor_crlf: false,
             editor_gutter_diff: FileGutterDiff::default(),
             remotes: Vec::new(),
             lfs_status: LfsStatus::default(),
@@ -757,6 +871,10 @@ impl CockpitWorkspace {
             PendingDirtyAction::OpenFile(rel) => {
                 self.open_project_file_in_viewer_unchecked(&rel, cx);
             }
+            PendingDirtyAction::CloseFile(rel) => self.close_editor_tab(&rel, cx),
+            PendingDirtyAction::OpenRevision { commit_sha, path } => {
+                self.open_editor_revision(commit_sha, path, cx);
+            }
             PendingDirtyAction::SwitchRepo(index) => {
                 self.switch_repo_unchecked(index, cx);
             }
@@ -796,6 +914,12 @@ impl CockpitWorkspace {
             self.selected_commit_indices.clear();
             self.multi_commit_summary = None;
             self.project_files.clear();
+            self.project_dirs.clear();
+            self.project_loading.clear();
+            self.project_search_results.clear();
+            self.project_status.clear();
+            self.editor_tabs.clear();
+            self.editor_tab_buffers.clear();
             self.editor_file_path = None;
             self.editor_dirty = false;
             self.restore_active_commit_draft(cx);
@@ -824,6 +948,11 @@ impl CockpitWorkspace {
         self.active_worktree_override = None;
         self.editor_file_path = None;
         self.editor_dirty = false;
+        self.editor_tabs.clear();
+        self.editor_tab_buffers.clear();
+        self.project_dirs.clear();
+        self.project_files.clear();
+        self.project_loading.clear();
         if let Some(repo) = self.repos.get_mut(self.active_repo_idx) {
             repo.linked_worktree = None;
             let name = repo.name.clone();
@@ -1527,7 +1656,7 @@ impl CockpitWorkspace {
     fn handle_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some((target, last_pos)) = self.active_drag else {
@@ -1560,6 +1689,12 @@ impl CockpitWorkspace {
                 self.layout
                     .set_commit_box_height(self.layout.commit_box_height - dy);
             }
+            DragTarget::MarkdownSplit => {
+                let width =
+                    (f32::from(window.viewport_size().width) - 235.0 - self.layout.sidebar_width)
+                        .max(300.0);
+                self.editor_split_ratio = (self.editor_split_ratio + dx / width).clamp(0.2, 0.8);
+            }
         }
         self.active_drag = Some((target, event.position));
         cx.notify();
@@ -1571,8 +1706,10 @@ impl CockpitWorkspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.active_drag.take().is_some() {
-            self.persist_layout_preferences();
+        if let Some((target, _)) = self.active_drag.take() {
+            if target != DragTarget::MarkdownSplit {
+                self.persist_layout_preferences();
+            }
             cx.notify();
         }
     }

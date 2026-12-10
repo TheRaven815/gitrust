@@ -2078,6 +2078,7 @@ version = "0.1.0"
 dependencies = [
  "keyring",
  "notify",
+ "percent-encoding",
  "pulldown-cmark",
  "rusqlite",
  "serde",
@@ -2085,6 +2086,7 @@ dependencies = [
  "syntect",
  "thiserror 2.0.21",
  "toml 0.8.23",
+ "unicode-width",
  "ureq",
 ]
 

@@ -22,21 +22,28 @@ use gitrust_core::{
     DetailedWorktreeInfo, DiscoveredRepo, InProgressOpState, LfsStatus, Locale, MergeMode,
     NestedScanLimits, OpRecoveryOutcome, RebaseAction, RemoteInfo, ResetMode, ShelfEntry,
     StashLayerKind, SubmoduleInfo, WorktreeSyncOutcome, WorktreeSyncStrategy, abort_in_progress_op,
-    active_locale, add_local_repo, add_remote, batch_fetch_repos, branch_from_stash,
-    compare_revisions, continue_in_progress_op, create_worktree, delete_shelf,
-    detect_in_progress_op, discover_nested_repos_pruned, drop_stash, execute_cherry_pick,
-    execute_interactive_rebase, execute_merge, execute_reset, execute_revert,
-    execute_sync_with_main_worktree, inspect_lfs_status, inspect_stash_layers, lfs_fetch,
-    lfs_prune, lfs_pull, list_project_files, list_remotes, list_shelves, list_stashes_detailed,
-    list_submodules, list_worktrees_detailed, load_compare_file_diff, load_file_blame,
+    active_locale, add_remote, batch_fetch_repos, branch_from_stash, compare_revisions,
+    continue_in_progress_op, create_worktree, delete_shelf, detect_in_progress_op,
+    discover_nested_repos_pruned, drop_stash, execute_cherry_pick, execute_interactive_rebase,
+    execute_merge, execute_reset, execute_revert, execute_sync_with_main_worktree,
+    inspect_lfs_status, inspect_stash_layers, lfs_fetch, lfs_prune, lfs_pull, list_remotes,
+    list_shelves, list_stashes_detailed, list_submodules, load_compare_file_diff, load_file_blame,
     load_file_gutter_diff, load_file_history, load_multi_commit_file_diff,
     load_multi_commit_summary, load_shelf_file_diff, load_stash_layer_file_diff,
-    load_three_way_conflict, lock_worktree, parse_markdown_document, plan_sync_with_main_worktree,
-    preview_merge, preview_reset, prune_worktrees, read_project_file, remove_remote,
-    remove_worktree, rename_remote, restore_shelf, revert_editor_hunk, save_stash, set_remote_urls,
-    shelve_selected_files, skip_in_progress_op, submodule_init, submodule_sync,
-    submodule_update_recursive, unlock_worktree, write_project_file,
+    load_three_way_conflict, lock_worktree, plan_sync_with_main_worktree, preview_merge,
+    preview_reset, prune_worktrees, read_project_file, remove_remote, remove_worktree,
+    rename_remote, restore_shelf, save_stash, set_remote_urls, shelve_selected_files,
+    skip_in_progress_op, submodule_init, submodule_sync, submodule_update_recursive,
+    unlock_worktree, write_project_file,
 };
+
+#[cfg(feature = "gui")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MarkdownMode {
+    Source,
+    Split,
+    Preview,
+}
 
 #[cfg(feature = "gui")]
 use crate::components::overlays::{
@@ -68,31 +75,45 @@ pub(crate) struct RepoExtraSnapshot {
 impl CockpitWorkspace {
     /// Reloads SQLite repo groups, memberships, and nested repo edges into workspace state.
     pub(crate) fn reload_repo_groups(&mut self, cx: &mut Context<Self>) {
-        self.repo_groups = self.registry.list_groups().unwrap_or_default();
+        let Ok(board) = self.registry.board() else {
+            return;
+        };
+        self.repo_groups = board.groups;
+        self.repo_board.collapsed = board.collapsed_nested.into_iter().collect();
+        self.repo_board.ungrouped_order = board.ungrouped_order;
         self.group_memberships.clear();
-        if let Ok(rows) = self.registry.list_all_group_memberships() {
-            for (gid, wt_id) in rows {
-                self.group_memberships.entry(gid).or_default().push(wt_id);
-            }
+        for (gid, wt_id) in board.memberships {
+            self.group_memberships.entry(gid).or_default().push(wt_id);
         }
         self.nested_repos.clear();
-        if let Ok(nested) = self.registry.list_all_nested_repos() {
-            for rec in nested {
-                self.nested_repos
-                    .entry(rec.parent_worktree_id)
-                    .or_default()
-                    .push(rec);
-            }
+        for rec in board.nested {
+            self.nested_repos
+                .entry(rec.parent_worktree_id)
+                .or_default()
+                .push(rec);
         }
+        self.invalidate_repository_board();
         cx.notify();
     }
 
     /// Collects extended repository state (in-progress op, detailed worktrees, detailed stashes,
     /// shelves, remotes, LFS, submodules) on a background worker thread.
-    pub(crate) fn collect_repo_snapshot(repo_path: &Path) -> RepoExtraSnapshot {
+    pub(crate) fn collect_repo_snapshot(
+        repo_path: &Path,
+        cancel: &gitrust_core::CancellationToken,
+    ) -> RepoExtraSnapshot {
+        if cancel.is_cancelled() {
+            return RepoExtraSnapshot::default();
+        }
+        let mut detailed_worktrees =
+            gitrust_core::worktree_ops::list_worktrees_porcelain_z(repo_path).unwrap_or_default();
+        gitrust_core::worktree_ops::read_worktree_metrics(&mut detailed_worktrees, Some(cancel));
+        if cancel.is_cancelled() {
+            return RepoExtraSnapshot::default();
+        }
         RepoExtraSnapshot {
             in_progress_op: detect_in_progress_op(repo_path).ok().flatten(),
-            detailed_worktrees: list_worktrees_detailed(repo_path).unwrap_or_default(),
+            detailed_worktrees,
             detailed_stashes: list_stashes_detailed(repo_path).unwrap_or_default(),
             shelves: list_shelves(repo_path).unwrap_or_default(),
             remotes: list_remotes(repo_path).unwrap_or_default(),
@@ -132,6 +153,213 @@ impl CockpitWorkspace {
     ) -> bool {
         let locale = active_locale();
         match cmd {
+            CommandId::PreviewRegistryRemoval(target) => {
+                match self.registry.preview_removal(target) {
+                    Ok(impact) => {
+                        let tr = locale == Locale::Tr;
+                        let names = impact
+                            .worktrees
+                            .iter()
+                            .take(8)
+                            .map(|(_, _, name)| name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        self.overlay = Some(ActiveOverlay::ConfirmDialog(ConfirmDialogSpec {
+                            severity: ConfirmSeverity::Warning,
+                            title: if tr {
+                                "Kayıtları kaldır"
+                            } else {
+                                "Remove registry entries"
+                            }
+                            .into(),
+                            message: if tr {
+                                format!("{} depo kaydı kaldırılacak.", impact.worktrees.len())
+                            } else {
+                                format!(
+                                    "{} repository entries will be unregistered.",
+                                    impact.worktrees.len()
+                                )
+                            },
+                            target_summary: (!names.is_empty()).then_some(names),
+                            safety_note: Some(
+                                if tr {
+                                    "Diskteki depolar korunur."
+                                } else {
+                                    "Repositories on disk are kept."
+                                }
+                                .into(),
+                            ),
+                            confirm_label: if tr { "Kaldır" } else { "Remove" }.into(),
+                            on_confirm: CommandId::ApplyRegistryRemoval(impact),
+                        }));
+                    }
+                    Err(err) => self.push_error_notice(err.to_string(), cx),
+                }
+            }
+            CommandId::ApplyRegistryRemoval(impact) => {
+                if self.editor_dirty
+                    && self
+                        .active_repo()
+                        .and_then(|repo| repo.worktree_id)
+                        .is_some_and(|id| {
+                            impact.worktrees.iter().any(|(target, _, _)| *target == id)
+                        })
+                {
+                    self.push_warn_notice(
+                        "Save or discard editor changes before unregistering the active repository",
+                        cx,
+                    );
+                } else {
+                    let removed_active = self
+                        .active_repo()
+                        .and_then(|repo| repo.worktree_id)
+                        .is_some_and(|id| {
+                            impact.worktrees.iter().any(|(target, _, _)| *target == id)
+                        });
+                    match self.registry.apply_removal(impact) {
+                        Ok(_) => {
+                            if removed_active {
+                                self.editor_file_path = None;
+                                self.editor_tabs.clear();
+                                self.editor_tab_buffers.clear();
+                                self.active_worktree_override = None;
+                                self.reload_project_files(cx);
+                            }
+                            self.reload_registered_repos(None, cx);
+                            self.reload_repo_groups(cx);
+                        }
+                        Err(err) => self.push_error_notice(err.to_string(), cx),
+                    }
+                }
+            }
+            CommandId::DetachNestedRepo { parent, child } => {
+                match self.registry.detach_nested_repo(parent, child) {
+                    Ok(()) => self.reload_repo_groups(cx),
+                    Err(err) => self.push_error_notice(err.to_string(), cx),
+                }
+            }
+            CommandId::WorktreePathAction { path, action } => {
+                let result = match action {
+                    0 => gitrust_core::platform::reveal_in_file_manager(Path::new(&path)),
+                    1 => gitrust_core::platform::open_in_terminal(
+                        Path::new(&path),
+                        &self.prefs_store.snapshot().external_terminal,
+                    ),
+                    _ => {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(path));
+                        Ok(())
+                    }
+                };
+                if let Err(err) = result {
+                    self.push_error_notice(err.to_string(), cx);
+                }
+            }
+            CommandId::RepoBoardPathAction { index, action } => {
+                if let Some(repo) = self.repos.get(index) {
+                    let path = Path::new(&repo.path);
+                    let result = match action {
+                        0 => gitrust_core::platform::reveal_in_file_manager(path),
+                        1 => gitrust_core::platform::open_in_terminal(
+                            path,
+                            &self.prefs_store.snapshot().external_terminal,
+                        ),
+                        _ => {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                repo.path.clone(),
+                            ));
+                            Ok(())
+                        }
+                    };
+                    if let Err(err) = result {
+                        self.push_error_notice(err.to_string(), cx);
+                    }
+                }
+            }
+            CommandId::RevertProjectHunk(index) => self.revert_active_editor_hunk(index, cx),
+            CommandId::PreviewProjectHunk(index) => self.preview_editor_hunk(index, cx),
+            CommandId::CopyProjectLocation(location) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(location));
+            }
+            CommandId::ApplyProjectEntry { path, action } => {
+                self.apply_project_entry_action(path, action, cx);
+            }
+            CommandId::OpenProjectEntryDialog { path, action } => {
+                use gitrust_core::project_files::ProjectEntryAction;
+                if matches!(action, ProjectEntryAction::Delete) {
+                    self.overlay = Some(ActiveOverlay::ConfirmDialog(ConfirmDialogSpec {
+                        severity: ConfirmSeverity::Danger,
+                        title: if locale == Locale::Tr {
+                            "Proje öğesini sil"
+                        } else {
+                            "Delete project entry"
+                        }
+                        .into(),
+                        message: if locale == Locale::Tr {
+                            "Klasör yalnızca boşsa silinir."
+                        } else {
+                            "Folders can only be deleted when empty."
+                        }
+                        .into(),
+                        target_summary: Some(path.clone()),
+                        safety_note: None,
+                        confirm_label: if locale == Locale::Tr {
+                            "Sil"
+                        } else {
+                            "Delete"
+                        }
+                        .into(),
+                        on_confirm: CommandId::ApplyProjectEntry { path, action },
+                    }));
+                } else {
+                    let name = if matches!(action, ProjectEntryAction::Rename { .. }) {
+                        path.rsplit('/').next().unwrap_or_default()
+                    } else {
+                        ""
+                    };
+                    self.dialog_primary_input.update(cx, |field, cx| {
+                        field.set_placeholder(if locale == Locale::Tr { "Ad" } else { "Name" }, cx);
+                        field.set_text(name, cx);
+                        field.focus(window);
+                    });
+                    self.overlay = Some(ActiveOverlay::ProjectEntryDialog { path, action });
+                }
+            }
+            CommandId::SubmitProjectEntry => {
+                use gitrust_core::project_files::ProjectEntryAction;
+                let Some(ActiveOverlay::ProjectEntryDialog { path, action }) = self.overlay.clone()
+                else {
+                    return true;
+                };
+                let name = self.dialog_primary_input.read(cx).text().trim().to_owned();
+                if name.is_empty()
+                    || name.contains(['/', '\\'])
+                    || matches!(name.as_str(), "." | "..")
+                {
+                    self.push_warn_notice("Enter a single file or folder name", cx);
+                    return true;
+                }
+                let (path, action) = match action {
+                    ProjectEntryAction::Rename { .. } => {
+                        let parent = path.rsplit_once('/').map_or("", |(parent, _)| parent);
+                        let destination = if parent.is_empty() {
+                            name
+                        } else {
+                            format!("{parent}/{name}")
+                        };
+                        (path, ProjectEntryAction::Rename { destination })
+                    }
+                    _ => (
+                        if path.is_empty() {
+                            name
+                        } else {
+                            format!("{path}/{name}")
+                        },
+                        action,
+                    ),
+                };
+                self.overlay = None;
+                self.apply_project_entry_action(path, action, cx);
+            }
             // ---------------- Groups, Nested Discovery & Batch Fetch ----------------
             CommandId::OpenCreateGroupDialog => {
                 self.dialog_primary_input.update(cx, |f, cx| {
@@ -372,38 +600,18 @@ impl CockpitWorkspace {
                 }
             }
             CommandId::RemoveWorktreeConfirm { path, branch } => {
-                self.overlay = Some(ActiveOverlay::ConfirmDialog(ConfirmDialogSpec {
-                    severity: ConfirmSeverity::Danger,
-                    title: if locale == Locale::Tr {
-                        "Worktree'yi Kaldır".to_string()
-                    } else {
-                        "Remove Linked Worktree".to_string()
-                    },
-                    message: if locale == Locale::Tr {
-                        format!("'{path}' worktree'si ve '{branch}' yerel branch'i kaldırılacak.")
-                    } else {
-                        format!("Remove worktree '{path}' and delete its local branch '{branch}'?")
-                    },
-                    target_summary: Some(format!("{branch}  →  {path}")),
-                    safety_note: Some(
-                        if locale == Locale::Tr {
-                            "Kaydedilmemiş değişiklikler silinebilir."
-                        } else {
-                            "Uncommitted changes inside this worktree may be removed."
-                        }
-                        .to_string(),
-                    ),
-                    confirm_label: if locale == Locale::Tr {
-                        "Worktree'yi Kaldır".to_string()
-                    } else {
-                        "Remove Worktree".to_string()
-                    },
-                    on_confirm: CommandId::ExecuteRemoveWorktree {
-                        path,
-                        delete_branch: Some(branch),
-                        force: true,
-                    },
-                }));
+                let dirty_count = self
+                    .detailed_worktrees
+                    .iter()
+                    .find(|worktree| worktree.path == Path::new(&path))
+                    .map_or(0, |worktree| worktree.dirty_count);
+                self.overlay = Some(ActiveOverlay::RemoveWorktreeDialog {
+                    path,
+                    branch,
+                    dirty_count,
+                    force: false,
+                    delete_branch: false,
+                });
             }
             CommandId::ExecuteRemoveWorktree {
                 path,
@@ -411,37 +619,68 @@ impl CockpitWorkspace {
                 force,
             } => {
                 if let Some(main_root) = self.active_main_repo_path() {
-                    if self
+                    let active = self
                         .active_worktree_override
                         .as_ref()
-                        .is_some_and(|(_, p)| p.to_string_lossy().eq_ignore_ascii_case(&path))
-                    {
-                        self.active_worktree_override = None;
+                        .is_some_and(|(_, p)| p == Path::new(&path));
+                    if active && self.editor_dirty {
+                        self.push_warn_notice(
+                            "Save or discard editor changes before removing this worktree",
+                            cx,
+                        );
+                        return true;
                     }
-                    let res = remove_worktree(
-                        &main_root,
-                        Path::new(&path),
-                        force,
-                        delete_branch.as_deref(),
+                    self.spawn_repo_write(
+                        "Removing worktree…",
+                        move || {
+                            remove_worktree(
+                                &main_root,
+                                Path::new(&path),
+                                force,
+                                delete_branch.as_deref(),
+                            )
+                        },
+                        move |ws, result, cx| {
+                            if result.is_ok() && active {
+                                ws.exit_linked_worktree_unchecked(cx);
+                            }
+                            ws.finish_simple_op(result, "Worktree removed", cx);
+                        },
+                        cx,
                     );
-                    self.finish_simple_op(res, "Worktree removed", cx);
                 }
             }
             CommandId::OpenWorktreeSyncDialog(wt_path) => {
                 if let Some(main_root) = self.active_main_repo_path() {
-                    match plan_sync_with_main_worktree(Path::new(&wt_path), &main_root) {
-                        Ok(plan) => {
-                            let selected_strategy = plan.recommended;
-                            let use_remote_main = plan.remote_main_ahead_of_local_main > 0
-                                && plan.remote_main_ref.is_some();
-                            self.overlay = Some(ActiveOverlay::WorktreeSyncDialog {
-                                plan,
-                                selected_strategy,
-                                use_remote_main,
-                            });
-                        }
-                        Err(err) => self.push_error_notice(err.to_string(), cx),
-                    }
+                    cx.spawn(async move |this, cx| {
+                        let expected = main_root.clone();
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move {
+                                plan_sync_with_main_worktree(Path::new(&wt_path), &main_root)
+                            })
+                            .await;
+                        let _ = this.update(cx, |ws, cx| {
+                            if ws.active_main_repo_path().as_ref() != Some(&expected) {
+                                return;
+                            }
+                            match result {
+                                Ok(plan) => {
+                                    let selected_strategy = plan.recommended;
+                                    let use_remote_main = plan.remote_main_ahead_of_local_main > 0
+                                        && plan.remote_main_ref.is_some();
+                                    ws.overlay = Some(ActiveOverlay::WorktreeSyncDialog {
+                                        plan,
+                                        selected_strategy,
+                                        use_remote_main,
+                                    });
+                                    cx.notify();
+                                }
+                                Err(err) => ws.push_error_notice(err.to_string(), cx),
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }
 
@@ -1116,37 +1355,14 @@ impl CockpitWorkspace {
                 }
             }
             CommandId::OpenRepositoryFileVersion { commit_sha, path } => {
-                if let Some(repo) = self.active_real_repo_path() {
-                    let short: String = commit_sha.chars().take(7).collect();
-                    let label = format!("{short}:{path}");
-                    cx.spawn(async move |this, cx| {
-                        let res = cx
-                            .background_executor()
-                            .spawn(async move {
-                                gitrust_core::read_file_at_revision(
-                                    &repo,
-                                    &commit_sha,
-                                    &path,
-                                    2 * 1024 * 1024,
-                                )
-                            })
-                            .await;
-                        let _ = this.update(cx, |ws, cx| match res {
-                            Ok(content) => {
-                                ws.center_tab = CenterTab::FileViewer;
-                                ws.editor_file_path = Some(label);
-                                ws.editor_file_content = content;
-                                ws.editor_edit_mode = false;
-                                ws.editor_dirty = false;
-                                ws.editor_gutter_diff = gitrust_core::FileGutterDiff::default();
-                                cx.notify();
-                            }
-                            Err(err) => {
-                                ws.push_error_notice(err.to_string(), cx);
-                            }
-                        });
-                    })
-                    .detach();
+                if !self.guard_unsaved_editor(
+                    PendingDirtyAction::OpenRevision {
+                        commit_sha: commit_sha.clone(),
+                        path: path.clone(),
+                    },
+                    cx,
+                ) {
+                    self.open_editor_revision(commit_sha, path, cx);
                 }
             }
 
@@ -1412,18 +1628,67 @@ impl CockpitWorkspace {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
-            let results = cx
-                .background_executor()
-                .spawn(async move { batch_fetch_repos(&targets, 4, None) })
-                .await;
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let task = cx.background_executor().spawn(async move {
+                gitrust_core::repo_ops::batch_fetch_repos_with_progress(
+                    &targets,
+                    4,
+                    None,
+                    |_, item| {
+                        let _ = sender.send(item.clone());
+                    },
+                )
+            });
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(75))
+                    .await;
+                let mut additions = Vec::new();
+                let done = loop {
+                    match receiver.try_recv() {
+                        Ok(item) => additions.push(item),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break false,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break true,
+                    }
+                };
+                if !additions.is_empty() {
+                    let _ = this.update(cx, |ws, cx| {
+                        if let Some(ActiveOverlay::BatchFetchDialog {
+                            running: true,
+                            results,
+                            ..
+                        }) = &mut ws.overlay
+                        {
+                            results.extend(additions);
+                            cx.notify();
+                        }
+                    });
+                }
+                if done {
+                    break;
+                }
+            }
+            let results = task.await;
             let _ = this.update(cx, |ws, cx| {
-                let ok_cnt = results.iter().filter(|r| r.outcome.is_ok()).count();
+                let ok_cnt = results
+                    .iter()
+                    .filter(|r| {
+                        r.outcome
+                            .as_ref()
+                            .is_ok_and(|summary| summary.warnings.is_empty())
+                    })
+                    .count();
                 let err_cnt = results.len().saturating_sub(ok_cnt);
-                ws.overlay = Some(ActiveOverlay::BatchFetchDialog {
-                    title,
-                    running: false,
-                    results,
-                });
+                if matches!(
+                    ws.overlay,
+                    Some(ActiveOverlay::BatchFetchDialog { running: true, .. })
+                ) {
+                    ws.overlay = Some(ActiveOverlay::BatchFetchDialog {
+                        title,
+                        running: false,
+                        results,
+                    });
+                }
                 ws.status_bar.update(cx, |bar, cx| {
                     bar.push_notice(
                         if err_cnt == 0 {
@@ -1753,20 +2018,130 @@ impl CockpitWorkspace {
     }
 
     pub(crate) fn reload_project_files(&mut self, cx: &mut Context<Self>) {
+        self.project_tree_generation = self.project_tree_generation.wrapping_add(1);
+        self.project_dirs.clear();
+        self.project_loading.clear();
+        self.project_expanded.clear();
+        self.load_project_directory(String::new(), cx);
+        let query = self.project_search_input.read(cx).text().to_string();
+        self.search_project_tree(&query, cx);
+    }
+
+    pub(crate) fn toggle_project_directory(&mut self, directory: &str, cx: &mut Context<Self>) {
+        if self.project_expanded.remove(directory) {
+            self.rebuild_project_tree();
+        } else {
+            self.project_expanded.insert(directory.to_owned());
+            self.load_project_directory(directory.to_owned(), cx);
+            self.rebuild_project_tree();
+        }
+        cx.notify();
+    }
+
+    fn rebuild_project_tree(&mut self) {
+        let mut pending: Vec<_> = self
+            .project_dirs
+            .get("")
+            .into_iter()
+            .flatten()
+            .rev()
+            .collect();
+        let mut entries = Vec::new();
+        while let Some(entry) = pending.pop() {
+            entries.push(entry.clone());
+            if self.project_expanded.contains(&entry.rel_path)
+                && let Some(children) = self.project_dirs.get(&entry.rel_path)
+            {
+                pending.extend(children.iter().rev());
+            }
+        }
+        self.project_files = entries;
+    }
+
+    fn load_project_directory(&mut self, directory: String, cx: &mut Context<Self>) {
+        if self.project_dirs.contains_key(&directory)
+            || !self.project_loading.insert(directory.clone())
+        {
+            return;
+        }
         let Some(repo_path) = self.active_real_repo_path() else {
+            self.project_loading.remove(&directory);
             return;
         };
+        let generation = self.project_tree_generation;
         cx.spawn(async move |this, cx| {
-            let entries = cx
+            let dir = directory.clone();
+            let root = repo_path.clone();
+            let (entries, status) = cx
                 .background_executor()
-                .spawn(async move { list_project_files(&repo_path, 1_200).unwrap_or_default() })
+                .spawn(async move {
+                    use gitrust_core::project_files::{
+                        list_project_dir_children, load_project_git_status_map,
+                    };
+                    let entries = list_project_dir_children(&root, &dir);
+                    let status = dir
+                        .is_empty()
+                        .then(|| load_project_git_status_map(&root).unwrap_or_default());
+                    (entries, status)
+                })
                 .await;
             let _ = this.update(cx, |ws, cx| {
-                ws.project_files = entries;
+                if ws.project_tree_generation != generation
+                    || ws.active_real_repo_path().as_ref() != Some(&repo_path)
+                {
+                    return;
+                }
+                ws.project_loading.remove(&directory);
+                if let Some(status) = status {
+                    ws.project_status = status;
+                }
+                match entries {
+                    Ok(entries) => {
+                        ws.project_dirs.insert(directory, entries);
+                        ws.rebuild_project_tree();
+                    }
+                    Err(err) => {
+                        ws.project_dirs.insert(directory, Vec::new());
+                        ws.push_error_notice(err.to_string(), cx);
+                    }
+                }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(crate) fn search_project_tree(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.project_search_task = None;
+        self.project_search_results.clear();
+        let query = query.trim().to_owned();
+        let Some(repo) = self.active_real_repo_path().filter(|_| !query.is_empty()) else {
+            cx.notify();
+            return;
+        };
+        self.project_search_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
+            let root = repo.clone();
+            let result = cx
+                .background_executor()
+                .spawn(
+                    async move { gitrust_core::project_files::search_project_files(&root, &query) },
+                )
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.active_real_repo_path().as_ref() != Some(&repo) {
+                    return;
+                }
+                match result {
+                    Ok(results) => ws.project_search_results = results,
+                    Err(err) => ws.push_error_notice(err.to_string(), cx),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     pub(crate) fn switch_to_worktree_context_unchecked(
@@ -1785,6 +2160,9 @@ impl CockpitWorkspace {
         }
         self.editor_file_path = None;
         self.editor_dirty = false;
+        self.editor_tabs.clear();
+        self.editor_tab_buffers.clear();
+        self.reload_project_files(cx);
         self.status_bar.update(cx, |bar, cx| {
             bar.set_worktree_path(path, cx);
             bar.push_notice(
@@ -1801,12 +2179,66 @@ impl CockpitWorkspace {
     }
 
     pub(crate) fn open_project_file_in_viewer(&mut self, rel_path: &str, cx: &mut Context<Self>) {
-        if self.editor_file_path.as_deref() != Some(rel_path)
-            && self.guard_unsaved_editor(PendingDirtyAction::OpenFile(rel_path.to_string()), cx)
-        {
+        if self.editor_file_path.as_deref() == Some(rel_path) {
+            self.center_tab = CenterTab::FileViewer;
+            cx.notify();
+            return;
+        }
+        if self.guard_unsaved_editor(PendingDirtyAction::OpenFile(rel_path.to_string()), cx) {
             return;
         }
         self.open_project_file_in_viewer_unchecked(rel_path, cx);
+    }
+
+    pub(crate) fn open_editor_revision(
+        &mut self,
+        sha: String,
+        path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.active_real_repo_path() else {
+            return;
+        };
+        self.file_viewer_seq = self.file_viewer_seq.wrapping_add(1);
+        let seq = self.file_viewer_seq;
+        let label = format!("{}:{path}", sha.chars().take(7).collect::<String>());
+        cx.spawn(async move |this, cx| {
+            let root = repo.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    gitrust_core::read_file_at_revision(&root, &sha, &path, 2 * 1024 * 1024)
+                })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.file_viewer_seq != seq || ws.active_real_repo_path().as_ref() != Some(&repo) {
+                    return;
+                }
+                match result {
+                    Ok(content) => {
+                        ws.center_tab = CenterTab::FileViewer;
+                        ws.editor_file_path = Some(label);
+                        ws.editor_crlf = content.contains("\r\n");
+                        ws.editor_file_content = content.replace("\r\n", "\n");
+                        ws.editor_edit_mode = false;
+                        ws.editor_dirty = false;
+                        ws.editor_inline_blame = false;
+                        ws.editor_markdown_mode = MarkdownMode::Source;
+                        ws.editor_gutter_diff = gitrust_core::FileGutterDiff::default();
+                        ws.editor_markdown = std::sync::Arc::default();
+                        ws.editor_markdown_list.reset(0);
+                        ws.editor_markdown_scroll_index = 0;
+                        ws.editor_buffer_input.update(cx, |field, cx| {
+                            field.load_code_document(ws.editor_file_content.clone(), cx);
+                            field.set_code_readonly(true, cx);
+                        });
+                        cx.notify();
+                    }
+                    Err(err) => ws.push_error_notice(err.to_string(), cx),
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn open_project_file_in_viewer_unchecked(
@@ -1827,15 +2259,9 @@ impl CockpitWorkspace {
                 .background_executor()
                 .spawn(async move {
                     let content = read_project_file(&repo_for_bg, &rel_owned, 2 * 1024 * 1024)?;
-                    let is_md = rel_owned.to_ascii_lowercase().ends_with(".md");
-                    let md_blocks = if is_md {
-                        parse_markdown_document(&content)
-                    } else {
-                        Vec::new()
-                    };
                     let gutter =
                         load_file_gutter_diff(&repo_for_bg, &rel_owned).unwrap_or_default();
-                    Ok::<_, gitrust_core::CoreError>((rel_owned, content, is_md, md_blocks, gutter))
+                    Ok::<_, gitrust_core::CoreError>((rel_owned, content, gutter))
                 })
                 .await;
 
@@ -1846,15 +2272,56 @@ impl CockpitWorkspace {
                     return;
                 }
                 match loaded {
-                    Ok((path, content, is_md, md_blocks, gutter)) => {
+                    Ok((path, content, gutter)) => {
+                        let is_md = gitrust_core::markdown::is_markdown_path(&path);
+                        if let Some(old) = ws.editor_file_path.take()
+                            && ws.editor_buffer_input.read(cx).text() == ws.editor_file_content
+                        {
+                            ws.editor_tab_buffers
+                                .insert(old, ws.editor_buffer_input.read(cx).code_tab_buffer());
+                            if ws.editor_tab_buffers.len() > 8
+                                && let Some(oldest) = ws
+                                    .editor_tabs
+                                    .iter()
+                                    .find(|key| ws.editor_tab_buffers.contains_key(key.as_str()))
+                                    .cloned()
+                            {
+                                ws.editor_tab_buffers.remove(&oldest);
+                            }
+                        }
+                        if !ws.editor_tabs.contains(&path) {
+                            ws.editor_tabs.push(path.clone());
+                        }
+                        let tab_buffer = ws.editor_tab_buffers.remove(&path);
                         ws.editor_file_path = Some(path);
+                        ws.editor_crlf = content
+                            .as_bytes()
+                            .windows(2)
+                            .filter(|pair| *pair == b"\r\n")
+                            .count()
+                            > content.bytes().filter(|&byte| byte == b'\n').count() / 2;
+                        let content = content.replace("\r\n", "\n");
                         ws.editor_file_content.clone_from(&content);
                         ws.editor_dirty = false;
-                        ws.editor_markdown_preview = is_md;
-                        ws.editor_markdown_blocks = md_blocks;
-                        ws.editor_edit_mode = false;
+                        ws.editor_markdown_mode = if is_md {
+                            MarkdownMode::Preview
+                        } else {
+                            MarkdownMode::Source
+                        };
+                        ws.editor_markdown = std::sync::Arc::default();
+                        ws.editor_markdown_list.reset(0);
+                        ws.editor_markdown_scroll_index = 0;
+                        ws.editor_edit_mode = true;
+                        ws.editor_inline_blame = false;
+                        ws.editor_buffer_input.update(cx, |f, cx| {
+                            f.load_code_document(content, cx);
+                            f.set_code_readonly(false, cx);
+                            if let Some(tab) = tab_buffer.filter(|tab| tab.text() == f.text()) {
+                                f.restore_code_tab_buffer(tab, cx);
+                            }
+                        });
                         ws.editor_buffer_input
-                            .update(cx, |f, cx| f.set_text(content, cx));
+                            .update(cx, |f, cx| f.set_code_markers(&gutter, cx));
                         ws.editor_gutter_diff = gutter;
                         ws.center_tab = CenterTab::FileViewer;
                         cx.notify();
@@ -1866,6 +2333,70 @@ impl CockpitWorkspace {
         .detach();
     }
 
+    pub(crate) fn schedule_editor_preview(&mut self, cx: &mut Context<Self>) {
+        self.editor_preview_task = None;
+        let (Some(root), Some(path)) =
+            (self.active_real_repo_path(), self.editor_file_path.clone())
+        else {
+            return;
+        };
+        let source = self.editor_buffer_input.read(cx).text().to_owned();
+        let seq = self.file_viewer_seq;
+        let dark = active_palette().resolved.is_dark();
+        let is_md = gitrust_core::markdown::is_markdown_path(&path);
+        self.editor_preview_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(40))
+                .await;
+            let path_bg = path.clone();
+            let source_bg = source.clone();
+            let highlight = cx
+                .background_executor()
+                .spawn(async move {
+                    gitrust_core::highlight_document(
+                        &path_bg,
+                        &source_bg,
+                        dark,
+                        gitrust_core::SyntaxHighlightConfig::default(),
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.file_viewer_seq == seq && ws.editor_buffer_input.read(cx).text() == source {
+                    ws.editor_buffer_input.update(cx, |field, cx| {
+                        field.set_code_highlight(highlight.lines, cx);
+                    });
+                }
+            });
+            if is_md {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(40))
+                    .await;
+                let document = cx
+                    .background_executor()
+                    .spawn(async move {
+                        gitrust_core::markdown::load_document(&root, &path, &source, dark)
+                    })
+                    .await;
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.file_viewer_seq == seq {
+                        let old_len = ws.editor_markdown.blocks.len();
+                        let len = document.blocks.len();
+                        if old_len == 0 {
+                            ws.editor_markdown_list.reset(len);
+                        } else if len != old_len {
+                            let retained = len.min(old_len);
+                            ws.editor_markdown_list
+                                .splice(retained..old_len, len - retained);
+                        }
+                        ws.editor_markdown = std::sync::Arc::new(document);
+                        cx.notify();
+                    }
+                });
+            }
+        }));
+    }
+
     pub(crate) fn save_active_project_file(&mut self, cx: &mut Context<Self>) {
         self.save_active_project_file_then(None, cx);
     }
@@ -1875,34 +2406,43 @@ impl CockpitWorkspace {
         pending_after: Option<PendingDirtyAction>,
         cx: &mut Context<Self>,
     ) {
+        if !self.editor_edit_mode {
+            return;
+        }
         let (Some(repo_path), Some(rel_path)) =
             (self.active_real_repo_path(), self.editor_file_path.clone())
         else {
             return;
         };
         let text = self.editor_buffer_input.read(cx).text().to_string();
-        let is_md = rel_path.to_ascii_lowercase().ends_with(".md");
+        let crlf = self.editor_crlf;
         self.spawn_repo_write(
             format!("Saving {rel_path}..."),
             move || {
-                write_project_file(&repo_path, &rel_path, &text)?;
-                let md_blocks = if is_md {
-                    parse_markdown_document(&text)
+                let disk = if crlf {
+                    text.replace("\r\n", "\n").replace('\n', "\r\n")
                 } else {
-                    Vec::new()
+                    text.clone()
                 };
+                write_project_file(&repo_path, &rel_path, &disk)?;
                 let gutter = load_file_gutter_diff(&repo_path, &rel_path).unwrap_or_default();
-                Ok::<_, gitrust_core::CoreError>((rel_path, text, md_blocks, gutter))
+                Ok::<_, gitrust_core::CoreError>((rel_path, text, gutter))
             },
             move |ws, res, cx| match res {
-                Ok((rel_path, text, md_blocks, gutter)) => {
+                Ok((rel_path, text, gutter)) => {
+                    if ws.editor_file_path.as_deref() != Some(rel_path.as_str()) {
+                        return;
+                    }
+                    ws.editor_dirty = ws.editor_buffer_input.read(cx).text() != text;
                     ws.editor_file_content = text;
-                    ws.editor_markdown_blocks = md_blocks;
-                    ws.editor_dirty = false;
+                    ws.editor_buffer_input
+                        .update(cx, |f, cx| f.set_code_markers(&gutter, cx));
                     ws.editor_gutter_diff = gutter;
                     ws.push_ok_notice(format!("Saved {rel_path}"), cx);
                     ws.refresh_active_repo(cx);
-                    if let Some(pending) = pending_after {
+                    if !ws.editor_dirty
+                        && let Some(pending) = pending_after
+                    {
                         ws.execute_pending_dirty_action(pending, None, cx);
                     }
                 }
@@ -1913,24 +2453,25 @@ impl CockpitWorkspace {
     }
 
     pub(crate) fn revert_active_editor_hunk(&mut self, hunk_idx: usize, cx: &mut Context<Self>) {
-        let (Some(repo_path), Some(rel_path)) =
-            (self.active_real_repo_path(), self.editor_file_path.clone())
+        let Some(hunk) = self
+            .editor_gutter_diff
+            .hunks
+            .iter()
+            .find(|hunk| hunk.hunk_index == hunk_idx)
         else {
             return;
         };
-        self.spawn_repo_write(
-            format!("Reverting hunk #{} in {rel_path}...", hunk_idx + 1),
-            move || revert_editor_hunk(&repo_path, &rel_path, hunk_idx).map(|()| rel_path),
-            move |ws, res, cx| match res {
-                Ok(rel_path) => {
-                    ws.open_project_file_in_viewer(&rel_path, cx);
-                    ws.push_ok_notice(format!("Reverted hunk #{} in {rel_path}", hunk_idx + 1), cx);
-                    ws.refresh_active_repo(cx);
-                }
-                Err(err) => ws.push_error_notice(err.to_string(), cx),
-            },
-            cx,
-        );
+        let text = self.editor_buffer_input.read(cx).text();
+        if text != self.editor_file_content {
+            self.push_warn_notice("Save or undo local edits before reverting a Git hunk", cx);
+            return;
+        }
+        match gitrust_core::analysis::rollback_hunk_in_text(text, hunk) {
+            Ok(text) => self
+                .editor_buffer_input
+                .update(cx, |f, cx| f.set_text(text, cx)),
+            Err(err) => self.push_error_notice(err.to_string(), cx),
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1948,6 +2489,253 @@ impl CockpitWorkspace {
         let is_tr = locale == Locale::Tr;
 
         match overlay {
+            ActiveOverlay::RemoveWorktreeDialog {
+                path,
+                branch,
+                dirty_count,
+                force,
+                delete_branch,
+            } => {
+                let can_delete_branch = !branch.starts_with("HEAD") && branch != "(bare)";
+                let card = Self::dialog_card(460.0)
+                    .child(Self::dialog_title(if is_tr {
+                        "Worktree’yi kaldır"
+                    } else {
+                        "Remove linked worktree"
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted.gpui())
+                            .child(path.clone()),
+                    )
+                    .when(dirty_count > 0, |el| {
+                        el.child(div().text_sm().text_color(palette.warning.gpui()).child(
+                            if is_tr {
+                                format!("{dirty_count} dosyada commit edilmemiş değişiklik var.")
+                            } else {
+                                format!("{dirty_count} file(s) have uncommitted changes.")
+                            },
+                        ))
+                    })
+                    .child(Self::action_chip(
+                        "worktree-force",
+                        if is_tr {
+                            "Değişiklikleri silerek kaldır"
+                        } else {
+                            "Force removal (discard changes)"
+                        },
+                        force,
+                        force,
+                        cx.listener(|ws, _, _, cx| {
+                            if let Some(ActiveOverlay::RemoveWorktreeDialog { force, .. }) =
+                                &mut ws.overlay
+                            {
+                                *force = !*force;
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                    .when(can_delete_branch, |el| {
+                        el.child(Self::action_chip(
+                            "worktree-delete-branch",
+                            if is_tr {
+                                "Yerel branch’i de sil"
+                            } else {
+                                "Also delete local branch"
+                            },
+                            delete_branch,
+                            false,
+                            cx.listener(|ws, _, _, cx| {
+                                if let Some(ActiveOverlay::RemoveWorktreeDialog {
+                                    delete_branch,
+                                    ..
+                                }) = &mut ws.overlay
+                                {
+                                    *delete_branch = !*delete_branch;
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(Self::dialog_cancel_btn(is_tr, cx))
+                            .when(dirty_count == 0 || force, |el| {
+                                el.child(Self::dialog_primary_btn(
+                                    "remove-worktree-submit",
+                                    if is_tr { "Kaldır" } else { "Remove" },
+                                    cx.listener(move |ws, _, window, cx| {
+                                        ws.overlay = None;
+                                        ws.execute_command(
+                                            CommandId::ExecuteRemoveWorktree {
+                                                path: path.clone(),
+                                                delete_branch: (delete_branch && can_delete_branch)
+                                                    .then(|| branch.clone()),
+                                                force,
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            }),
+                    );
+                Some(Self::dialog_backdrop(card, cx))
+            }
+            ActiveOverlay::ContainerImportDialog {
+                containers,
+                selected,
+                target_group,
+            } => {
+                let entries: Vec<_> = containers
+                    .iter()
+                    .flat_map(|(name, report)| {
+                        report.discovered.iter().map(move |repo| {
+                            (
+                                name.clone(),
+                                repo.display_name.clone(),
+                                repo.relative_path.display().to_string(),
+                            )
+                        })
+                    })
+                    .collect();
+                let count = entries.len();
+                let any_selected = selected.iter().any(|&value| value);
+                let truncated = containers.iter().any(|(_, report)| report.truncated);
+                let list = gpui::uniform_list(
+                    "container-import-list",
+                    count,
+                    cx.processor(move |ws, range: std::ops::Range<usize>, _, cx| {
+                        let Some(ActiveOverlay::ContainerImportDialog { selected, .. }) =
+                            &ws.overlay
+                        else {
+                            return Vec::new();
+                        };
+                        range
+                            .filter_map(|index| entries.get(index).map(|entry| (index, entry)))
+                            .map(|(index, (folder, name, path))| {
+                                let checked = selected.get(index).copied().unwrap_or(false);
+                                div()
+                                    .id(("container-entry", index))
+                                    .w_full()
+                                    .h(px(26.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .px(px(5.0))
+                                    .cursor_pointer()
+                                    .hover(|el| el.bg(palette.hover.gpui()))
+                                    .text_xs()
+                                    .text_color(palette.text.gpui())
+                                    .child(if checked { "☑" } else { "☐" })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(format!("{name} · {folder}/{path}")),
+                                    )
+                                    .on_click(cx.listener(move |ws, _, _, cx| {
+                                        if let Some(ActiveOverlay::ContainerImportDialog {
+                                            selected,
+                                            ..
+                                        }) = &mut ws.overlay
+                                            && let Some(value) = selected.get_mut(index)
+                                        {
+                                            *value = !*value;
+                                            cx.notify();
+                                        }
+                                    }))
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .h(px((count.min(9) as f32 * 26.0).max(26.0)));
+                let selected_label = format!(
+                    "{} / {count}",
+                    selected.iter().filter(|&&value| value).count()
+                );
+                let card = Self::dialog_card(510.0).child(Self::dialog_title(if is_tr { "Klasörde depolar bulundu" } else { "Repositories found in folder" }))
+                    .child(div().text_xs().text_color(palette.muted.gpui()).child(if target_group.is_some() {
+                        if is_tr { "Seçili depolar hedef gruba eklenir." } else { "Selected repositories will be added to the target group." }
+                    } else if is_tr { "Her klasör için bir depo grubu oluşturulur." } else { "A repository group will be created for each folder." }))
+                    .when(truncated, |el| el.child(div().text_xs().text_color(palette.warning.gpui()).child(if is_tr { "Tarama sınırına ulaşıldı." } else { "The directory scan limit was reached." })))
+                    .child(list).child(div().flex().justify_end().items_center().gap(px(6.0))
+                        .child(div().text_xs().text_color(palette.muted.gpui()).child(selected_label))
+                        .child(Self::dialog_cancel_btn(is_tr, cx))
+                        .when(any_selected, |el| el.child(Self::dialog_primary_btn("container-import-confirm", if is_tr { "İçe aktar" } else { "Import" }, cx.listener(move |ws, _, _, cx| {
+                            let Some(ActiveOverlay::ContainerImportDialog { containers, selected, target_group }) = ws.overlay.take() else { return; };
+                            let registry = ws.registry.clone();
+                            ws.spawn_repo_write("Importing repositories…", move || {
+                                let mut choices = selected.into_iter();
+                                let mut count = 0;
+                                for (name, report) in containers {
+                                    let entries = report.discovered.into_iter().filter(|_| choices.next().unwrap_or(false)).collect();
+                                    let group = target_group.map_or_else(|| gitrust_core::registry::BatchGroup::Named(name), gitrust_core::registry::BatchGroup::Existing);
+                                    count += registry.register_batch(entries, Some(group), None)?.len();
+                                }
+                                Ok::<_, gitrust_core::CoreError>(count)
+                            }, |ws, outcome, cx| match outcome {
+                                Ok(count) => { ws.reload_registered_repos(None, cx); ws.push_ok_notice(format!("Imported {count} repositories"), cx); }
+                                Err(err) => { ws.reload_registered_repos(None, cx); ws.push_error_notice(err.to_string(), cx); }
+                            }, cx);
+                        })))));
+                Some(Self::dialog_backdrop(card, cx))
+            }
+            ActiveOverlay::ProjectEntryDialog { path, action } => {
+                use gitrust_core::project_files::ProjectEntryAction;
+                let title = match action {
+                    ProjectEntryAction::CreateFile => {
+                        if is_tr {
+                            "Yeni dosya"
+                        } else {
+                            "New file"
+                        }
+                    }
+                    ProjectEntryAction::CreateDirectory => {
+                        if is_tr {
+                            "Yeni klasör"
+                        } else {
+                            "New folder"
+                        }
+                    }
+                    ProjectEntryAction::Rename { .. } => {
+                        if is_tr {
+                            "Yeniden adlandır"
+                        } else {
+                            "Rename"
+                        }
+                    }
+                    ProjectEntryAction::Delete => return None,
+                };
+                let card = Self::dialog_card(380.0)
+                    .child(Self::dialog_title(title))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted.gpui())
+                            .child(if path.is_empty() { "/".into() } else { path }),
+                    )
+                    .child(self.dialog_primary_input.clone())
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(Self::dialog_cancel_btn(is_tr, cx))
+                            .child(Self::dialog_primary_btn(
+                                "project-entry-submit",
+                                if is_tr { "Uygula" } else { "Apply" },
+                                cx.listener(|ws, _, window, cx| {
+                                    ws.execute_command(CommandId::SubmitProjectEntry, window, cx);
+                                }),
+                            )),
+                    );
+                Some(Self::dialog_backdrop(card, cx))
+            }
             ActiveOverlay::GroupDialog { rename_id } => {
                 let title = match (rename_id.is_some(), is_tr) {
                     (true, true) => "Depo Grubunu Yeniden Adlandır",
@@ -2087,15 +2875,17 @@ impl CockpitWorkspace {
                 let selected_grp = selected;
                 let pname_grp = parent_name.clone();
 
-                let card =
-                    Self::dialog_card(500.0)
-                        .child(Self::dialog_title(if is_tr {
-                            "İç İçe Alt Depolar Bulundu"
-                        } else {
-                            "Nested Repositories Discovered"
-                        }))
-                        .child(div().text_xs().text_color(palette.muted.gpui()).child(
-                            if truncated {
+                let card = Self::dialog_card(500.0)
+                    .child(Self::dialog_title(if is_tr {
+                        "İç İçe Alt Depolar Bulundu"
+                    } else {
+                        "Nested Repositories Discovered"
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted.gpui())
+                            .child(if truncated {
                                 format!(
                                     "{parent_name} — {} repo(s) found (directory budget reached)",
                                     discovered_tree.len()
@@ -2105,78 +2895,68 @@ impl CockpitWorkspace {
                                     "{parent_name} — {} nested repo(s) found",
                                     discovered_tree.len()
                                 )
-                            },
-                        ))
-                        .child(rows)
-                        .child(
-                            div()
-                                .flex()
-                                .justify_end()
-                                .gap(px(6.0))
-                                .pt(px(4.0))
-                                .child(Self::dialog_cancel_btn(is_tr, cx))
-                                .child(Self::dialog_secondary_btn(
-                                    "op-nested-as-group",
-                                    if is_tr {
-                                        "Ayrı Grup Olarak Ekle"
-                                    } else {
-                                        "Add as Separate Group"
-                                    },
-                                    cx.listener(move |this, _, _, cx| {
-                                        let chosen: Vec<&DiscoveredRepo> = discovered_grp
-                                            .iter()
-                                            .enumerate()
-                                            .filter(|(i, _)| {
-                                                selected_grp.get(*i).copied().unwrap_or(false)
-                                            })
-                                            .map(|(_, r)| r)
-                                            .collect();
-                                        if let Ok(group) =
-                                            this.registry.create_group(format!("{pname_grp} · Sub"))
-                                        {
-                                            for repo in chosen {
-                                                if let Ok(rec) =
-                                                    add_local_repo(&this.registry, &repo.root)
-                                                {
-                                                    let _ = this
-                                                        .registry
-                                                        .add_worktree_to_group(group.id, rec.id);
-                                                }
-                                            }
-                                        }
-                                        this.overlay = None;
-                                        this.reload_registered_repos(None, cx);
-                                        this.reload_repo_groups(cx);
-                                    }),
-                                ))
-                                .child(Self::dialog_primary_btn(
-                                    "op-nested-as-tree",
-                                    if is_tr {
-                                        "Alt Ağaç Olarak Bağla"
-                                    } else {
-                                        "Attach as Nested Tree"
-                                    },
-                                    cx.listener(move |this, _, _, cx| {
-                                        for (i, repo) in discovered_tree.iter().enumerate() {
-                                            if !selected_tree.get(i).copied().unwrap_or(false) {
-                                                continue;
-                                            }
-                                            if let Ok(rec) =
-                                                add_local_repo(&this.registry, &repo.root)
-                                            {
-                                                let _ = this.registry.record_nested_repo(
-                                                    parent_worktree_id,
-                                                    rec.id,
-                                                    &repo.relative_path,
-                                                );
-                                            }
-                                        }
-                                        this.overlay = None;
-                                        this.reload_registered_repos(None, cx);
-                                        this.reload_repo_groups(cx);
-                                    }),
-                                )),
-                        );
+                            }),
+                    )
+                    .child(rows)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .pt(px(4.0))
+                            .child(Self::dialog_cancel_btn(is_tr, cx))
+                            .child(Self::dialog_secondary_btn(
+                                "op-nested-as-group",
+                                if is_tr {
+                                    "Ayrı Grup Olarak Ekle"
+                                } else {
+                                    "Add as Separate Group"
+                                },
+                                cx.listener(move |this, _, _, cx| {
+                                    let chosen: Vec<DiscoveredRepo> = discovered_grp
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i, _)| {
+                                            selected_grp.get(*i).copied().unwrap_or(false)
+                                        })
+                                        .map(|(_, r)| r.clone())
+                                        .collect();
+                                    this.overlay = None;
+                                    let group = gitrust_core::registry::BatchGroup::Named(format!(
+                                        "{pname_grp} · Sub"
+                                    ));
+                                    match this.registry.register_batch(chosen, Some(group), None) {
+                                        Ok(_) => this.reload_registered_repos(None, cx),
+                                        Err(err) => this.push_error_notice(err.to_string(), cx),
+                                    }
+                                }),
+                            ))
+                            .child(Self::dialog_primary_btn(
+                                "op-nested-as-tree",
+                                if is_tr {
+                                    "Alt Ağaç Olarak Bağla"
+                                } else {
+                                    "Attach as Nested Tree"
+                                },
+                                cx.listener(move |this, _, _, cx| {
+                                    let chosen = discovered_tree
+                                        .iter()
+                                        .zip(&selected_tree)
+                                        .filter(|(_, selected)| **selected)
+                                        .map(|(repo, _)| repo.clone())
+                                        .collect();
+                                    this.overlay = None;
+                                    match this.registry.register_batch(
+                                        chosen,
+                                        None,
+                                        Some(parent_worktree_id),
+                                    ) {
+                                        Ok(_) => this.reload_registered_repos(None, cx),
+                                        Err(err) => this.push_error_notice(err.to_string(), cx),
+                                    }
+                                }),
+                            )),
+                    );
                 Some(Self::dialog_backdrop(card, cx))
             }
 
@@ -2199,15 +2979,20 @@ impl CockpitWorkspace {
                             .text_xs()
                             .text_color(palette.muted.gpui())
                             .child(if is_tr {
-                                "Depolar eşzamanlı olarak fetch ediliyor..."
+                                format!("Fetch sürüyor · {} tamamlandı", results.len())
                             } else {
-                                "Fetching repositories concurrently with error isolation..."
+                                format!("Fetching · {} completed", results.len())
                             }),
                     );
-                } else {
+                }
+                {
                     for (idx, item) in results.iter().enumerate() {
-                        let is_ok = item.outcome.is_ok();
+                        let is_ok = item
+                            .outcome
+                            .as_ref()
+                            .is_ok_and(|sum| sum.warnings.is_empty());
                         let detail = match &item.outcome {
+                            Ok(sum) if !sum.warnings.is_empty() => sum.warnings.join(" · "),
                             Ok(sum) => format!(
                                 "OK ({} updated, {} new, {} pruned)",
                                 sum.updated_branches + sum.updated_tags,
@@ -2259,7 +3044,7 @@ impl CockpitWorkspace {
                                                 .child(detail),
                                         ),
                                 )
-                                .when(!is_ok, |el| {
+                                .when(!running && !is_ok, |el| {
                                     el.child(Self::dialog_secondary_btn(
                                         ("op-bf-retry", idx),
                                         if is_tr { "Tekrar Dene" } else { "Retry" },
@@ -2460,6 +3245,42 @@ impl CockpitWorkspace {
                                 plan.remote_main_ahead_of_local_main, plan.main_branch
                             )),
                     );
+                }
+
+                let (incoming, conflicts) = if use_remote_main {
+                    (
+                        &plan.remote_incoming_commits,
+                        plan.remote_merge_conflict_preview,
+                    )
+                } else {
+                    (&plan.incoming_commits, plan.merge_conflict_preview)
+                };
+                if !incoming.is_empty() {
+                    card = card.child(
+                        div()
+                            .id("worktree-incoming-commits")
+                            .max_h(px(90.0))
+                            .overflow_y_scroll()
+                            .p(px(5.0))
+                            .text_xs()
+                            .text_color(palette.muted.gpui())
+                            .flex()
+                            .flex_col()
+                            .children(incoming.iter().map(|commit| {
+                                div()
+                                    .truncate()
+                                    .child(format!("{} · {}", commit.short_sha, commit.summary))
+                            })),
+                    );
+                }
+                if conflicts == Some(true) {
+                    card = card.child(div().text_xs().text_color(palette.warning.gpui()).child(
+                        if is_tr {
+                            "Commit önizlemesi merge çakışması gösteriyor."
+                        } else {
+                            "The commit preview predicts merge conflicts."
+                        },
+                    ));
                 }
 
                 for (strat, label, desc) in [

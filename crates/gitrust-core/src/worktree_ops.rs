@@ -7,10 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::conflicts::{InProgressOpKind, detect_in_progress_op};
 use crate::error::{CoreError, CoreResult};
-use crate::git_cli::GitCommand;
+use crate::git_cli::{CancellationToken, GitCommand};
 use crate::platform::strip_verbatim_prefix;
 use crate::runtime::repo_write_lock;
-use crate::status::read_working_tree_status;
+use crate::status::{read_local_changes_count, read_working_tree_status};
 use crate::worktree::resolve_git_dirs;
 
 /// Rich metadata for a Git worktree discovered via `git worktree list --porcelain`.
@@ -55,6 +55,10 @@ pub struct WorktreeSyncPlan {
     pub remote_main_ahead_of_local_main: u32,
     pub dirty_count: usize,
     pub recommended: WorktreeSyncStrategy,
+    pub incoming_commits: Vec<crate::history::CommitRecord>,
+    pub merge_conflict_preview: Option<bool>,
+    pub remote_incoming_commits: Vec<crate::history::CommitRecord>,
+    pub remote_merge_conflict_preview: Option<bool>,
 }
 
 /// Outcome of executing a worktree sync operation.
@@ -74,49 +78,103 @@ pub enum WorktreeSyncOutcome {
 /// Lists all worktrees belonging to the repository containing `repo_root`, including lock and
 /// prune flags from `git worktree list --porcelain`.
 pub fn list_worktrees_detailed(repo_root: &Path) -> CoreResult<Vec<DetailedWorktreeInfo>> {
-    let stdout = GitCommand::in_repo(repo_root)
-        .args(["worktree", "list", "--porcelain"])
-        .run_stdout_string()?;
-
-    let mut items = parse_worktree_porcelain(&stdout);
-    let main_branch = items
-        .iter()
-        .find(|w| w.is_main && !w.is_detached && !w.is_bare)
-        .map(|w| w.branch.clone());
-
-    for item in &mut items {
-        if item.is_bare || !item.path.exists() {
-            continue;
-        }
-        if let Ok(status) = read_working_tree_status(&item.path) {
-            item.dirty_count = status.entries.len();
-            item.conflict_count = status
-                .entries
-                .iter()
-                .filter(|e| e.primary_status() == crate::status::FileStatusKind::Conflicted)
-                .count();
-        }
-        if let Ok(Some(op)) = detect_in_progress_op(&item.path) {
-            item.in_progress_op = Some(op.kind);
-            if item.conflict_count == 0 {
-                item.conflict_count = op.conflicted_files.len();
-            }
-        }
-        if !item.is_main
-            && let Some(ref main_br) = main_branch
-            && let Ok((behind, ahead)) = rev_list_left_right(&item.path, main_br, "HEAD")
-        {
-            item.behind_main = behind;
-            item.ahead_of_main = ahead;
-        }
-    }
-
+    let mut items = list_worktrees_porcelain_z(repo_root)?;
+    read_worktree_metrics(&mut items, None);
     Ok(items)
 }
 
+pub fn list_worktrees_porcelain_z(repo_root: &Path) -> CoreResult<Vec<DetailedWorktreeInfo>> {
+    let git = GitCommand::in_repo(repo_root)
+        .read_only()
+        .args(["worktree", "list", "--porcelain"]);
+    let stdout = match git.clone().arg("-z").run_checked() {
+        Ok(output) => output.stdout,
+        Err(CoreError::GitCommandFailed { stderr, .. })
+            if stderr.contains("unknown switch") || stderr.contains("unknown option") =>
+        {
+            git.run_checked()?.stdout
+        }
+        Err(err) => return Err(err),
+    };
+    let mut items = if stdout.contains(&0) {
+        parse_worktree_fields(stdout.split(|byte| *byte == 0).map(String::from_utf8_lossy))
+    } else {
+        parse_worktree_porcelain(&String::from_utf8_lossy(&stdout))
+    };
+    if let Some(wsl) = crate::wsl::for_repo(repo_root) {
+        for item in &mut items {
+            item.path = wsl.repository_path(&item.path.to_string_lossy());
+        }
+    }
+    Ok(items)
+}
+
+pub fn read_worktree_metrics(
+    items: &mut [DetailedWorktreeInfo],
+    cancel: Option<&CancellationToken>,
+) {
+    let main_oid = items
+        .iter()
+        .find(|w| w.is_main && !w.is_bare)
+        .map(|w| w.head_sha.clone());
+    if items.is_empty() {
+        return;
+    }
+    let worker_count = items.len().min(4);
+    let queue = std::sync::Mutex::new(items.iter_mut());
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let queue = &queue;
+            let main_oid = main_oid.as_deref();
+            scope.spawn(move || {
+                while !cancel.is_some_and(CancellationToken::is_cancelled) {
+                    let next = queue
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .next();
+                    let Some(item) = next else {
+                        break;
+                    };
+                    collect_worktree_metrics(item, main_oid);
+                }
+            });
+        }
+    });
+}
+
+fn collect_worktree_metrics(item: &mut DetailedWorktreeInfo, main_oid: Option<&str>) {
+    if item.is_bare || item.is_prunable || !item.path.exists() {
+        return;
+    }
+    if let Ok((dirty, conflicts)) = read_local_changes_count(&item.path) {
+        item.dirty_count = dirty;
+        item.conflict_count = conflicts;
+    }
+    if let Ok(Some(op)) = detect_in_progress_op(&item.path) {
+        item.in_progress_op = Some(op.kind);
+        if item.conflict_count == 0 {
+            item.conflict_count = op.conflicted_files.len();
+        }
+    }
+    if !item.is_main
+        && let Some(main_oid) = main_oid
+        && main_oid != item.head_sha
+        && let Ok((behind, ahead)) = rev_list_left_right(&item.path, main_oid, "HEAD")
+    {
+        item.behind_main = behind;
+        item.ahead_of_main = ahead;
+    }
+}
+
 /// Parses raw `git worktree list --porcelain` output into [`DetailedWorktreeInfo`] records.
-#[allow(clippy::too_many_lines)]
 pub fn parse_worktree_porcelain(stdout: &str) -> Vec<DetailedWorktreeInfo> {
+    parse_worktree_fields(stdout.lines())
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_worktree_fields<T: AsRef<str>>(
+    fields: impl IntoIterator<Item = T>,
+) -> Vec<DetailedWorktreeInfo> {
     let mut items = Vec::new();
     let mut path: Option<PathBuf> = None;
     let mut head_sha = String::new();
@@ -150,7 +208,7 @@ pub fn parse_worktree_porcelain(stdout: &str) -> Vec<DetailedWorktreeInfo> {
                 "(bare)".to_string()
             } else if branch.is_empty() {
                 if *is_detached {
-                    format!("HEAD ({head_sha})")
+                    format!("HEAD ({})", head_sha.chars().take(7).collect::<String>())
                 } else {
                     "HEAD".to_string()
                 }
@@ -186,8 +244,9 @@ pub fn parse_worktree_porcelain(stdout: &str) -> Vec<DetailedWorktreeInfo> {
         *prunable_reason = None;
     };
 
-    for line in stdout.lines() {
-        if line.trim().is_empty() {
+    for field in fields {
+        let line = field.as_ref();
+        if line.is_empty() {
             flush(
                 &mut items,
                 &mut path,
@@ -203,9 +262,9 @@ pub fn parse_worktree_porcelain(stdout: &str) -> Vec<DetailedWorktreeInfo> {
             continue;
         }
         if let Some(p) = line.strip_prefix("worktree ") {
-            path = Some(PathBuf::from(p.trim()));
+            path = Some(PathBuf::from(p));
         } else if let Some(sha) = line.strip_prefix("HEAD ") {
-            head_sha = sha.trim().chars().take(7).collect();
+            head_sha = sha.trim().to_string();
         } else if let Some(br) = line.strip_prefix("branch ") {
             let trimmed = br.trim();
             branch = trimmed
@@ -220,17 +279,15 @@ pub fn parse_worktree_porcelain(stdout: &str) -> Vec<DetailedWorktreeInfo> {
             is_locked = true;
         } else if let Some(reason) = line.strip_prefix("locked ") {
             is_locked = true;
-            let trimmed = reason.trim();
-            if !trimmed.is_empty() {
-                lock_reason = Some(trimmed.to_string());
+            if !reason.is_empty() {
+                lock_reason = Some(reason.to_string());
             }
         } else if line.trim() == "prunable" {
             is_prunable = true;
         } else if let Some(reason) = line.strip_prefix("prunable ") {
             is_prunable = true;
-            let trimmed = reason.trim();
-            if !trimmed.is_empty() {
-                prunable_reason = Some(trimmed.to_string());
+            if !reason.is_empty() {
+                prunable_reason = Some(reason.to_string());
             }
         }
     }
@@ -408,8 +465,7 @@ pub fn plan_sync_with_main_worktree(
         .run_stdout_string()
         .map_or_else(|_| "main".to_string(), |s| s.trim().to_string());
 
-    let (behind_main, ahead_of_main) =
-        rev_list_left_right(worktree_path, &main_branch, "HEAD").unwrap_or((0, 0));
+    let (behind_main, ahead_of_main) = rev_list_left_right(worktree_path, &main_branch, "HEAD")?;
 
     let remote_main_ref = GitCommand::in_repo(main_repo_root)
         .args(["rev-parse", "--abbrev-ref", &format!("{main_branch}@{{u}}")])
@@ -423,15 +479,22 @@ pub fn plan_sync_with_main_worktree(
         .and_then(|remote_ref| rev_list_left_right(main_repo_root, &main_branch, remote_ref).ok())
         .map_or(0, |(_, ahead)| ahead);
 
-    let dirty_count = read_working_tree_status(worktree_path).map_or(0, |st| st.entries.len());
+    let status = read_working_tree_status(worktree_path)?;
+    let dirty_count = status.entries.len();
 
     let recommended = if ahead_of_main == 0 && dirty_count == 0 {
         WorktreeSyncStrategy::FastForward
-    } else if ahead_of_main > 0 {
+    } else if ahead_of_main > 0 && status.upstream.is_none() && worktree_branch != "HEAD" {
         WorktreeSyncStrategy::RebaseAutostash
     } else {
         WorktreeSyncStrategy::Merge
     };
+    let (incoming_commits, merge_conflict_preview) = preview_sync(worktree_path, &main_branch)?;
+    let (remote_incoming_commits, remote_merge_conflict_preview) = remote_main_ref
+        .as_deref()
+        .map(|target| preview_sync(worktree_path, target))
+        .transpose()?
+        .unwrap_or_default();
 
     Ok(WorktreeSyncPlan {
         worktree_path: strip_verbatim_prefix(worktree_path),
@@ -443,7 +506,45 @@ pub fn plan_sync_with_main_worktree(
         remote_main_ahead_of_local_main,
         dirty_count,
         recommended,
+        incoming_commits,
+        merge_conflict_preview,
+        remote_incoming_commits,
+        remote_merge_conflict_preview,
     })
+}
+
+fn preview_sync(
+    repo: &Path,
+    target: &str,
+) -> CoreResult<(Vec<crate::history::CommitRecord>, Option<bool>)> {
+    let preview = crate::advanced_git::preview_merge(repo, target)?;
+    if preview.can_fast_forward || preview.already_up_to_date {
+        return Ok((preview.commits_to_merge, Some(false)));
+    }
+    let target_oid = GitCommand::in_repo(repo)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{target}^{{commit}}"),
+        ])
+        .run_stdout_string()?;
+    let out = GitCommand::in_repo(repo)
+        .read_only()
+        .args([
+            "merge-tree",
+            "--write-tree",
+            "--name-only",
+            "HEAD",
+            target_oid.trim(),
+        ])
+        .output_capped(2048)?;
+    let conflicts = match out.exit_code {
+        Some(0) => Some(false),
+        Some(1) if !out.stdout.is_empty() => Some(true),
+        _ => None,
+    };
+    Ok((preview.commits_to_merge, conflicts))
 }
 
 /// Executes a synchronization strictly inside `worktree_path` against `target_ref` (either the
@@ -466,7 +567,12 @@ pub fn execute_sync_with_main_worktree(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let (behind, _) = rev_list_left_right(&dirs.worktree_root, target, "HEAD").unwrap_or((1, 0));
+    if detect_in_progress_op(&dirs.worktree_root)?.is_some() {
+        return Err(CoreError::invalid_input(
+            "finish the current Git operation before syncing worktrees",
+        ));
+    }
+    let (behind, _) = rev_list_left_right(&dirs.worktree_root, target, "HEAD")?;
     if behind == 0 {
         return Ok(WorktreeSyncOutcome::UpToDate);
     }
@@ -477,11 +583,19 @@ pub fn execute_sync_with_main_worktree(
         WorktreeSyncStrategy::Merge => vec!["merge", "--no-edit", "--", target],
     };
 
-    let out = GitCommand::in_repo(&dirs.worktree_root)
+    let mut command = GitCommand::in_repo(&dirs.worktree_root)
         .anchored_git_dir(&dirs.git_dir)
-        .env("GIT_EDITOR", "true")
-        .args(&args)
-        .output()?;
+        .args(["-c", "submodule.recurse=false"])
+        .env("GIT_EDITOR", "true");
+    if let Ok(branch) = GitCommand::in_repo(&dirs.worktree_root)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .run_stdout_string()
+    {
+        command = command
+            .arg("-c")
+            .arg(format!("branch.{}.mergeoptions=", branch.trim()));
+    }
+    let out = command.args(&args).output()?;
 
     if out.success() {
         return Ok(WorktreeSyncOutcome::Synced {

@@ -4,8 +4,9 @@
 
 #[cfg(feature = "gui")]
 use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, ParentElement, PathBuilder,
-    StatefulInteractiveElement, Styled, Window, canvas, div, point, prelude::FluentBuilder, px,
+    Bounds, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, PathBuilder,
+    StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, prelude::FluentBuilder,
+    px, size,
 };
 
 #[cfg(feature = "gui")]
@@ -41,6 +42,19 @@ impl CockpitWorkspace {
         let locale = active_locale();
         let has_more = self.history_has_more;
         let count = self.commits.len();
+        let max_lanes = self
+            .commits
+            .iter()
+            .map(|commit| {
+                commit
+                    .graph
+                    .as_ref()
+                    .map_or(commit.lane + 1, |graph| graph.active_lane_count)
+            })
+            .max()
+            .unwrap_or(1);
+        let graph_span = max_lanes.clamp(1, 8) as f32 * LANE_SPACING_PX;
+        let lane_spacing = graph_span / max_lanes as f32;
         let active_filter = !self.history_search_input.read(cx).text().trim().is_empty();
 
         let all_branches_scope =
@@ -210,7 +224,7 @@ impl CockpitWorkspace {
             "virtual-commit-log",
             count,
             &self.log_list_state,
-            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 let palette = active_palette();
                 let mut rows = Vec::with_capacity(range.len());
 
@@ -232,11 +246,7 @@ impl CockpitWorkspace {
                     let graph_opt = commit.graph.clone();
                     let fallback_lane = commit.lane;
                     let is_head_row = commit.refs.iter().any(|(k, _)| *k == RefKind::Head);
-                    let lane_count = graph_opt
-                        .as_ref()
-                        .map_or(fallback_lane + 1, |g| g.active_lane_count)
-                        .clamp(1, 8);
-                    let graph_w = GRAPH_LEFT_PAD_PX * 2.0 + (lane_count as f32) * LANE_SPACING_PX;
+                    let graph_w = GRAPH_LEFT_PAD_PX * 2.0 + graph_span;
                     let lane_palette = palette.graph_lanes;
                     let panel_bg = if selected {
                         palette.select_soft.gpui()
@@ -247,42 +257,39 @@ impl CockpitWorkspace {
                     let graph_canvas = canvas(
                         |_, _, _| (),
                         move |bounds, (), window, _| {
+                            let scale = window.scale_factor();
+                            let snap = |raw: f32| px((raw * scale).round() / scale);
+                            let rail_width = snap(1.75).max(px(1.0 / scale));
                             let x_for = |lane: usize| -> gpui::Pixels {
                                 let raw = f32::from(bounds.origin.x)
                                     + GRAPH_LEFT_PAD_PX
-                                    + (lane as f32) * LANE_SPACING_PX;
-                                px(raw.round())
+                                    + (lane as f32) * lane_spacing;
+                                snap(raw) + rail_width / 2.0
                             };
                             let top_y = bounds.origin.y;
-                            let mid_y = px((f32::from(bounds.origin.y)
-                                + f32::from(bounds.size.height) * 0.5)
-                                .round());
+                            let mid_y = snap(f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5);
                             let bot_y = bounds.origin.y + bounds.size.height;
+                            let rail = |window: &mut Window, x, top, bottom, color| {
+                                window.paint_quad(fill(Bounds::new(point(x - rail_width / 2.0, top), size(rail_width, bottom - top)), color));
+                            };
 
                             if let Some(ref g) = graph_opt {
                                 // 1. Pass-through rails
                                 for &(lane_idx, color_idx) in &g.pass_through_lanes {
-                                    let x = x_for(lane_idx);
-                                    let mut pb = PathBuilder::stroke(px(1.75));
-                                    pb.move_to(point(x, top_y));
-                                    pb.line_to(point(x, bot_y));
-                                    if let Ok(path) = pb.build() {
-                                        window.paint_path(
-                                            path,
-                                            lane_palette[color_idx % lane_palette.len()].gpui(),
-                                        );
-                                    }
+                                    rail(window, x_for(lane_idx), top_y, bot_y, lane_palette[color_idx % lane_palette.len()].gpui());
                                 }
 
                                 // 2. Outgoing edges (straight or smooth cubic-bezier curves)
                                 for edge in &g.outgoing_edges {
                                     let x0 = x_for(edge.from_lane);
                                     let x1 = x_for(edge.to_lane);
-                                    let mut pb = PathBuilder::stroke(px(1.75));
-                                    pb.move_to(point(x0, mid_y));
+                                    let color = lane_palette[edge.color_idx % lane_palette.len()].gpui();
                                     if edge.from_lane == edge.to_lane {
-                                        pb.line_to(point(x1, bot_y));
-                                    } else {
+                                        rail(window, x0, mid_y, bot_y, color);
+                                        continue;
+                                    }
+                                    let mut pb = PathBuilder::stroke(rail_width);
+                                    pb.move_to(point(x0, mid_y));
                                         let ctrl_y =
                                             px(f32::midpoint(f32::from(mid_y), f32::from(bot_y)));
                                         pb.cubic_bezier_to(
@@ -290,28 +297,13 @@ impl CockpitWorkspace {
                                             point(x0, ctrl_y),
                                             point(x1, ctrl_y),
                                         );
-                                    }
                                     if let Ok(path) = pb.build() {
-                                        window.paint_path(
-                                            path,
-                                            lane_palette[edge.color_idx % lane_palette.len()]
-                                                .gpui(),
-                                        );
+                                        window.paint_path(path, color);
                                     }
                                 }
 
-                                // Incoming top stub into commit node (unless HEAD root)
-                                if !g.is_head {
-                                    let nx = x_for(g.lane);
-                                    let mut pb = PathBuilder::stroke(px(1.75));
-                                    pb.move_to(point(nx, top_y));
-                                    pb.line_to(point(nx, mid_y));
-                                    if let Ok(path) = pb.build() {
-                                        window.paint_path(
-                                            path,
-                                            lane_palette[g.color_idx % lane_palette.len()].gpui(),
-                                        );
-                                    }
+                                if g.has_incoming {
+                                    rail(window, x_for(g.lane), top_y, mid_y, lane_palette[g.color_idx % lane_palette.len()].gpui());
                                 }
 
                                 // 3. Commit node circle (+ double-ring halo for HEAD)

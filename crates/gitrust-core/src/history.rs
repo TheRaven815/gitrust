@@ -127,6 +127,7 @@ pub struct GraphRowLayout {
     pub lane: usize,
     pub color_idx: usize,
     pub is_head: bool,
+    pub has_incoming: bool,
     pub active_lane_count: usize,
     pub pass_through_lanes: Vec<(usize, usize)>,
     pub outgoing_edges: Vec<GraphEdge>,
@@ -425,10 +426,10 @@ pub fn compute_commit_graph(commits: &[CommitRecord]) -> Vec<GraphRowLayout> {
 
     for commit in commits {
         // Find existing lane expecting this commit SHA, or allocate first free slot.
-        let lane = if let Some(pos) = active_lanes
+        let incoming_lane = active_lanes
             .iter()
-            .position(|slot| slot.as_ref().is_some_and(|(sha, _)| sha == &commit.sha))
-        {
+            .position(|slot| slot.as_ref().is_some_and(|(sha, _)| sha == &commit.sha));
+        let lane = if let Some(pos) = incoming_lane {
             pos
         } else if let Some(free) = active_lanes.iter().position(Option::is_none) {
             let color = next_color;
@@ -539,6 +540,7 @@ pub fn compute_commit_graph(commits: &[CommitRecord]) -> Vec<GraphRowLayout> {
         }
 
         rows.push(GraphRowLayout {
+            has_incoming: incoming_lane.is_some(),
             lane,
             color_idx,
             is_head: commit.is_head,
@@ -872,7 +874,11 @@ fn parse_diff_tree_name_status_z(raw: &[u8]) -> Vec<CommitFileChange> {
                 files.push(CommitFileChange {
                     path: new_path,
                     old_path,
-                    status: FileStatusKind::Renamed,
+                    status: if code.starts_with('C') {
+                        FileStatusKind::Copied
+                    } else {
+                        FileStatusKind::Renamed
+                    },
                     additions: 0,
                     deletions: 0,
                 });
@@ -884,7 +890,7 @@ fn parse_diff_tree_name_status_z(raw: &[u8]) -> Vec<CommitFileChange> {
                 let status = match code.chars().next().unwrap_or('M') {
                     'A' => FileStatusKind::Added,
                     'D' => FileStatusKind::Deleted,
-                    'R' | 'C' => FileStatusKind::Renamed,
+                    'T' => FileStatusKind::TypeChanged,
                     _ => FileStatusKind::Modified,
                 };
                 files.push(CommitFileChange {

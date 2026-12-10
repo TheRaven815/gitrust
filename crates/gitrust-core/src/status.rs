@@ -240,6 +240,36 @@ pub fn read_working_tree_status(repo_root: &Path) -> CoreResult<WorkingTreeStatu
     Ok(parse_porcelain_v2_z(&out.stdout))
 }
 
+/// Lightweight tracked/untracked summary for inactive worktrees. Untracked folders count as one.
+pub fn read_local_changes_count(repo: &Path) -> CoreResult<(usize, usize)> {
+    let out = GitCommand::in_repo(repo)
+        .read_only()
+        .args([
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--untracked-files=normal",
+            "--no-renames",
+        ])
+        .run_stdout_capped(2 * 1024 * 1024)?;
+    if out.stdout_truncated {
+        return Err(CoreError::invalid_input(
+            "local status exceeds the summary size limit",
+        ));
+    }
+    let mut changed = 0;
+    let mut conflicts = 0;
+    for record in out.stdout.split(|byte| *byte == 0) {
+        if matches!(record.first(), Some(b'1' | b'u' | b'?')) {
+            changed += 1;
+        }
+        if record.first() == Some(&b'u') {
+            conflicts += 1;
+        }
+    }
+    Ok((changed, conflicts))
+}
+
 /// Parses raw NUL-delimited bytes emitted by `git status --porcelain=v2 -z --branch`.
 pub fn parse_porcelain_v2_z(raw: &[u8]) -> WorkingTreeStatus {
     let mut status = WorkingTreeStatus::default();

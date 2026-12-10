@@ -69,6 +69,80 @@ fn commit_file(dir: &Path, rel: &str, content: &str, msg: &str) -> String {
 }
 
 #[test]
+fn contiguous_selection_cancels_changes_and_follows_rename_chains() {
+    let root = temp_workspace("net_diff");
+    init_repo(&root);
+    commit_file(&root, "source.txt", "original\n", "base");
+    let first = commit_file(&root, "temporary.txt", "temporary\n", "add temporary");
+    let git = GitCommand::in_repo(&root);
+    git.clone()
+        .args(["mv", "source.txt", "intermediate.txt"])
+        .run_checked()
+        .unwrap();
+    git.clone()
+        .args(["commit", "-m", "first rename"])
+        .run_checked()
+        .unwrap();
+    let second = git
+        .clone()
+        .args(["rev-parse", "HEAD"])
+        .run_stdout_string()
+        .unwrap()
+        .trim()
+        .to_owned();
+    git.clone()
+        .args(["mv", "intermediate.txt", "final.txt"])
+        .run_checked()
+        .unwrap();
+    git.clone()
+        .args(["rm", "temporary.txt"])
+        .run_checked()
+        .unwrap();
+    git.clone()
+        .args(["commit", "-m", "finish rename and drop temporary"])
+        .run_checked()
+        .unwrap();
+    let third = git
+        .args(["rev-parse", "HEAD"])
+        .run_stdout_string()
+        .unwrap()
+        .trim()
+        .to_owned();
+    let selected = [first, third, second];
+    let summary = load_multi_commit_summary(&root, &selected).unwrap();
+    assert_eq!(summary.files.len(), 1);
+    assert_eq!(summary.files[0].path, "final.txt");
+    assert_eq!(summary.files[0].old_path.as_deref(), Some("source.txt"));
+    assert_eq!((summary.total_additions, summary.total_deletions), (0, 0));
+    let patch =
+        load_multi_commit_file_diff(&root, &selected, "temporary.txt", &DiffOptions::default())
+            .unwrap();
+    assert!(patch.hunks.is_empty());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn editor_hunk_rollback_does_not_change_disk_and_rejects_stale_text() {
+    let root = temp_workspace("editor_rollback");
+    init_repo(&root);
+    commit_file(&root, "file.txt", "first\nold\nlast\n", "base");
+    let changed = "first\nnew\nlast\n";
+    std::fs::write(root.join("file.txt"), changed).unwrap();
+    let gutter = load_file_gutter_diff(&root, "file.txt").unwrap();
+    let hunk = &gutter.hunks[0];
+    assert_eq!(
+        gitrust_core::analysis::rollback_hunk_in_text(changed, hunk).unwrap(),
+        "first\nold\nlast\n"
+    );
+    assert!(gitrust_core::analysis::rollback_hunk_in_text("first\nother\nlast\n", hunk).is_err());
+    assert_eq!(
+        std::fs::read_to_string(root.join("file.txt")).unwrap(),
+        changed
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn groups_nested_discovery_and_error_isolated_batch_fetch() {
     let root = temp_workspace("groups");
     let bare = root.join("origin.git");

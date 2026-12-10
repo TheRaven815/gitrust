@@ -91,6 +91,8 @@ impl SyncActivity {
 #[derive(Debug, Clone)]
 pub struct RepoSummary {
     pub worktree_id: Option<WorktreeId>,
+    pub path_revision: gitrust_core::PathRevision,
+    pub common_dir: Option<std::path::PathBuf>,
     pub name: String,
     pub path: String,
     pub active_branch: String,
@@ -105,6 +107,15 @@ pub struct RepoSummary {
 }
 
 impl RepoSummary {
+    pub fn target(&self) -> Option<gitrust_core::WorktreeTarget> {
+        Some(gitrust_core::WorktreeTarget::new(
+            self.worktree_id?,
+            &self.path,
+            self.path_revision,
+            self.common_dir.clone(),
+        ))
+    }
+
     pub fn from_worktree_record(rec: &WorktreeRecord) -> Self {
         let path_str = rec.path.to_string_lossy().into_owned();
         let name = if rec.display_name.trim().is_empty() {
@@ -122,6 +133,8 @@ impl RepoSummary {
         let linked_worktree = is_linked.then(|| name.clone());
         Self {
             worktree_id: Some(rec.id),
+            path_revision: rec.path_revision,
+            common_dir: rec.common_dir.clone(),
             name,
             path: path_str,
             active_branch: rec
@@ -134,7 +147,8 @@ impl RepoSummary {
             behind: rec.cached_counts.behind,
             dirty_count: 0,
             last_fetched: None,
-            is_missing: rec.is_missing || !rec.path.exists(),
+            is_missing: rec.is_missing
+                || (!gitrust_core::wsl::is_wsl_repository_path(&rec.path) && !rec.path.exists()),
             is_real_repo: true,
         }
     }
@@ -529,6 +543,8 @@ pub fn default_preview_data() -> (
     let repos = vec![
         RepoSummary {
             worktree_id: None,
+            path_revision: gitrust_core::PathRevision::INITIAL,
+            common_dir: None,
             name: "gitrust".to_string(),
             path: std::env::current_dir().map_or_else(
                 |_| "C:/Projects/gitrust".to_string(),
@@ -546,6 +562,8 @@ pub fn default_preview_data() -> (
         },
         RepoSummary {
             worktree_id: None,
+            path_revision: gitrust_core::PathRevision::INITIAL,
+            common_dir: None,
             name: "rust-core-utils".to_string(),
             path: "C:/Projects/rust-core-utils".to_string(),
             active_branch: "feature/io-uring".to_string(),
@@ -560,6 +578,8 @@ pub fn default_preview_data() -> (
         },
         RepoSummary {
             worktree_id: None,
+            path_revision: gitrust_core::PathRevision::INITIAL,
+            common_dir: None,
             name: "design-tokens".to_string(),
             path: "C:/Projects/design-tokens".to_string(),
             active_branch: "release/v2".to_string(),

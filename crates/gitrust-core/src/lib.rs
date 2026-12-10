@@ -16,10 +16,12 @@ pub mod highlight;
 pub mod history;
 pub mod history_ops;
 pub mod i18n;
+pub mod markdown;
 pub mod ownership;
 pub mod perf;
 pub mod platform;
 pub mod preferences;
+pub mod project_files;
 pub mod registry;
 pub mod remote_sync;
 pub mod repo_mgmt;
@@ -34,6 +36,7 @@ pub mod updater;
 pub mod watcher;
 pub mod worktree;
 pub mod worktree_ops;
+pub mod wsl;
 
 pub use advanced_git::{
     AdvancedOpOutcome, CherryPickOptions, InteractiveRebasePlan, MergeMode, MergePreview,

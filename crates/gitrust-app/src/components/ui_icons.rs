@@ -22,6 +22,8 @@ const APP_LOGO_PNG_BYTES: &[u8] = include_bytes!("../../assets/gitrust-logo.png"
 pub enum UiIcon {
     GitBranch,
     Folder,
+    File,
+    FileCode,
     PullRequest,
     Settings,
     Repo,
@@ -63,6 +65,8 @@ impl UiIcon {
         match self {
             Self::GitBranch => "icons/git-branch.svg",
             Self::Folder => "icons/folder.svg",
+            Self::File => "icons/file.svg",
+            Self::FileCode => "icons/file-code.svg",
             Self::PullRequest => "icons/pull-request.svg",
             Self::Settings => "icons/settings.svg",
             Self::Repo => "icons/repo.svg",
@@ -150,6 +154,12 @@ fn svg_bytes_for_path(path: &str) -> Option<&'static [u8]> {
         }
         "icons/folder.svg" => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.93a2 2 0 0 1-1.66-.9l-.82-1.2A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13c0 1.1.9 2 2 2Z"/></svg>"##
+        }
+        "icons/file.svg" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M4 1.5h5l3 3V14H4zM9 1.5v3h3M6 8h4m-4 2.5h4"/></svg>"##
+        }
+        "icons/file-code.svg" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#000000" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 1.5h6l4 4V14H3zM9 1.5v4h4M6.5 8 5 9.5 6.5 11m3-3 1.5 1.5L9.5 11"/></svg>"##
         }
         "icons/pull-request.svg" => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/></svg>"##

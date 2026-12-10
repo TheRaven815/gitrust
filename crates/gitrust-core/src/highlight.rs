@@ -645,7 +645,7 @@ impl SideParseStream {
     }
 }
 
-fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+pub(crate) fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     let mut end = max_bytes.min(s.len());
     while end > 0 && !s.is_char_boundary(end) {
         end -= 1;

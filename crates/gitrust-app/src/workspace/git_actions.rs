@@ -29,8 +29,8 @@ use gitrust_core::{
     checkout_branch, clone_repository, configured_remotes, create_branch, create_commit,
     create_tag, delete_branch, delete_remote_branch, delete_tag, discard_block, discard_hunk,
     discard_paths, execute_push, fast_forward_branch_in_place, fetch_remote,
-    highlight_computed_diff, import_dropped_paths, init_repository, list_branches_and_tags,
-    load_commit_detail, load_commit_file_diff, load_commit_history, load_working_diff,
+    highlight_computed_diff, init_repository, list_branches_and_tags, load_commit_detail,
+    load_commit_file_diff, load_commit_history, load_working_diff,
     platform::{open_in_external_editor, open_in_terminal, reveal_in_file_manager},
     prepare_commit_preview, prepare_push_plan, pull_with_strategy, push_branch_in_place, push_tag,
     read_working_tree_status, recent_commit_messages, remove_registered_repo, rename_branch,
@@ -58,14 +58,15 @@ impl CockpitWorkspace {
     /// context override when switched into a linked worktree via the Worktrees tab).
     pub(crate) fn active_real_repo_path(&self) -> Option<PathBuf> {
         if let Some((_, ref wt_path)) = self.active_worktree_override {
-            return wt_path.exists().then(|| wt_path.clone());
+            return (gitrust_core::wsl::is_wsl_repository_path(wt_path) || wt_path.exists())
+                .then(|| wt_path.clone());
         }
         let repo = self.active_repo()?;
         if !repo.is_real_repo || repo.is_missing {
             return None;
         }
         let path = PathBuf::from(&repo.path);
-        path.exists().then_some(path)
+        (gitrust_core::wsl::is_wsl_repository_path(&path) || path.exists()).then_some(path)
     }
 
     /// Saves the active worktree's commit box draft into [`CommitDraftStore`] so switching repos
@@ -174,6 +175,9 @@ impl CockpitWorkspace {
 
         self.ensure_file_watcher(&repo_path);
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        self.worktree_metrics_cancel.cancel();
+        self.worktree_metrics_cancel = CancellationToken::new();
+        let worktree_metrics_cancel = self.worktree_metrics_cancel.clone();
         self.refresh_in_flight = true;
         self.refresh_pending = false;
         let generation = self.refresh_generation;
@@ -203,6 +207,11 @@ impl CockpitWorkspace {
         };
         let target_path = repo_path.clone();
         let target_path_extra = repo_path.clone();
+        let registry = self.registry.clone();
+        let registry_target = self
+            .active_repo()
+            .and_then(RepoSummary::target)
+            .filter(|target| target.path == repo_path);
 
         cx.spawn(async move |this, cx| {
             // Phase 1 (fast): status, branches/tags, commit history & HEAD detail so the UI
@@ -211,6 +220,28 @@ impl CockpitWorkspace {
                 .background_executor()
                 .spawn(async move {
                     let status = read_working_tree_status(&target_path);
+                    if let (Some(target), Ok(status)) = (registry_target, &status) {
+                        let captured = gitrust_core::current_unix_secs();
+                        let _ = registry.update_target_sync_cache(
+                            &target,
+                            status.branch.clone(),
+                            status.upstream.clone(),
+                            status.counts,
+                            captured,
+                        );
+                        if let Some(branch) = status.branch.as_deref()
+                            && status.upstream.is_some()
+                            && let Ok(Some(comparison)) =
+                                gitrust_core::remote_sync::read_upstream_comparison(
+                                    &target_path,
+                                    branch,
+                                    status.counts,
+                                    captured,
+                                )
+                        {
+                            let _ = registry.update_comparison(&target, comparison);
+                        }
+                    }
                     let refs = list_branches_and_tags(&target_path);
                     let recent = recent_commit_messages(&target_path, 15).unwrap_or_default();
 
@@ -257,6 +288,13 @@ impl CockpitWorkspace {
                                 .map(ChangedFileEntry::from_status_entry)
                                 .collect();
                             ws.status_entries = status.entries;
+                            if !ws.project_dirs.is_empty() {
+                                ws.project_status = ws
+                                    .status_entries
+                                    .iter()
+                                    .map(|entry| (entry.path.clone(), entry.primary_status()))
+                                    .collect();
+                            }
                             ws.active_head_oid = status.head_oid;
 
                             if let Some(repo) = ws.repos.get_mut(ws.active_repo_idx) {
@@ -408,10 +446,10 @@ impl CockpitWorkspace {
             let extra_snapshot = cx
                 .background_executor()
                 .spawn(async move {
-                    let worktrees = Self::load_real_worktrees(&target_path_extra);
                     let stashes = Self::load_real_stashes(&target_path_extra);
-                    let repo_snap = Self::collect_repo_snapshot(&target_path_extra);
-                    (worktrees, stashes, repo_snap)
+                    let repo_snap =
+                        Self::collect_repo_snapshot(&target_path_extra, &worktree_metrics_cancel);
+                    (stashes, repo_snap)
                 })
                 .await;
 
@@ -421,8 +459,18 @@ impl CockpitWorkspace {
                 {
                     return;
                 }
-                let (worktrees, stashes, repo_snap) = extra_snapshot;
-                ws.real_worktrees = worktrees;
+                let (stashes, repo_snap) = extra_snapshot;
+                ws.real_worktrees = repo_snap
+                    .detailed_worktrees
+                    .iter()
+                    .map(|worktree| WorktreeItem {
+                        path: worktree.path.to_string_lossy().into_owned(),
+                        branch: worktree.branch.clone(),
+                        head_sha: worktree.head_sha.chars().take(7).collect(),
+                        is_main: worktree.is_main,
+                        is_bare: worktree.is_bare,
+                    })
+                    .collect();
                 ws.real_stashes = stashes;
                 ws.apply_repo_snapshot(repo_snap, cx);
                 ws.refresh_in_flight = false;
@@ -435,91 +483,6 @@ impl CockpitWorkspace {
             });
         })
         .detach();
-    }
-
-    fn load_real_worktrees(repo_path: &Path) -> Vec<WorktreeItem> {
-        let Ok(out) = GitCommand::new(Some(repo_path))
-            .args(["worktree", "list", "--porcelain"])
-            .run_checked()
-        else {
-            return Vec::new();
-        };
-        let mut items = Vec::new();
-        let mut cur_path: Option<String> = None;
-        let mut cur_head = String::new();
-        let mut cur_branch = String::new();
-        let mut cur_bare = false;
-        let flush = |items: &mut Vec<WorktreeItem>,
-                     path: &mut Option<String>,
-                     head: &mut String,
-                     branch: &mut String,
-                     bare: &mut bool| {
-            if let Some(p) = path.take() {
-                let is_main = items.is_empty();
-                let short_head: String = head.chars().take(7).collect();
-                items.push(WorktreeItem {
-                    path: p,
-                    branch: if branch.is_empty() {
-                        if *bare {
-                            "bare".to_string()
-                        } else if short_head.is_empty() {
-                            "HEAD".to_string()
-                        } else {
-                            format!("detached @ {short_head}")
-                        }
-                    } else {
-                        std::mem::take(branch)
-                    },
-                    head_sha: short_head,
-                    is_main,
-                    is_bare: *bare,
-                });
-            }
-            head.clear();
-            branch.clear();
-            *bare = false;
-        };
-
-        for line in out.stdout_lossy().lines() {
-            if line.trim().is_empty() {
-                flush(
-                    &mut items,
-                    &mut cur_path,
-                    &mut cur_head,
-                    &mut cur_branch,
-                    &mut cur_bare,
-                );
-                continue;
-            }
-            if let Some(p) = line.strip_prefix("worktree ") {
-                flush(
-                    &mut items,
-                    &mut cur_path,
-                    &mut cur_head,
-                    &mut cur_branch,
-                    &mut cur_bare,
-                );
-                cur_path = Some(p.trim().to_string());
-            } else if let Some(h) = line.strip_prefix("HEAD ") {
-                cur_head = h.trim().to_string();
-            } else if let Some(b) = line.strip_prefix("branch ") {
-                cur_branch = b
-                    .trim()
-                    .strip_prefix("refs/heads/")
-                    .unwrap_or(b.trim())
-                    .to_string();
-            } else if line.trim() == "bare" {
-                cur_bare = true;
-            }
-        }
-        flush(
-            &mut items,
-            &mut cur_path,
-            &mut cur_head,
-            &mut cur_branch,
-            &mut cur_bare,
-        );
-        items
     }
 
     fn load_real_stashes(repo_path: &Path) -> Vec<StashItem> {
@@ -1506,6 +1469,15 @@ impl CockpitWorkspace {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.drop_repository_paths(paths, None, cx);
+    }
+
+    pub(crate) fn drop_repository_paths(
+        &mut self,
+        paths: &[PathBuf],
+        target_group: Option<i64>,
+        cx: &mut Context<Self>,
+    ) {
         if paths.is_empty() {
             return;
         }
@@ -1513,26 +1485,35 @@ impl CockpitWorkspace {
         let owned_paths = paths.to_vec();
         self.spawn_repo_write(
             "Importing dropped folder(s)...",
-            move || import_dropped_paths(&registry, &owned_paths),
-            |ws, res, cx| match res {
-                Ok(report) => {
-                    let first_path = report.registered.first().map(|r| r.path.clone());
-                    let msg = if active_locale() == Locale::Tr {
-                        format!(
-                            "{} depo eklendi ({} grup oluşturuldu)",
-                            report.registered.len(),
-                            report.created_groups.len()
-                        )
-                    } else {
-                        format!(
-                            "Imported {} repository(ies) ({} group(s) created)",
-                            report.registered.len(),
-                            report.created_groups.len()
-                        )
-                    };
-                    ws.status_bar
-                        .update(cx, |bar, cx| bar.push_notice(NoticeLevel::Success, msg, cx));
-                    ws.reload_registered_repos(first_path.as_deref(), cx);
+            move || {
+                let preview = gitrust_core::repo_ops::preview_dropped_paths(&owned_paths)?;
+                let records = registry.register_batch(
+                    preview.direct,
+                    target_group.map(gitrust_core::registry::BatchGroup::Existing),
+                    None,
+                )?;
+                Ok::<_, gitrust_core::CoreError>((records, preview.containers))
+            },
+            move |ws, res, cx| match res {
+                Ok((records, containers)) => {
+                    if !records.is_empty() {
+                        ws.reload_registered_repos(None, cx);
+                        ws.push_ok_notice(format!("Imported {} repositories", records.len()), cx);
+                    }
+                    if !containers.is_empty() {
+                        let count = containers
+                            .iter()
+                            .map(|(_, report)| report.discovered.len())
+                            .sum();
+                        ws.overlay = Some(ActiveOverlay::ContainerImportDialog {
+                            containers,
+                            selected: vec![true; count],
+                            target_group,
+                        });
+                    } else if records.is_empty() {
+                        ws.push_warn_notice("No Git repositories found in the dropped folders", cx);
+                    }
+                    cx.notify();
                 }
                 Err(err) => ws.report_core_error(&err, cx),
             },
@@ -1567,6 +1548,9 @@ impl CockpitWorkspace {
         }
         self.file_watcher = None;
         self.watched_repo_path = Some(repo_path.to_path_buf());
+        if gitrust_core::wsl::is_wsl_repository_path(repo_path) {
+            return;
+        }
         let dirty_flag = Arc::clone(&self.watch_dirty);
         if let Ok(watcher) =
             RepoFileWatcher::start(repo_path, Duration::from_millis(180), move |_kind| {
@@ -1621,7 +1605,7 @@ impl CockpitWorkspace {
         cx: &mut Context<Self>,
     ) where
         T: Send + 'static,
-        Work: FnOnce(CancellationToken, Box<dyn Fn(GitProgress) + Send + 'static>) -> T
+        Work: FnOnce(CancellationToken, Box<dyn Fn(GitProgress) + Send + Sync + 'static>) -> T
             + Send
             + 'static,
         MakeActivity: Fn(u8, String) -> SyncActivity + 'static,
@@ -1639,7 +1623,7 @@ impl CockpitWorkspace {
 
         cx.spawn(async move |this, cx| {
             let task = cx.background_executor().spawn(async move {
-                let on_progress: Box<dyn Fn(GitProgress) + Send + 'static> =
+                let on_progress: Box<dyn Fn(GitProgress) + Send + Sync + 'static> =
                     Box::new(move |p: GitProgress| {
                         if let Ok(mut g) = progress_writer.lock() {
                             *g = Some(p);
@@ -1696,14 +1680,41 @@ impl CockpitWorkspace {
             return;
         };
 
+        let target = self
+            .active_repo()
+            .and_then(RepoSummary::target)
+            .filter(|target| target.path == repo_path);
+        let registry = self.registry.clone();
+        let ui_repo = repo_path.clone();
         self.run_progress_git_op(
             SyncActivity::Fetching {
                 percent: 0,
                 detail: "Fetching...".to_string(),
             },
-            move |cancel, on_progress| fetch_remote(&repo_path, None, Some(&cancel), on_progress),
+            move |cancel, on_progress| {
+                let started = gitrust_core::current_unix_secs();
+                let result = fetch_remote(&repo_path, None, Some(&cancel), on_progress);
+                if let Some(target) = target {
+                    let summary = result.as_ref().map_or_else(
+                        |err| Some(err.to_string()),
+                        |summary| {
+                            (!summary.warnings.is_empty()).then(|| summary.warnings.join("\n"))
+                        },
+                    );
+                    let _ = registry.record_target_fetch(
+                        &target,
+                        started,
+                        gitrust_core::current_unix_secs(),
+                        result
+                            .as_ref()
+                            .is_ok_and(|summary| summary.remotes_attempted > 0),
+                        summary,
+                    );
+                }
+                result
+            },
             |percent, detail| SyncActivity::Fetching { percent, detail },
-            |ws, result, cx| match result {
+            move |ws, result, cx| match result {
                 Ok(summary) => {
                     let msg = format!(
                         "Fetch: +{} / ~{} / -{} branches, +{} tags",
@@ -1712,7 +1723,7 @@ impl CockpitWorkspace {
                         summary.pruned_branches,
                         summary.new_tags
                     );
-                    if let Some(r) = ws.repos.get_mut(ws.active_repo_idx) {
+                    if let Some(r) = ws.repos.iter_mut().find(|r| Path::new(&r.path) == ui_repo) {
                         r.last_fetched = Some(if active_locale() == Locale::Tr {
                             "Az önce".to_string()
                         } else {
@@ -1722,6 +1733,9 @@ impl CockpitWorkspace {
                     ws.status_bar.update(cx, |bar, cx| {
                         bar.push_notice(NoticeLevel::Success, msg, cx);
                     });
+                    if !summary.warnings.is_empty() {
+                        ws.push_warn_notice(summary.warnings.join("\n"), cx);
+                    }
                     ws.refresh_active_repo(cx);
                 }
                 Err(err) => ws.report_core_error(&err, cx),

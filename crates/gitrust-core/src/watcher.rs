@@ -3,7 +3,7 @@
 //! `RepoStateStamp` stale-while-revalidate refresh, and configurable background Auto-Fetch
 //! scheduler.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
@@ -15,7 +15,7 @@ use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use crate::error::{CoreError, CoreResult};
 use crate::platform::normalize_prefix_key;
 use crate::preferences::AutoFetchInterval;
-use crate::remote_sync::fetch_remote;
+use crate::remote_sync::auto_fetch;
 use crate::runtime::{CoreRuntime, PoolKind, TaskOptions};
 use crate::state_stamp::{RepoStateStamp, StampProbe};
 use crate::worktree::resolve_git_dirs;
@@ -233,10 +233,15 @@ impl FocusRefreshGuard {
 
     /// Probes `repo_root` on focus return and compares against the cached [`RepoStateStamp`].
     pub fn check_on_focus(&self, repo_root: &Path) -> CoreResult<FocusRefreshDecision> {
+        if crate::wsl::for_repo(repo_root).is_some() {
+            return Ok(FocusRefreshDecision::UnchangedSkip);
+        }
         let dirs = resolve_git_dirs(repo_root)?;
         let key = normalize_prefix_key(&dirs.worktree_root);
         match RepoStateStamp::probe(&dirs)? {
             StampProbe::UnsupportedReftable => Ok(FocusRefreshDecision::ReftableFallbackRefresh),
+            StampProbe::UnsupportedWsl => Ok(FocusRefreshDecision::UnchangedSkip),
+            StampProbe::ComplexConfig => Ok(FocusRefreshDecision::RefreshNeeded),
             StampProbe::Ready(stamp) => {
                 let mut map = self
                     .stamps
@@ -270,6 +275,11 @@ struct AutoFetchConfigState {
     scope: AutoFetchScope,
     targets: Vec<PathBuf>,
     shutdown: bool,
+}
+
+struct AutoFetchRecord {
+    next_attempt: Instant,
+    failures: u32,
 }
 
 /// Background automatic `git fetch` scheduler submitting work strictly into [`PoolKind::AutoFetch`]
@@ -361,8 +371,9 @@ fn auto_fetch_loop<F>(
     F: Fn(PathBuf, bool) + Send + Sync + 'static,
 {
     let (lock, cvar) = shared;
+    let records = Arc::new(Mutex::new(HashMap::<String, AutoFetchRecord>::new()));
     loop {
-        let targets_to_fetch: Vec<PathBuf> = {
+        let (targets_to_fetch, interval) = {
             let guard = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -382,16 +393,38 @@ fn auto_fetch_loop<F>(
             if !timeout_res.timed_out() {
                 continue;
             }
-            match after_wait.scope {
+            let targets: Vec<PathBuf> = match after_wait.scope {
                 AutoFetchScope::ActiveRepoOnly => {
                     after_wait.targets.first().cloned().into_iter().collect()
                 }
                 AutoFetchScope::AllInGroup => after_wait.targets.clone(),
-            }
+            };
+            (targets, dur.max(Duration::from_secs(15)))
         };
 
+        let mut seen = HashSet::new();
         for repo in targets_to_fetch {
-            let dedup_key = format!("autofetch:{}", normalize_prefix_key(&repo));
+            // Periodic work must not start a stopped distribution through WSL UNC access.
+            if crate::wsl::for_repo(&repo).is_some() {
+                continue;
+            }
+            let Ok(dirs) = resolve_git_dirs(&repo) else {
+                continue;
+            };
+            let key = normalize_prefix_key(&dirs.common_dir);
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            if records
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key)
+                .is_some_and(|record| record.next_attempt > Instant::now())
+            {
+                continue;
+            }
+            let records = Arc::clone(&records);
+            let dedup_key = format!("autofetch:{key}");
             let cb = Arc::clone(on_fetched);
             let _ = runtime.submit(
                 PoolKind::AutoFetch,
@@ -400,8 +433,40 @@ fn auto_fetch_loop<F>(
                     ..TaskOptions::default()
                 },
                 move || {
-                    let ok = fetch_remote(&repo, None, None, |_| {}).is_ok();
-                    cb(repo, ok);
+                    let Some(result) = auto_fetch(&dirs) else {
+                        return;
+                    };
+                    let no_remotes = result
+                        .as_ref()
+                        .is_ok_and(|summary| summary.remotes_attempted == 0);
+                    let ok = result.is_ok_and(|summary| summary.warnings.is_empty());
+                    let mut records = records
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let previous_failures = records.get(&key).map_or(0, |record| record.failures);
+                    let failures = if ok {
+                        0
+                    } else {
+                        previous_failures.saturating_add(1).min(12)
+                    };
+                    let delay = if no_remotes {
+                        Duration::from_secs(60 * 60)
+                    } else if failures > 0 {
+                        (interval * 2_u32.pow(failures)).min(Duration::from_secs(60 * 60))
+                    } else {
+                        interval
+                    };
+                    records.insert(
+                        key,
+                        AutoFetchRecord {
+                            next_attempt: Instant::now() + delay,
+                            failures,
+                        },
+                    );
+                    drop(records);
+                    if !no_remotes {
+                        cb(repo, ok);
+                    }
                 },
             );
         }

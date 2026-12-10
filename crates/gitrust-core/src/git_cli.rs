@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::error::{CoreError, CoreResult};
-use crate::git_env::resolve_git_executable;
+use crate::git_env::{ResolvedGitTarget, enriched_path, resolve_git_target};
 use crate::platform::{
     configure_background_command, diagnose_windows_max_path, normalize_path_for_git,
 };
@@ -296,7 +296,7 @@ impl CappedGitOutput {
 /// - Windows verbatim `\\?\` prefix stripping on working directories
 #[derive(Debug, Clone)]
 pub struct GitCommand {
-    executable: PathBuf,
+    target: ResolvedGitTarget,
     repo_dir: Option<PathBuf>,
     anchored_git_dir: Option<PathBuf>,
     read_only_locks: bool,
@@ -311,9 +311,9 @@ impl GitCommand {
     /// Creates a new `git` command routed for `repo_dir` (if provided).
     pub fn new(repo_dir: Option<&Path>) -> Self {
         let clean_dir = repo_dir.map(normalize_path_for_git);
-        let executable = resolve_git_executable(clean_dir.as_deref());
+        let target = resolve_git_target(clean_dir.as_deref());
         Self {
-            executable,
+            target,
             repo_dir: clean_dir,
             anchored_git_dir: None,
             read_only_locks: false,
@@ -332,7 +332,18 @@ impl GitCommand {
 
     /// Overrides the Git executable for this specific invocation.
     pub fn executable(mut self, executable: impl Into<PathBuf>) -> Self {
-        self.executable = executable.into();
+        let executable = executable.into();
+        match &mut self.target {
+            ResolvedGitTarget::Native(program) => *program = executable,
+            ResolvedGitTarget::Wsl { program, .. } => {
+                if executable
+                    .to_str()
+                    .is_some_and(|path| !path.contains(['\\', ':']))
+                {
+                    *program = executable;
+                }
+            }
+        }
         self
     }
 
@@ -404,10 +415,21 @@ impl GitCommand {
 
     /// Builds the underlying hardened [`std::process::Command`].
     pub fn build_std_command(&self) -> Command {
-        let mut cmd = Command::new(&self.executable);
-        if let Some(dir) = &self.repo_dir {
-            cmd.current_dir(dir);
-        }
+        let (mut cmd, wsl) = match &self.target {
+            ResolvedGitTarget::Native(program) => {
+                let mut cmd = Command::new(program);
+                if let Some(dir) = &self.repo_dir {
+                    cmd.current_dir(dir);
+                }
+                cmd.env("PATH", enriched_path());
+                (cmd, None)
+            }
+            ResolvedGitTarget::Wsl { location, program } => {
+                (location.exec(program.as_os_str()), Some(location))
+            }
+        };
+        let to_arg =
+            |arg: &OsStr| wsl.map_or_else(|| arg.to_owned(), |location| location.linux_arg(arg));
 
         // Scrub inherited GIT_* environment variables before setting our explicit overrides.
         for var in INHERITED_GIT_ENV_VARS {
@@ -424,7 +446,9 @@ impl GitCommand {
         if !is_meta_flag {
             cmd.args(["--no-pager", "-c", "color.ui=false"]);
             #[cfg(windows)]
-            cmd.args(["-c", "core.longpaths=true"]);
+            if wsl.is_none() {
+                cmd.args(["-c", "core.longpaths=true"]);
+            }
             if self.network_timeouts {
                 cmd.args([
                     "-c",
@@ -434,13 +458,13 @@ impl GitCommand {
                 ]);
             }
             if let Some(git_dir) = &self.anchored_git_dir {
-                cmd.arg("--git-dir").arg(git_dir);
+                cmd.arg("--git-dir").arg(to_arg(git_dir.as_os_str()));
                 if let Some(work_tree) = &self.repo_dir {
-                    cmd.arg("--work-tree").arg(work_tree);
+                    cmd.arg("--work-tree").arg(to_arg(work_tree.as_os_str()));
                 }
             }
         }
-        cmd.args(&self.args);
+        cmd.args(self.args.iter().map(|arg| to_arg(arg)));
 
         // Non-interactive and deterministic safety environment.
         if self.literal_pathspecs {
@@ -465,12 +489,29 @@ impl GitCommand {
             .extra_envs
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("GIT_SSH_COMMAND"));
-        if !has_explicit_ssh && std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        if !has_explicit_ssh && (wsl.is_some() || std::env::var_os("GIT_SSH_COMMAND").is_none()) {
             cmd.env("GIT_SSH_COMMAND", DEFAULT_GIT_SSH_COMMAND);
         }
 
         for (k, v) in &self.extra_envs {
-            cmd.env(k, v);
+            if wsl.is_some() && k.eq_ignore_ascii_case("GIT_INDEX_FILE") {
+                cmd.env(k, to_arg(v));
+            } else {
+                cmd.env(k, v);
+            }
+        }
+        if wsl.is_some() {
+            // Forward the command's own overrides; inherited Windows Git configuration stays out.
+            let entries = cmd
+                .get_envs()
+                .filter_map(|(key, value)| {
+                    let name = key.to_str()?;
+                    (value.is_some() && !matches!(name, "WSLENV" | "PATH" | "HOME"))
+                        .then(|| format!("{name}/u"))
+                })
+                .collect::<Vec<_>>()
+                .join(":");
+            cmd.env("WSLENV", entries);
         }
 
         if self.stdin_payload.is_some() {
@@ -538,14 +579,14 @@ impl GitCommand {
             Ok(GitOutput {
                 exit_code: status.code(),
                 stdout,
-                stderr,
+                stderr: self.normalize_stderr(stderr),
             })
         } else {
             let output = cmd.output().map_err(|e| self.map_spawn_error(&e))?;
             Ok(GitOutput {
                 exit_code: output.status.code(),
                 stdout: output.stdout,
-                stderr: output.stderr,
+                stderr: self.normalize_stderr(output.stderr),
             })
         }
     }
@@ -616,7 +657,7 @@ impl GitCommand {
         Ok(CappedGitOutput {
             exit_code: status.code(),
             stdout,
-            stderr,
+            stderr: self.normalize_stderr(stderr),
             stdout_truncated,
             stdout_total_bytes,
             stdout_fingerprint,
@@ -801,7 +842,7 @@ impl GitCommand {
         let out = GitOutput {
             exit_code: exit_status.code(),
             stdout,
-            stderr,
+            stderr: self.normalize_stderr(stderr),
         };
 
         if out.success() {
@@ -839,7 +880,12 @@ impl GitCommand {
     fn map_spawn_error(&self, err: &std::io::Error) -> CoreError {
         if err.kind() == std::io::ErrorKind::NotFound {
             CoreError::GitNotFound {
-                executable: self.executable.display().to_string(),
+                executable: match &self.target {
+                    ResolvedGitTarget::Native(program) => program.display().to_string(),
+                    ResolvedGitTarget::Wsl { location, program } => {
+                        format!("wsl.exe ({}, {})", location.distro, program.display())
+                    }
+                },
                 detail: err.to_string(),
             }
         } else {
@@ -847,6 +893,13 @@ impl GitCommand {
                 context: format!("spawning `{}`", self.summary_label()),
                 source: std::io::Error::new(err.kind(), err.to_string()),
             }
+        }
+    }
+
+    fn normalize_stderr(&self, stderr: Vec<u8>) -> Vec<u8> {
+        match self.target {
+            ResolvedGitTarget::Wsl { .. } => crate::wsl::normalize_diagnostic(stderr),
+            ResolvedGitTarget::Native(_) => stderr,
         }
     }
 }

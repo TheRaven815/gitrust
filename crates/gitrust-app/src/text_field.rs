@@ -29,6 +29,15 @@ use crate::text_buffer::TextBuffer;
 use crate::theme::active_palette;
 
 #[cfg(feature = "gui")]
+fn code_shaping_limit(text: &str) -> usize {
+    let mut end = text.len().min(8192);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+#[cfg(feature = "gui")]
 actions!(
     text_field,
     [
@@ -59,6 +68,10 @@ actions!(
         TfPaste,
         TfUndo,
         TfRedo,
+        CodeIndent,
+        CodeOutdent,
+        CodeToggleBookmark,
+        CodeNextBookmark,
     ]
 );
 
@@ -127,6 +140,12 @@ pub fn register_text_field_keybindings(cx: &mut App) {
     };
 
     let mut bindings = Vec::new();
+    bindings.extend([
+        KeyBinding::new("tab", CodeIndent, Some("CodeEditor")),
+        KeyBinding::new("shift-tab", CodeOutdent, Some("CodeEditor")),
+        KeyBinding::new("shift-f3", CodeToggleBookmark, Some("CodeEditor")),
+        KeyBinding::new("f3", CodeNextBookmark, Some("CodeEditor")),
+    ]);
     for ctx in [CTX, MULTI] {
         bindings.extend([
             KeyBinding::new("backspace", TfBackspace, ctx),
@@ -189,16 +208,87 @@ struct FieldLine {
 }
 
 #[cfg(feature = "gui")]
+pub(crate) struct CodeTabBuffer {
+    buffer: TextBuffer,
+    scroll_y: Pixels,
+    pan_x: Pixels,
+    bookmarks: std::collections::BTreeSet<usize>,
+}
+
+#[cfg(feature = "gui")]
+impl CodeTabBuffer {
+    pub(crate) fn text(&self) -> &str {
+        self.buffer.text()
+    }
+}
+
+#[cfg(feature = "gui")]
 struct FieldLayout {
     bounds: Bounds<Pixels>,
     lines: Vec<FieldLine>,
     pan: Point<Pixels>,
     line_height: Pixels,
     content_height: Pixels,
+    content_width: Pixels,
 }
 
 #[cfg(feature = "gui")]
 impl FieldLayout {
+    fn code_scrollbars(&self) -> Vec<(bool, Bounds<Pixels>, Bounds<Pixels>)> {
+        let mut bars = Vec::new();
+        for (vertical, content, viewport, offset) in [
+            (
+                true,
+                self.content_height,
+                self.bounds.size.height,
+                self.pan.y,
+            ),
+            (
+                false,
+                self.content_width,
+                self.bounds.size.width,
+                self.pan.x,
+            ),
+        ] {
+            if content <= viewport || viewport < px(24.0) {
+                continue;
+            }
+            let track_length = viewport - px(8.0);
+            let thumb_length = (track_length * (f32::from(viewport) / f32::from(content)))
+                .max(px(16.0))
+                .min(track_length);
+            let progress = (f32::from(offset) / f32::from(content - viewport)).clamp(0.0, 1.0);
+            let shift = (track_length - thumb_length) * progress;
+            let (track, thumb) = if vertical {
+                let track = Bounds::new(
+                    point(self.bounds.right() - px(7.0), self.bounds.top()),
+                    size(px(7.0), track_length),
+                );
+                (
+                    track,
+                    Bounds::new(
+                        point(track.origin.x, track.origin.y + shift),
+                        size(px(7.0), thumb_length),
+                    ),
+                )
+            } else {
+                let track = Bounds::new(
+                    point(self.bounds.left(), self.bounds.bottom() - px(7.0)),
+                    size(track_length, px(7.0)),
+                );
+                (
+                    track,
+                    Bounds::new(
+                        point(track.origin.x + shift, track.origin.y),
+                        size(thumb_length, px(7.0)),
+                    ),
+                )
+            };
+            bars.push((vertical, track, thumb));
+        }
+        bars
+    }
+
     fn position(&self, byte_index: usize) -> Option<Point<Pixels>> {
         let idx = self
             .lines
@@ -235,6 +325,7 @@ impl FieldLayout {
 
 /// Interactive single-line or multi-line text input view backed by `WrappedLine` canvas rendering.
 #[cfg(feature = "gui")]
+#[allow(clippy::struct_excessive_bools)]
 pub struct TextField {
     buffer: TextBuffer,
     placeholder: SharedString,
@@ -245,6 +336,18 @@ pub struct TextField {
     dragging: bool,
     scroll_y: Pixels,
     follow_caret: bool,
+    code_editor: bool,
+    code_wrap: bool,
+    code_pan_x: Pixels,
+    code_tokens: Vec<Vec<gitrust_core::SyntaxTokenSpan>>,
+    code_line_starts: Vec<usize>,
+    code_bookmarks: std::collections::BTreeSet<usize>,
+    code_markers: std::collections::BTreeMap<usize, gitrust_core::GutterMarkerKind>,
+    code_blame: Vec<(usize, String)>,
+    code_whitespace: bool,
+    code_readonly: bool,
+    code_scroll_drag: Option<bool>,
+    code_longest_line: usize,
 }
 
 #[cfg(feature = "gui")]
@@ -284,12 +387,225 @@ impl TextField {
             dragging: false,
             scroll_y: px(0.0),
             follow_caret: true,
+            code_editor: false,
+            code_wrap: false,
+            code_pan_x: px(0.0),
+            code_tokens: Vec::new(),
+            code_line_starts: vec![0],
+            code_bookmarks: std::collections::BTreeSet::new(),
+            code_markers: std::collections::BTreeMap::new(),
+            code_blame: Vec::new(),
+            code_whitespace: false,
+            code_readonly: false,
+            code_scroll_drag: None,
+            code_longest_line: 0,
         }
     }
 
     pub fn with_monospace(mut self, monospace: bool) -> Self {
         self.monospace = monospace;
         self
+    }
+
+    pub(crate) fn with_code_editor(mut self) -> Self {
+        self.code_editor = true;
+        self.monospace = true;
+        self.buffer.set_code_undo_budget();
+        self
+    }
+
+    pub(crate) fn load_code_document(&mut self, text: String, cx: &mut Context<Self>) {
+        self.buffer = TextBuffer::with_text(text, true);
+        self.buffer.set_code_undo_budget();
+        self.buffer.set_selection_utf8(0..0, false);
+        self.scroll_y = px(0.0);
+        self.code_pan_x = px(0.0);
+        self.code_tokens.clear();
+        self.code_markers.clear();
+        self.code_blame.clear();
+        self.code_bookmarks.clear();
+        self.emit_change(cx);
+    }
+
+    pub(crate) fn code_tab_buffer(&self) -> CodeTabBuffer {
+        CodeTabBuffer {
+            buffer: self.buffer.clone(),
+            scroll_y: self.scroll_y,
+            pan_x: self.code_pan_x,
+            bookmarks: self.code_bookmarks.clone(),
+        }
+    }
+
+    pub(crate) fn restore_code_tab_buffer(&mut self, tab: CodeTabBuffer, cx: &mut Context<Self>) {
+        self.buffer = tab.buffer;
+        self.scroll_y = tab.scroll_y;
+        self.code_pan_x = tab.pan_x;
+        self.code_bookmarks = tab.bookmarks;
+        self.emit_change(cx);
+        self.follow_caret = false;
+    }
+
+    pub(crate) fn set_code_highlight(
+        &mut self,
+        tokens: Vec<Vec<gitrust_core::SyntaxTokenSpan>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.code_tokens = tokens;
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_code_wrap(&mut self, cx: &mut Context<Self>) {
+        self.code_wrap = !self.code_wrap;
+        self.code_pan_x = px(0.0);
+        self.follow_caret = true;
+        cx.notify();
+    }
+
+    pub(crate) fn code_wrap(&self) -> bool {
+        self.code_wrap
+    }
+
+    pub(crate) fn toggle_code_whitespace(&mut self, cx: &mut Context<Self>) {
+        self.code_whitespace = !self.code_whitespace;
+        cx.notify();
+    }
+
+    pub(crate) fn code_whitespace(&self) -> bool {
+        self.code_whitespace
+    }
+
+    pub(crate) fn set_code_readonly(&mut self, readonly: bool, cx: &mut Context<Self>) {
+        self.code_readonly = readonly;
+        cx.notify();
+    }
+
+    pub(crate) fn set_code_markers(
+        &mut self,
+        gutter: &gitrust_core::FileGutterDiff,
+        cx: &mut Context<Self>,
+    ) {
+        self.code_markers = gutter
+            .line_markers
+            .iter()
+            .map(|(&line, &(kind, _))| (line, kind))
+            .collect();
+        cx.notify();
+    }
+
+    pub(crate) fn set_code_blame(&mut self, lines: Vec<(usize, String)>, cx: &mut Context<Self>) {
+        self.code_blame = lines;
+        cx.notify();
+    }
+
+    pub(crate) fn caret_status(&self) -> (usize, usize, usize) {
+        let caret = self.buffer.cursor_utf8();
+        let line = self
+            .code_line_starts
+            .partition_point(|&start| start <= caret)
+            .saturating_sub(1);
+        let column = self.text()[self.code_line_starts[line]..caret]
+            .chars()
+            .count()
+            + 1;
+        (
+            line + 1,
+            column,
+            self.text()[self.buffer.selection_utf8()].chars().count(),
+        )
+    }
+
+    pub(crate) fn code_gutter_line_at(&self, position: Point<Pixels>) -> Option<usize> {
+        let layout = self.layout.as_ref()?;
+        if position.x >= layout.bounds.left() || position.x < layout.bounds.left() - px(48.0) {
+            return None;
+        }
+        let byte = self.byte_at_window_point(position);
+        Some(
+            self.code_line_starts
+                .partition_point(|&start| start <= byte),
+        )
+    }
+
+    pub(crate) fn go_to_code_line(
+        &mut self,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let index = line.saturating_sub(1).min(self.code_line_starts.len() - 1);
+        let offset = self.code_line_starts[index];
+        self.buffer.set_selection_utf8(offset..offset, false);
+        self.follow_caret = true;
+        self.focus(window);
+        cx.notify();
+    }
+
+    pub(crate) fn code_find(
+        &mut self,
+        matches: &[Range<usize>],
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let caret = self.buffer.cursor_utf8();
+        let selection = self.buffer.selection_utf8();
+        let range = if reverse {
+            matches
+                .iter()
+                .rfind(|range| range.start < selection.start)
+                .or_else(|| matches.last())
+        } else {
+            matches
+                .iter()
+                .find(|range| range.start >= caret)
+                .or_else(|| matches.first())
+        };
+        if let Some(range) = range {
+            self.buffer.set_selection_utf8(range.clone(), false);
+            self.follow_caret = true;
+            self.focus(window);
+            cx.notify();
+        }
+    }
+
+    fn indent_code_lines(&mut self, outdent: bool, cx: &mut Context<Self>) {
+        if self.code_readonly {
+            return;
+        }
+        let selection = self.buffer.selection_utf8();
+        if selection.is_empty() && !outdent {
+            self.buffer.replace_utf8(None, "    ");
+        } else {
+            let start = self.buffer.line_range_at(selection.start).start;
+            let end = self
+                .buffer
+                .line_range_at(
+                    selection
+                        .end
+                        .saturating_sub(usize::from(!selection.is_empty())),
+                )
+                .end;
+            let mut changed = String::new();
+            for line in self.text()[start..end].split_inclusive('\n') {
+                if outdent {
+                    let remove = if line.starts_with('\t') {
+                        1
+                    } else {
+                        line.bytes().take(4).take_while(|&b| b == b' ').count()
+                    };
+                    changed.push_str(&line[remove..]);
+                } else {
+                    changed.push_str("    ");
+                    changed.push_str(line);
+                }
+            }
+            self.buffer.replace_utf8(Some(start..end), &changed);
+            if !selection.is_empty() {
+                self.buffer
+                    .set_selection_utf8(start..start + changed.len(), false);
+            }
+        }
+        self.emit_change(cx);
     }
 
     pub fn set_height(&mut self, height: Option<Pixels>, cx: &mut Context<Self>) {
@@ -320,10 +636,7 @@ impl TextField {
 
     pub fn set_text(&mut self, value: impl Into<String>, cx: &mut Context<Self>) {
         self.buffer.set_text(value);
-        self.layout = None;
-        self.follow_caret = true;
-        cx.emit(TextFieldEvent::Changed(self.buffer.text().to_string()));
-        cx.notify();
+        self.emit_change(cx);
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
@@ -335,6 +648,28 @@ impl TextField {
     }
 
     fn emit_change(&mut self, cx: &mut Context<Self>) {
+        if self.code_editor {
+            self.code_line_starts.clear();
+            self.code_line_starts.push(0);
+            self.code_line_starts.extend(
+                self.buffer
+                    .text()
+                    .match_indices('\n')
+                    .map(|(index, _)| index + 1),
+            );
+            self.code_longest_line = self
+                .code_line_starts
+                .windows(2)
+                .map(|window| window[1] - window[0] - 1)
+                .chain(
+                    self.code_line_starts
+                        .last()
+                        .map(|&start| self.text().len() - start),
+                )
+                .max()
+                .unwrap_or(0)
+                .min(8192);
+        }
         self.layout = None;
         self.follow_caret = true;
         cx.emit(TextFieldEvent::Changed(self.buffer.text().to_string()));
@@ -364,6 +699,17 @@ impl TextField {
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window);
+        if self.code_editor
+            && let Some(layout) = &self.layout
+            && let Some((vertical, _, _)) = layout
+                .code_scrollbars()
+                .into_iter()
+                .find(|(_, track, _)| track.contains(&event.position))
+        {
+            self.code_scroll_drag = Some(vertical);
+            self.drag_code_scrollbar(event.position, vertical, cx);
+            return;
+        }
         let offset = self.byte_at_window_point(event.position);
         match event.click_count {
             2 => {
@@ -391,6 +737,14 @@ impl TextField {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(vertical) = self.code_scroll_drag {
+            if event.pressed_button == Some(MouseButton::Left) {
+                self.drag_code_scrollbar(event.position, vertical, cx);
+            } else {
+                self.code_scroll_drag = None;
+            }
+            return;
+        }
         if !self.dragging {
             return;
         }
@@ -411,6 +765,48 @@ impl TextField {
         _cx: &mut Context<Self>,
     ) {
         self.dragging = false;
+        self.code_scroll_drag = None;
+    }
+
+    fn drag_code_scrollbar(
+        &mut self,
+        point: Point<Pixels>,
+        vertical: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(layout) = &self.layout else {
+            return;
+        };
+        let Some((_, track, thumb)) = layout
+            .code_scrollbars()
+            .into_iter()
+            .find(|(axis, _, _)| *axis == vertical)
+        else {
+            return;
+        };
+        let (offset, travel, maximum) = if vertical {
+            (
+                point.y - track.top() - thumb.size.height / 2.0,
+                track.size.height - thumb.size.height,
+                layout.content_height - layout.bounds.size.height,
+            )
+        } else {
+            (
+                point.x - track.left() - thumb.size.width / 2.0,
+                track.size.width - thumb.size.width,
+                layout.content_width - layout.bounds.size.width,
+            )
+        };
+        if travel > px(0.0) {
+            let progress = (f32::from(offset) / f32::from(travel)).clamp(0.0, 1.0);
+            if vertical {
+                self.scroll_y = maximum * progress;
+            } else {
+                self.code_pan_x = maximum * progress;
+            }
+            self.follow_caret = false;
+            cx.notify();
+        }
     }
 
     fn handle_scroll_wheel(
@@ -423,10 +819,22 @@ impl TextField {
             return;
         }
         let line_h = Self::scaled_line_height(window);
-        let delta_y: Pixels = match event.delta {
+        let mut delta_y: Pixels = match event.delta {
             ScrollDelta::Pixels(p) => p.y,
             ScrollDelta::Lines(l) => line_h * l.y * 2.0,
         };
+        if self.code_editor && !self.code_wrap {
+            let delta_x = match event.delta {
+                ScrollDelta::Pixels(p) => p.x,
+                ScrollDelta::Lines(l) => line_h * l.x * 2.0,
+            };
+            if event.modifiers.shift {
+                self.code_pan_x = (self.code_pan_x - delta_y).max(px(0.0));
+                delta_y = px(0.0);
+            } else {
+                self.code_pan_x = (self.code_pan_x - delta_x).max(px(0.0));
+            }
+        }
         let max_y = self.layout.as_ref().map_or(px(0.0), |l| {
             (l.content_height - l.bounds.size.height).max(px(0.0))
         });
@@ -451,19 +859,60 @@ impl TextField {
         } else {
             self.buffer.text()
         };
-        let wrap = self
-            .buffer
-            .is_multiline()
-            .then_some((bounds.size.width - px(2.0)).max(px(1.0)));
+        let no_wrap = self.code_editor && (!self.code_wrap || self.code_line_starts.len() > 2500);
+        let gutter_width = if self.code_editor { px(48.0) } else { px(0.0) };
+        let wrap = (self.buffer.is_multiline() && !no_wrap)
+            .then_some((bounds.size.width - gutter_width - px(2.0)).max(px(1.0)));
 
         let selection = self.buffer.selection_utf8();
         let marked = self.buffer.marked_range_utf8();
-        let mut start = 0usize;
-        let mut top = px(0.0);
+        let caret = self.buffer.cursor_utf8();
+        let base_y = if no_wrap && focused && self.follow_caret {
+            let row = self
+                .code_line_starts
+                .partition_point(|&start| start <= caret)
+                .saturating_sub(1);
+            let y = line_height * row as f32;
+            self.scroll_y
+                .max(y + line_height - bounds.size.height)
+                .min(y)
+        } else {
+            self.scroll_y
+        };
+        let first_row = if no_wrap {
+            ((f32::from(base_y) / f32::from(line_height)) as usize)
+                .saturating_sub(2)
+                .min(self.code_line_starts.len() - 1)
+        } else {
+            0
+        };
+        let visible_rows = if no_wrap {
+            (f32::from(bounds.size.height) / f32::from(line_height)).ceil() as usize + 6
+        } else {
+            usize::MAX
+        };
+        let mut start = if no_wrap {
+            self.code_line_starts[first_row]
+        } else {
+            0
+        };
+        let mut top = line_height * first_row as f32;
         let mut lines = Vec::new();
 
-        for seg in display.split('\n') {
-            let end = start + seg.len();
+        for (row, full) in display
+            .get(start..)
+            .unwrap_or_default()
+            .split('\n')
+            .take(visible_rows)
+            .enumerate()
+        {
+            let limit = if self.code_editor {
+                code_shaping_limit(full)
+            } else {
+                full.len()
+            };
+            let seg = &full[..limit];
+            let end = start + limit;
             let (mark_start, mark_end) =
                 marked.as_ref().map_or((start, start), |m| (m.start, m.end));
 
@@ -486,7 +935,7 @@ impl TextField {
                     strikethrough: None,
                 }]
             } else {
-                let mut cuts = [
+                let mut cuts = vec![
                     start,
                     end,
                     selection.start.clamp(start, end),
@@ -494,6 +943,19 @@ impl TextField {
                     mark_start.clamp(start, end),
                     mark_end.clamp(start, end),
                 ];
+                let tokens = self
+                    .code_tokens
+                    .get(first_row + row)
+                    .map_or(&[][..], Vec::as_slice);
+                for token in tokens {
+                    if token.end_byte <= seg.len()
+                        && seg.is_char_boundary(token.start_byte)
+                        && seg.is_char_boundary(token.end_byte)
+                    {
+                        cuts.push(start + token.start_byte);
+                        cuts.push(start + token.end_byte);
+                    }
+                }
                 cuts.sort_unstable();
                 cuts.windows(2)
                     .filter(|w| w[0] < w[1])
@@ -501,10 +963,19 @@ impl TextField {
                         let offset = w[0];
                         let in_sel = focused && selection.contains(&offset);
                         let in_mark = mark_start <= offset && offset < mark_end;
+                        let relative = offset - start;
+                        let token = tokens
+                            .get(tokens.partition_point(|token| token.end_byte <= relative))
+                            .filter(|token| {
+                                token.start_byte <= relative && token.end_byte >= w[1] - start
+                            });
                         TextRun {
                             len: w[1] - offset,
                             font: style.font(),
-                            color: palette.text.gpui().into(),
+                            color: token.map_or_else(
+                                || palette.text.gpui().into(),
+                                |token| gpui::rgb(token.rgb).into(),
+                            ),
                             background_color: in_sel.then(|| palette.select_soft.gpui().into()),
                             underline: in_mark.then(|| UnderlineStyle {
                                 color: Some(palette.primary.gpui().into()),
@@ -529,23 +1000,36 @@ impl TextField {
                 lines.push(FieldLine { start, top, line });
                 top += h;
             }
-            start = end + 1;
+            start += full.len() + 1;
+        }
+        if no_wrap {
+            top = line_height * self.code_line_starts.len() as f32;
         }
 
+        let content_width = if no_wrap {
+            let estimate = font_size * (self.code_longest_line as f32 * 0.62);
+            lines
+                .iter()
+                .map(|line| line.line.width())
+                .fold(estimate, Pixels::max)
+                + px(10.0)
+        } else {
+            bounds.size.width
+        };
         let mut layout = FieldLayout {
             bounds,
             lines,
             pan: point(px(0.0), px(0.0)),
             line_height,
             content_height: top,
+            content_width,
         };
 
         let previous_pan = self.layout.as_ref().map_or(layout.pan, |prev| prev.pan);
-        let caret = self.buffer.cursor_utf8();
         let max_y = (top - bounds.size.height).max(px(0.0));
 
         if self.buffer.is_multiline() {
-            let base_y = self.scroll_y.clamp(px(0.0), max_y);
+            let base_y = base_y.clamp(px(0.0), max_y);
             if focused
                 && self.follow_caret
                 && let Some(pos) = layout.position(if is_empty { 0 } else { caret })
@@ -556,6 +1040,23 @@ impl TextField {
                     .clamp(px(0.0), max_y);
             } else {
                 layout.pan.y = base_y;
+            }
+            if no_wrap {
+                layout.pan.x = self.code_pan_x.clamp(
+                    px(0.0),
+                    (layout.content_width - bounds.size.width).max(px(0.0)),
+                );
+                if focused
+                    && self.follow_caret
+                    && let Some(pos) = layout.position(caret)
+                {
+                    layout.pan.x = layout
+                        .pan
+                        .x
+                        .max(pos.x - bounds.size.width + px(8.0))
+                        .min(pos.x)
+                        .max(px(0.0));
+                }
             }
         } else if focused
             && !is_empty
@@ -625,6 +1126,9 @@ impl EntityInputHandler for TextField {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.code_readonly {
+            return;
+        }
         let utf8_range = range_utf16.map(|r| self.buffer.utf16_range_to_utf8(r));
         self.buffer.replace_utf8(utf8_range, new_text);
         self.emit_change(cx);
@@ -638,6 +1142,9 @@ impl EntityInputHandler for TextField {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.code_readonly {
+            return;
+        }
         self.buffer
             .replace_and_mark_utf16(range_utf16, new_text, new_selected_range_utf16);
         self.emit_change(cx);
@@ -714,6 +1221,7 @@ impl Render for TextField {
         } else {
             palette.primary.gpui()
         };
+        let code_editor = self.code_editor;
 
         let text_canvas = canvas(
             move |bounds, window, cx| {
@@ -775,11 +1283,192 @@ impl Render for TextField {
                         ));
                     }
                 });
+                if code_editor {
+                    for (_, track, thumb) in layout.code_scrollbars() {
+                        window.paint_quad(fill(track, palette.chrome.gpui()));
+                        window.paint_quad(fill(thumb, palette.border_strong.gpui()));
+                    }
+                    let field = paint_entity.read(cx);
+                    let gutter = Bounds::new(
+                        point(bounds.origin.x - px(48.0), bounds.origin.y),
+                        size(px(47.0), bounds.size.height),
+                    );
+                    let numbers: Vec<_> = layout
+                        .lines
+                        .iter()
+                        .filter_map(|line| {
+                            let y = origin.y + line.top;
+                            (y + layout.line_height > bounds.top() && y < bounds.bottom()).then(
+                                || {
+                                    let number = field
+                                        .code_line_starts
+                                        .partition_point(|&offset| offset <= line.start);
+                                    (
+                                        y,
+                                        number,
+                                        field.code_markers.get(&number).copied(),
+                                        field.code_bookmarks.contains(&number),
+                                    )
+                                },
+                            )
+                        })
+                        .collect();
+                    let whitespace: Vec<_> = if field.code_whitespace {
+                        layout
+                            .lines
+                            .iter()
+                            .filter(|line| {
+                                origin.y + line.top + layout.line_height > bounds.top()
+                                    && origin.y + line.top < bounds.bottom()
+                            })
+                            .flat_map(|line| {
+                                let text = field.text().get(line.start..).unwrap_or_default();
+                                let text = &text[..code_shaping_limit(text)];
+                                text.split('\n')
+                                    .next()
+                                    .unwrap_or_default()
+                                    .char_indices()
+                                    .filter_map(|(index, value)| {
+                                        if !matches!(value, ' ' | '\t') {
+                                            return None;
+                                        }
+                                        let start = line
+                                            .line
+                                            .position_for_index(index, layout.line_height)?;
+                                        Some((
+                                            origin
+                                                + start
+                                                + point(
+                                                    px(2.0),
+                                                    line.top + layout.line_height / 2.0,
+                                                ),
+                                            value == '\t',
+                                        ))
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .take(2500)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let annotations: Vec<_> = if field.code_blame.is_empty() {
+                        Vec::new()
+                    } else {
+                        numbers
+                            .iter()
+                            .filter_map(|(y, number, _, _)| {
+                                let index = field
+                                    .code_blame
+                                    .binary_search_by_key(number, |(line, _)| *line)
+                                    .ok()?;
+                                Some((*y, field.code_blame[index].1.clone()))
+                            })
+                            .collect()
+                    };
+                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        for (point, tab) in whitespace {
+                            window.paint_quad(fill(
+                                Bounds::new(point, size(px(if tab { 5.0 } else { 2.0 }), px(1.0))),
+                                palette.subtle.gpui(),
+                            ));
+                        }
+                    });
+                    window.with_content_mask(Some(ContentMask { bounds: gutter }), |window| {
+                        let style = window.text_style();
+                        let font = style.font();
+                        for (y, number, marker, bookmark) in numbers {
+                            let color = match marker {
+                                Some(gitrust_core::GutterMarkerKind::Added) => {
+                                    palette.success.gpui()
+                                }
+                                Some(gitrust_core::GutterMarkerKind::Deleted) => {
+                                    palette.danger.gpui()
+                                }
+                                Some(gitrust_core::GutterMarkerKind::Modified) => {
+                                    palette.primary.gpui()
+                                }
+                                None => palette.border.gpui(),
+                            };
+                            if marker.is_some() {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(gutter.origin.x, y),
+                                        size(px(2.0), layout.line_height),
+                                    ),
+                                    color,
+                                ));
+                            }
+                            let number = number.to_string();
+                            let len = number.len();
+                            let line_number = window.text_system().shape_line(
+                                number.into(),
+                                px(11.0),
+                                &[TextRun {
+                                    len,
+                                    font: font.clone(),
+                                    color: if bookmark {
+                                        palette.primary.gpui()
+                                    } else {
+                                        palette.muted.gpui()
+                                    }
+                                    .into(),
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                }],
+                                None,
+                            );
+                            let _ = line_number.paint(
+                                point(bounds.origin.x - px(12.0) - line_number.width, y),
+                                layout.line_height,
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                    if !annotations.is_empty() && bounds.size.width >= px(320.0) {
+                        let left = bounds.right() - px(120.0);
+                        let rail = Bounds::new(
+                            point(left, bounds.top()),
+                            size(px(120.0), bounds.size.height),
+                        );
+                        window.with_content_mask(Some(ContentMask { bounds: rail }), |window| {
+                            window.paint_quad(fill(rail, palette.chrome.gpui()));
+                            let style = window.text_style();
+                            for (y, text) in annotations {
+                                let len = text.len();
+                                let annotation = window.text_system().shape_line(
+                                    text.into(),
+                                    px(10.0),
+                                    &[TextRun {
+                                        len,
+                                        font: style.font(),
+                                        color: palette.muted.gpui().into(),
+                                        background_color: None,
+                                        underline: None,
+                                        strikethrough: None,
+                                    }],
+                                    None,
+                                );
+                                let _ = annotation.paint(
+                                    point(left + px(5.0), y),
+                                    layout.line_height,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
+                    }
+                }
 
                 let new_scroll_y = layout.pan.y;
                 paint_entity.update(cx, |field, _| {
                     if field.buffer.is_multiline() {
                         field.scroll_y = new_scroll_y;
+                    }
+                    if code_editor {
+                        field.code_pan_x = layout.pan.x;
                     }
                     field.layout = Some(layout);
                 });
@@ -800,13 +1489,18 @@ impl Render for TextField {
         };
 
         div()
-            .key_context(key_ctx)
+            .key_context(if code_editor {
+                "MultilineTextField CodeEditor"
+            } else {
+                key_ctx
+            })
             .track_focus(&self.focus_handle)
             .relative()
             .w_full()
-            .h(box_height)
-            .flex_shrink_0()
+            .when(code_editor, |el| el.flex_1().min_h_0())
+            .when(!code_editor, |el| el.h(box_height).flex_shrink_0())
             .px(px(7.0))
+            .when(code_editor, |el| el.pl(px(55.0)))
             .when(multiline, |el| el.py(px(5.0)).flex().items_start())
             .when(!multiline, |el| el.flex().items_center())
             .rounded(px(5.0))
@@ -822,18 +1516,30 @@ impl Render for TextField {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
             .on_scroll_wheel(cx.listener(Self::handle_scroll_wheel))
             .on_action(cx.listener(|this, _: &TfBackspace, _, cx| {
+                if this.code_readonly {
+                    return;
+                }
                 this.buffer.backspace(false);
                 this.emit_change(cx);
             }))
             .on_action(cx.listener(|this, _: &TfBackspaceWord, _, cx| {
+                if this.code_readonly {
+                    return;
+                }
                 this.buffer.backspace(true);
                 this.emit_change(cx);
             }))
             .on_action(cx.listener(|this, _: &TfDeleteForward, _, cx| {
+                if this.code_readonly {
+                    return;
+                }
                 this.buffer.delete_forward(false);
                 this.emit_change(cx);
             }))
             .on_action(cx.listener(|this, _: &TfDeleteWord, _, cx| {
+                if this.code_readonly {
+                    return;
+                }
                 this.buffer.delete_forward(true);
                 this.emit_change(cx);
             }))
@@ -898,7 +1604,21 @@ impl Render for TextField {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TfHome, _, cx| {
-                this.buffer.move_home(false);
+                if this.code_editor {
+                    let line = this.buffer.line_range_at(this.buffer.cursor_utf8());
+                    let leading = this.text()[line.clone()]
+                        .bytes()
+                        .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                        .count();
+                    let offset = if this.buffer.cursor_utf8() == line.start + leading {
+                        line.start
+                    } else {
+                        line.start + leading
+                    };
+                    this.buffer.set_selection_utf8(offset..offset, false);
+                } else {
+                    this.buffer.move_home(false);
+                }
                 this.follow_caret = true;
                 cx.notify();
             }))
@@ -918,11 +1638,31 @@ impl Render for TextField {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &TfSubmitOrNewline, _, cx| {
-                if this.buffer.is_composing() {
+                if this.buffer.is_composing() || this.code_readonly {
                     return;
                 }
                 if this.buffer.is_multiline() {
-                    this.buffer.replace_utf8(None, "\n");
+                    let indent = if this.code_editor {
+                        let start = this.buffer.selection_utf8().start;
+                        let line = this.buffer.line_range_at(start);
+                        let prefix = &this.text()[line.start..start];
+                        let leading = prefix
+                            .bytes()
+                            .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                            .count();
+                        format!(
+                            "\n{}{}",
+                            &prefix[..leading],
+                            if prefix.trim_end().ends_with(['{', '[', '(', ':']) {
+                                "    "
+                            } else {
+                                ""
+                            }
+                        )
+                    } else {
+                        "\n".to_string()
+                    };
+                    this.buffer.replace_utf8(None, &indent);
                     this.emit_change(cx);
                 } else {
                     cx.emit(TextFieldEvent::Submitted(this.buffer.text().to_string()));
@@ -940,12 +1680,18 @@ impl Render for TextField {
                 }
             }))
             .on_action(cx.listener(|this, _: &TfCut, _, cx| {
+                if this.code_readonly {
+                    return;
+                }
                 if let Some(cut) = this.buffer.cut() {
                     cx.write_to_clipboard(ClipboardItem::new_string(cut));
                     this.emit_change(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &TfPaste, _, cx| {
+                if this.code_readonly {
+                    return;
+                }
                 if let Some(item) = cx.read_from_clipboard()
                     && let Some(text) = item.text()
                 {
@@ -954,15 +1700,46 @@ impl Render for TextField {
                 }
             }))
             .on_action(cx.listener(|this, _: &TfUndo, _, cx| {
+                if this.code_readonly {
+                    return;
+                }
                 if this.buffer.undo() {
                     this.emit_change(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &TfRedo, _, cx| {
+                if this.code_readonly {
+                    return;
+                }
                 if this.buffer.redo() {
                     this.emit_change(cx);
                 }
             }))
-            .child(text_canvas.w_full().h(canvas_height))
+            .on_action(cx.listener(|this, _: &CodeIndent, _, cx| this.indent_code_lines(false, cx)))
+            .on_action(cx.listener(|this, _: &CodeOutdent, _, cx| this.indent_code_lines(true, cx)))
+            .on_action(cx.listener(|this, _: &CodeToggleBookmark, _, cx| {
+                let (line, _, _) = this.caret_status();
+                if !this.code_bookmarks.remove(&line) {
+                    this.code_bookmarks.insert(line);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CodeNextBookmark, window, cx| {
+                let (line, _, _) = this.caret_status();
+                if let Some(&next) = this
+                    .code_bookmarks
+                    .range(line + 1..)
+                    .next()
+                    .or_else(|| this.code_bookmarks.first())
+                {
+                    this.go_to_code_line(next, window, cx);
+                }
+            }))
+            .child(
+                text_canvas
+                    .w_full()
+                    .when(code_editor, Styled::h_full)
+                    .when(!code_editor, |el| el.h(canvas_height)),
+            )
     }
 }

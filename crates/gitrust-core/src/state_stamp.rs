@@ -38,7 +38,7 @@ impl FileFingerprint {
         let Ok(meta) = std::fs::metadata(path) else {
             return Self::MISSING;
         };
-        if !meta.is_file() {
+        if !meta.is_file() && !meta.is_dir() {
             return Self::MISSING;
         }
         let len = meta.len();
@@ -48,7 +48,11 @@ impl FileFingerprint {
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map_or(0, |d| d.as_nanos());
 
-        let content_hash = hash_file_bounded(path, len).unwrap_or(0);
+        let content_hash = if meta.is_file() {
+            hash_file_bounded(path, len).unwrap_or(0)
+        } else {
+            0
+        };
         Self {
             exists: true,
             len,
@@ -65,6 +69,8 @@ pub enum StampProbe {
     Ready(Box<RepoStateStamp>),
     /// Repository uses Git's `reftable` backend; caller must fall back to running `git`.
     UnsupportedReftable,
+    UnsupportedWsl,
+    ComplexConfig,
 }
 
 /// Fingerprint of the core Git metadata files that govern branch, HEAD, and upstream sync state.
@@ -74,6 +80,7 @@ pub struct RepoStateStamp {
     pub packed_refs: FileFingerprint,
     pub config: FileFingerprint,
     pub config_worktree: FileFingerprint,
+    pub worktrees_dir: FileFingerprint,
     pub active_branch_ref: Option<(String, FileFingerprint)>,
     pub tracking_ref: Option<(String, FileFingerprint)>,
 }
@@ -81,6 +88,9 @@ pub struct RepoStateStamp {
 impl RepoStateStamp {
     /// Captures a lightweight filesystem stamp without spawning any `git` process.
     pub fn probe(dirs: &ResolvedGitDirs) -> CoreResult<StampProbe> {
+        if crate::wsl::for_repo(&dirs.worktree_root).is_some() {
+            return Ok(StampProbe::UnsupportedWsl);
+        }
         let config_path = dirs.common_dir.join("config");
         let config_worktree_path = dirs.git_dir.join("config.worktree");
 
@@ -91,8 +101,26 @@ impl RepoStateStamp {
         }
 
         let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
+        let config_worktree_text = std::fs::read_to_string(&config_worktree_path).ok();
         if config_declares_reftable(&config_text) {
             return Ok(StampProbe::UnsupportedReftable);
+        }
+        if std::iter::once(config_text.as_str())
+            .chain(config_worktree_text.as_deref())
+            .any(|text| {
+                text.lines().any(|line| {
+                    let line = strip_config_comment(line).trim().to_ascii_lowercase();
+                    line.starts_with("[include")
+                        || (line.starts_with("fetch")
+                            && line.split_once('=').is_some_and(|(_, value)| {
+                                let value = value.trim();
+                                !value.starts_with("+refs/heads/*:refs/remotes/")
+                                    || !value.ends_with("/*")
+                            }))
+                })
+            })
+        {
+            return Ok(StampProbe::ComplexConfig);
         }
 
         let head_path = dirs.git_dir.join("HEAD");
@@ -104,7 +132,7 @@ impl RepoStateStamp {
         let config_worktree = FileFingerprint::from_path(&config_worktree_path);
 
         let head_text = std::fs::read_to_string(&head_path).unwrap_or_default();
-        let active_ref_name = parse_symbolic_head(&head_text);
+        let active_ref_name = parse_symbolic_head(&head_text).filter(|name| safe_ref_path(name));
 
         let active_branch_ref = active_ref_name.as_ref().map(|ref_name| {
             let ref_path = resolve_loose_ref_path(dirs, ref_name);
@@ -115,13 +143,13 @@ impl RepoStateStamp {
             .as_deref()
             .and_then(|r| r.strip_prefix("refs/heads/"))
             .and_then(|branch_name| {
-                let worktree_cfg = std::fs::read_to_string(&config_worktree_path).ok();
                 resolve_tracking_ref_from_configs(
                     branch_name,
                     &config_text,
-                    worktree_cfg.as_deref(),
+                    config_worktree_text.as_deref(),
                 )
             })
+            .filter(|name| safe_ref_path(name))
             .map(|tracking_ref_name| {
                 let ref_path = resolve_loose_ref_path(dirs, &tracking_ref_name);
                 (tracking_ref_name, FileFingerprint::from_path(&ref_path))
@@ -132,6 +160,7 @@ impl RepoStateStamp {
             packed_refs,
             config,
             config_worktree,
+            worktrees_dir: FileFingerprint::from_path(&dirs.common_dir.join("worktrees")),
             active_branch_ref,
             tracking_ref,
         })))
@@ -141,6 +170,12 @@ impl RepoStateStamp {
     pub fn is_unchanged_since(&self, previous: &Self) -> bool {
         self == previous
     }
+}
+
+fn safe_ref_path(name: &str) -> bool {
+    name.starts_with("refs/")
+        && !name.contains(['\\', ':', '\0'])
+        && name.split('/').all(|part| !matches!(part, "" | "." | ".."))
 }
 
 fn resolve_loose_ref_path(dirs: &ResolvedGitDirs, ref_name: &str) -> std::path::PathBuf {

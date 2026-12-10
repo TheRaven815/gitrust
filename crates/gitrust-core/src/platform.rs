@@ -34,12 +34,37 @@ pub fn configure_background_command(cmd: &mut Command) {
 
 /// Strips Windows verbatim path prefixes (`\\?\C:\...`, `\\?\UNC\server\share\...`) so external
 /// tools like Git/MSYS2 receive clean standard paths.
+#[cfg(windows)]
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    const PREFIX: &[u16] = &[92, 92, 63, 92];
+    let units: Vec<_> = path.as_os_str().encode_wide().collect();
+    let Some(rest) = units.strip_prefix(PREFIX) else {
+        return path.to_path_buf();
+    };
+    if matches!(rest, [85 | 117, 78 | 110, 67 | 99, 92, ..]) {
+        let unc: Vec<_> = [92, 92]
+            .into_iter()
+            .chain(rest[4..].iter().copied())
+            .collect();
+        return OsString::from_wide(&unc).into();
+    }
+    if matches!(rest, [65..=90 | 97..=122, 58, 92, ..]) {
+        return OsString::from_wide(rest).into();
+    }
+    path.to_path_buf()
+}
+
+#[cfg(not(windows))]
 pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     strip_verbatim_prefix_str(&raw).map_or_else(|| path.to_path_buf(), PathBuf::from)
 }
 
 /// Pure string helper for stripping Windows verbatim prefixes (cross-platform testable).
+#[cfg(any(test, not(windows)))]
 pub(crate) fn strip_verbatim_prefix_str(raw: &str) -> Option<String> {
     if let Some(unc_rest) = raw
         .strip_prefix(r"\\?\UNC\")
@@ -72,6 +97,13 @@ pub fn path_to_git_posix(path: &Path) -> String {
 /// Normalizes a path string for longest-prefix matching (case-insensitive on Windows, forward-slash
 /// separators, no trailing slash except root).
 pub fn normalize_prefix_key(path: &Path) -> String {
+    if let Some(wsl) = crate::wsl::for_repo(path) {
+        return format!(
+            "//wsl.localhost/{}{}",
+            wsl.distro.to_ascii_lowercase(),
+            wsl.linux_path.trim_end_matches('/')
+        );
+    }
     let clean = strip_verbatim_prefix(path);
     let mut s = clean.to_string_lossy().replace('\\', "/");
     while s.len() > 1 && s.ends_with('/') && !(s.len() == 3 && s.as_bytes()[1] == b':') {
@@ -399,6 +431,16 @@ pub struct DetectedEditor {
 #[allow(clippy::too_many_lines)]
 pub fn build_terminal_command(dir: &Path, terminal: &TerminalKind) -> CoreResult<Command> {
     let clean_dir = strip_verbatim_prefix(dir);
+    #[cfg(windows)]
+    if matches!(terminal, TerminalKind::Auto)
+        && let Some(wsl) = crate::wsl::for_repo(&clean_dir)
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("wsl.exe");
+        cmd.args(["--distribution", &wsl.distro, "--cd", &wsl.linux_path])
+            .creation_flags(0x0000_0010);
+        return Ok(cmd);
+    }
     if !clean_dir.is_dir() {
         return Err(CoreError::PathNotFound { path: clean_dir });
     }
@@ -447,7 +489,11 @@ pub fn build_terminal_command(dir: &Path, terminal: &TerminalKind) -> CoreResult
             Command::new(bin)
         }
         #[cfg(windows)]
-        TerminalKind::Cmd => Command::new("cmd.exe"),
+        TerminalKind::Cmd => {
+            let mut c = Command::new("cmd.exe");
+            c.args(["/d", "/v:off"]);
+            c
+        }
         #[cfg(target_os = "macos")]
         TerminalKind::Auto | TerminalKind::MacTerminal => {
             let mut c = Command::new("open");
@@ -504,6 +550,15 @@ pub fn build_terminal_command(dir: &Path, terminal: &TerminalKind) -> CoreResult
     };
 
     cmd.current_dir(&clean_dir);
+    cmd.env("PATH", crate::git_env::enriched_path());
+    #[cfg(windows)]
+    if cmd.get_program().eq_ignore_ascii_case("cmd.exe")
+        || cmd.get_program().eq_ignore_ascii_case("pwsh.exe")
+        || cmd.get_program().eq_ignore_ascii_case("powershell.exe")
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0000_0010);
+    }
     cmd.stdin(Stdio::null());
     Ok(cmd)
 }
@@ -1008,10 +1063,7 @@ pub fn default_app_data_dir() -> PathBuf {
 /// Checks whether an executable name exists on the current `PATH` without spawning a subprocess.
 pub fn command_exists_in_path(binary: impl AsRef<OsStr>) -> bool {
     let bin = binary.as_ref();
-    let Some(path_var) = std::env::var_os("PATH") else {
-        return false;
-    };
-    for dir in std::env::split_paths(&path_var) {
+    for dir in std::env::split_paths(crate::git_env::enriched_path()) {
         let candidate = dir.join(bin);
         if candidate.is_file() {
             return true;
