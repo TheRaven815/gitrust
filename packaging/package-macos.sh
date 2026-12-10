@@ -10,7 +10,7 @@ set -euo pipefail
 # - Performs two-stage Apple notarization (1: inner GitRust.app, 2: outer .dmg) when credentials are set
 # - Writes .sha256 sidecar checksum
 
-VERSION="${1:-0.1.0}"
+VERSION="${1:-0.3.0}"
 ARCH="${2:-arm64}"
 TARGET="${3:-aarch64-apple-darwin}"
 OUT_DIR="${4:-dist}"

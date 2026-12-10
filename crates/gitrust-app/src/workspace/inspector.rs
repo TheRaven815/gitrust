@@ -690,7 +690,19 @@ impl CockpitWorkspace {
             }
             let has_containing =
                 !commit.containing_branches.is_empty() || !commit.containing_tags.is_empty();
-            let has_body = !commit.body.trim().is_empty();
+            let trimmed_body = commit.body.trim();
+            let has_body = !trimmed_body.is_empty();
+            let body_expanded =
+                self.history.expanded_commit_body_sha.as_deref() == Some(commit.sha.as_str());
+            let approx_chars_per_line = match dock {
+                InspectorDock::Right => {
+                    ((self.layout.inspector_width - 36.0) / 6.8).clamp(24.0, 72.0) as usize
+                }
+                InspectorDock::Bottom | InspectorDock::Hidden => 88,
+            };
+            let (body_preview, body_is_long) =
+                truncate_commit_body_preview(trimmed_body, 4, approx_chars_per_line);
+            let body_sha_for_toggle = commit.sha.clone();
             let has_merge_parents = commit.parent_diffs.len() > 1;
             let mut parent_tabs_row = div().flex().flex_wrap().gap(px(4.0));
             if has_merge_parents {
@@ -792,21 +804,86 @@ impl CockpitWorkspace {
                         .text_color(palette.text.gpui())
                         .child(commit.summary.clone()),
                 )
-                // Full commit message body (when present)
+                // Commit message body (collapsed to ~4 lines by default with Show More / Show Less)
                 .when(has_body, |el| {
+                    let displayed_body = if body_expanded || !body_is_long {
+                        trimmed_body.to_string()
+                    } else {
+                        body_preview.clone()
+                    };
+                    let toggle_sha = body_sha_for_toggle.clone();
                     el.child(
                         div()
                             .flex_shrink_0()
                             .w_full()
-                            .p(px(6.0))
-                            .rounded(px(4.0))
+                            .p(px(8.0))
+                            .rounded(px(6.0))
                             .bg(palette.card.gpui())
                             .border_1()
                             .border_color(palette.border.gpui())
-                            .text_size(px(11.0))
-                            .font_family(crate::theme::active_code_font())
-                            .text_color(palette.muted.gpui())
-                            .child(commit.body.clone()),
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(11.0))
+                                    .line_height(px(16.0))
+                                    .font_family(crate::theme::active_code_font())
+                                    .text_color(palette.muted.gpui())
+                                    .child(displayed_body),
+                            )
+                            .when(body_is_long, |box_el| {
+                                box_el.child(
+                                    div()
+                                        .pt(px(4.0))
+                                        .border_t_1()
+                                        .border_color(palette.border.gpui())
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .id("inspector-body-toggle")
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .hover(|s| s.bg(palette.hover.gpui()))
+                                                .text_size(px(11.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(palette.primary.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        if this
+                                                            .history
+                                                            .expanded_commit_body_sha
+                                                            .as_deref()
+                                                            == Some(toggle_sha.as_str())
+                                                        {
+                                                            this.history.expanded_commit_body_sha =
+                                                                None;
+                                                        } else {
+                                                            this.history.expanded_commit_body_sha =
+                                                                Some(toggle_sha.clone());
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(if body_expanded {
+                                                    if is_tr {
+                                                        "Daha az göster ▴"
+                                                    } else {
+                                                        "Show less ▴"
+                                                    }
+                                                } else if is_tr {
+                                                    "Daha fazla göster ▾"
+                                                } else {
+                                                    "Show more ▾"
+                                                }),
+                                        ),
+                                )
+                            }),
                     )
                 })
                 // Author · relative time + copyable SHA on one compact row
@@ -1214,5 +1291,93 @@ impl CockpitWorkspace {
         }
 
         panel
+    }
+}
+
+/// Collapses a commit message body to at most `max_visual_lines` estimated wrapped lines
+/// (using `chars_per_line` as the approximate wrap width), returning `(preview, was_truncated)`.
+#[cfg(any(feature = "gui", test))]
+pub(crate) fn truncate_commit_body_preview(
+    body: &str,
+    max_visual_lines: usize,
+    chars_per_line: usize,
+) -> (String, bool) {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || max_visual_lines == 0 {
+        return (String::new(), !trimmed.is_empty());
+    }
+    let width = chars_per_line.max(12);
+    let mut out = Vec::new();
+    let mut used_lines = 0usize;
+    let lines: Vec<&str> = trimmed.lines().collect();
+
+    for (idx, line) in lines.iter().enumerate() {
+        let char_count = line.chars().count();
+        let needed = char_count.max(1).div_ceil(width);
+        let remaining_budget = max_visual_lines.saturating_sub(used_lines);
+
+        if needed <= remaining_budget {
+            out.push((*line).to_string());
+            used_lines += needed;
+            if used_lines >= max_visual_lines && idx + 1 < lines.len() {
+                if let Some(last) = out.last_mut() {
+                    let trimmed_last = last.trim_end();
+                    *last = format!("{trimmed_last}…");
+                }
+                return (out.join("\n"), true);
+            }
+        } else {
+            let max_chars = remaining_budget.saturating_mul(width).saturating_sub(1);
+            if max_chars > 0 {
+                let mut prefix: String = line.chars().take(max_chars).collect();
+                if let Some(space_idx) = prefix.rfind(char::is_whitespace)
+                    && space_idx >= max_chars / 2
+                {
+                    prefix.truncate(space_idx);
+                }
+                let clean = prefix.trim_end();
+                if !clean.is_empty() {
+                    out.push(format!("{clean}…"));
+                } else if let Some(last) = out.last_mut() {
+                    *last = format!("{}…", last.trim_end());
+                }
+            } else if let Some(last) = out.last_mut() {
+                *last = format!("{}…", last.trim_end());
+            }
+            return (out.join("\n"), true);
+        }
+    }
+
+    (out.join("\n"), false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_commit_body_preview;
+
+    #[test]
+    fn short_commit_body_is_not_truncated() {
+        let body = "- Fix scrollbar visibility\n- Add unit tests";
+        let (preview, truncated) = truncate_commit_body_preview(body, 4, 40);
+        assert!(!truncated);
+        assert_eq!(preview, body);
+    }
+
+    #[test]
+    fn multiline_commit_body_truncates_after_four_lines() {
+        let body = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6";
+        let (preview, truncated) = truncate_commit_body_preview(body, 4, 40);
+        assert!(truncated);
+        assert_eq!(preview.lines().count(), 4);
+        assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn long_wrapped_paragraph_truncates_by_visual_lines() {
+        let body = "- Harden git CLI execution, repo write locking, safe no-follow path resolution, streaming progress/cancellation, and atomic index/worktree handling across every repository command";
+        let (preview, truncated) = truncate_commit_body_preview(body, 4, 34);
+        assert!(truncated);
+        assert!(preview.chars().count() <= 4 * 34 + 1);
+        assert!(preview.ends_with('…'));
     }
 }

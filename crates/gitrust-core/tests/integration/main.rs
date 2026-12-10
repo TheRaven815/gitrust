@@ -3,6 +3,8 @@
 //! Consolidating all domain integration suites into one Cargo test target eliminates duplicate
 //! linking overhead while organizing coverage across clear domain modules.
 
+#![allow(unknown_lints, clippy::assert_is_empty)]
+
 mod commit_change_actions;
 mod common;
 mod core_edge_cases;

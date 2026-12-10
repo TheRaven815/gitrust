@@ -4,9 +4,9 @@
 
 #[cfg(feature = "gui")]
 use gpui::{
-    Bounds, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, PathBuilder,
-    StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, prelude::FluentBuilder,
-    px, size,
+    Bounds, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
+    PathBuilder, ScrollWheelEvent, StatefulInteractiveElement, Styled, Window, canvas, div, fill,
+    point, prelude::FluentBuilder, px, size,
 };
 
 #[cfg(feature = "gui")]
@@ -15,18 +15,26 @@ use gitrust_core::{Locale, active_locale, split_conventional_prefix};
 #[cfg(feature = "gui")]
 use crate::components::ui_icons::{UiIcon, render_ui_icon};
 #[cfg(feature = "gui")]
-use crate::components::virtual_list::build_virtual_list;
+use crate::components::virtual_list::{
+    build_virtual_list, compute_vertical_scrollbar_thumb, scroll_top_for_thumb_drag,
+};
 #[cfg(feature = "gui")]
 use crate::theme::{active_palette, author_avatar_color, author_initials};
 #[cfg(feature = "gui")]
-use crate::workspace::CockpitWorkspace;
-#[cfg(feature = "gui")]
 use crate::workspace::model::RefKind;
+#[cfg(feature = "gui")]
+use crate::workspace::{CockpitWorkspace, DragTarget};
 
 #[cfg(feature = "gui")]
 const LANE_SPACING_PX: f32 = 12.0;
 #[cfg(feature = "gui")]
 const GRAPH_LEFT_PAD_PX: f32 = 8.0;
+#[cfg(feature = "gui")]
+pub(crate) const SCROLLBAR_TRACK_PAD_Y: f32 = 2.0;
+#[cfg(feature = "gui")]
+pub(crate) const SCROLLBAR_MIN_THUMB_PX: f32 = 24.0;
+#[cfg(feature = "gui")]
+const SCROLLBAR_WIDTH_PX: f32 = 10.0;
 
 #[cfg(feature = "gui")]
 impl CockpitWorkspace {
@@ -674,11 +682,128 @@ impl CockpitWorkspace {
                 .child(empty_msg)
                 .into_any_element()
         } else {
+            let scrollbar_dragging =
+                matches!(self.active_drag, Some((DragTarget::HistoryScrollbar, _)));
+            let scrollbar_hovered = self.history.log_scrollbar_hovered;
+            let scroll_handle_for_paint = self.history.log_list_state.scroll_handle.clone();
+            let thumb_color = if scrollbar_dragging {
+                palette.primary.gpui()
+            } else if scrollbar_hovered {
+                palette.subtle.gpui()
+            } else {
+                palette.border_strong.gpui()
+            };
+            let scrollbar_canvas = canvas(
+                |_, _, _| (),
+                move |bounds: Bounds<gpui::Pixels>, (), window, _cx| {
+                    let state = scroll_handle_for_paint.0.borrow();
+                    let viewport_h = f32::from(state.base_handle.bounds().size.height);
+                    let max_scroll = f32::from(state.base_handle.max_offset().height);
+                    let scroll_top = (-f32::from(state.base_handle.offset().y)).max(0.0);
+                    drop(state);
+
+                    let track_h =
+                        (f32::from(bounds.size.height) - SCROLLBAR_TRACK_PAD_Y * 2.0).max(0.0);
+                    let Some(thumb) = compute_vertical_scrollbar_thumb(
+                        viewport_h,
+                        max_scroll,
+                        scroll_top,
+                        track_h,
+                        SCROLLBAR_MIN_THUMB_PX,
+                    ) else {
+                        return;
+                    };
+
+                    let thumb_w = (f32::from(bounds.size.width) - 4.0).max(4.0);
+                    let thumb_x =
+                        f32::from(bounds.origin.x) + (f32::from(bounds.size.width) - thumb_w) * 0.5;
+                    let thumb_y = f32::from(bounds.origin.y) + SCROLLBAR_TRACK_PAD_Y + thumb.top;
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                point(px(thumb_x), px(thumb_y)),
+                                size(px(thumb_w), px(thumb.height)),
+                            ),
+                            thumb_color,
+                        )
+                        .corner_radii(px(thumb_w * 0.5)),
+                    );
+                },
+            )
+            .size_full();
+
+            let scrollbar = div()
+                .id("commit-log-scrollbar")
+                .w(px(SCROLLBAR_WIDTH_PX))
+                .h_full()
+                .flex_shrink_0()
+                .bg(if scrollbar_dragging || scrollbar_hovered {
+                    palette.chrome.gpui()
+                } else {
+                    palette.panel.gpui()
+                })
+                .border_l_1()
+                .border_color(palette.border.gpui())
+                .cursor_pointer()
+                .on_hover(cx.listener(|this, hovered, _, cx| {
+                    if this.history.log_scrollbar_hovered != *hovered {
+                        this.history.log_scrollbar_hovered = *hovered;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        let Some((track_top, thumb)) =
+                            this.history.log_list_state.vertical_scrollbar_metrics(
+                                SCROLLBAR_TRACK_PAD_Y,
+                                SCROLLBAR_MIN_THUMB_PX,
+                            )
+                        else {
+                            return;
+                        };
+                        let pointer_y = f32::from(ev.position.y);
+                        let local_y = pointer_y - track_top;
+                        let hit_thumb = local_y >= thumb.top && local_y <= thumb.top + thumb.height;
+                        let grab_offset = if hit_thumb {
+                            local_y - thumb.top
+                        } else {
+                            let centered = thumb.height * 0.5;
+                            let next_top =
+                                scroll_top_for_thumb_drag(pointer_y, track_top, centered, thumb);
+                            this.history.log_list_state.set_scroll_top(next_top);
+                            centered
+                        };
+                        this.history.log_scrollbar_grab_offset = grab_offset;
+                        this.active_drag = Some((DragTarget::HistoryScrollbar, ev.position));
+                        cx.notify();
+                    }),
+                )
+                .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                    let delta = ev.delta.pixel_delta(px(26.0));
+                    let dy = f32::from(delta.y);
+                    if dy.abs() > 0.1 {
+                        this.history.log_list_state.scroll_by_delta_y(dy);
+                        cx.notify();
+                    }
+                }))
+                .child(scrollbar_canvas);
+
             div()
                 .flex_1()
                 .min_h_0()
+                .flex()
+                .flex_row()
                 .overflow_hidden()
-                .child(list)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .child(list),
+                )
+                .child(scrollbar)
                 .into_any_element()
         };
 

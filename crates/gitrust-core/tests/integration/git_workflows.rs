@@ -31,7 +31,9 @@ fn temp_workspace(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("gitrust_wf_{tag}_{}_{seq}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
+    std::fs::canonicalize(&dir)
+        .map(|p| gitrust_core::platform::strip_verbatim_prefix(&p))
+        .unwrap_or(dir)
 }
 
 fn init_repo(dir: &Path) {

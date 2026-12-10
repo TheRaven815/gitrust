@@ -23,6 +23,9 @@ impl TempTestDir {
         let path = std::env::temp_dir().join(format!("{prefix}_{}_{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("create temp test dir");
+        let path = std::fs::canonicalize(&path)
+            .map(|p| gitrust_core::platform::strip_verbatim_prefix(&p))
+            .unwrap_or(path);
         Self { path }
     }
 

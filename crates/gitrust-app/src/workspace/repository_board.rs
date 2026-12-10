@@ -299,9 +299,8 @@ impl CockpitWorkspace {
         });
         append(&mut rows, free, None);
         if !query.is_empty() || self.sidebar.repo_filter_mode != RepoFilterMode::All {
-            for index in 0..self.repos.len() {
+            for (index, repo) in self.repos.iter().enumerate() {
                 if !emitted.contains(&index) && matches(index) {
-                    let repo = &self.repos[index];
                     rows.push(BoardRow::Repo {
                         index,
                         group: None,

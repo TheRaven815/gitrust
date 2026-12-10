@@ -163,7 +163,7 @@ pub fn is_explicit_local_clone_source(url: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && (bytes[2] == b'\\' || bytes[2] == b'/');
-    if is_win_drive
+    is_win_drive
         || trimmed.starts_with("\\\\")
         || trimmed.starts_with("//")
         || trimmed.starts_with('/')
@@ -172,10 +172,6 @@ pub fn is_explicit_local_clone_source(url: &str) -> bool {
         || trimmed.starts_with(".\\")
         || trimmed.starts_with("..\\")
         || trimmed.starts_with("~/")
-    {
-        return true;
-    }
-    false
 }
 
 /// Infers a clean target directory name from a Git clone URL or local repository path.
@@ -808,7 +804,9 @@ mod tests {
             std::env::temp_dir().join(format!("gitrust_repoops_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+        std::fs::canonicalize(&dir)
+            .map(|p| strip_verbatim_prefix(&p))
+            .unwrap_or(dir)
     }
 
     fn init_with_commit(dir: &Path, branch: &str) {

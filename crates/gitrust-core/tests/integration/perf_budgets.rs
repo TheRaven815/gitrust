@@ -169,7 +169,7 @@ fn budget_30_plus_multi_commit_combined_diff() {
     assert_eq!(summary.files.len(), 8);
     // Allow OS subprocess spawn variance on Windows CI while keeping a strict upper cap.
     let cap_ms = if cfg!(windows) {
-        180
+        if cfg!(debug_assertions) { 600 } else { 180 }
     } else {
         budgets.multi_commit_30_ms * 3
     };

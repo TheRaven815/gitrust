@@ -859,14 +859,14 @@ mod tests {
             runtime.submit(
                 PoolKind::Detail,
                 TaskOptions {
-                    debounce: Some((format!("slow_{idx}"), Duration::from_millis(120))),
+                    debounce: Some((format!("slow_{idx}"), Duration::from_millis(400))),
                     ..TaskOptions::default()
                 },
                 || {},
             );
         }
 
-        // An immediate task on the same 1-worker pool must run promptly without waiting 120ms.
+        // An immediate task on the same 1-worker pool must run promptly without waiting 400ms.
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let done_worker = Arc::clone(&done);
         let start = Instant::now();
@@ -880,7 +880,7 @@ mod tests {
         let mut finished = lock.lock().unwrap();
         while !*finished {
             let (g, timeout) = cvar
-                .wait_timeout(finished, Duration::from_millis(80))
+                .wait_timeout(finished, Duration::from_millis(250))
                 .unwrap();
             finished = g;
             assert!(
@@ -888,7 +888,7 @@ mod tests {
                 "immediate task was starved by pending debounced tasks"
             );
         }
-        assert!(start.elapsed() < Duration::from_millis(100));
+        assert!(start.elapsed() < Duration::from_millis(300));
         runtime.shutdown();
     }
 

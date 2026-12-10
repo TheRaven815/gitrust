@@ -41,6 +41,8 @@ use crate::components::overlays::{ActiveDeviceFlow, ActiveOverlay, CommandId, Gi
 #[cfg(feature = "gui")]
 use crate::components::status_bar::NoticeLevel;
 #[cfg(feature = "gui")]
+use crate::components::ui_icons::{UiIcon, render_ui_icon};
+#[cfg(feature = "gui")]
 use crate::fuzzy::fuzzy_match;
 #[cfg(feature = "gui")]
 use crate::theme::active_palette;
@@ -228,6 +230,7 @@ impl CockpitWorkspace {
                     false,
                     cx,
                 );
+                host_input.update(cx, |f, cx| f.set_height(Some(px(30.0)), cx));
                 let label_input = Self::new_modal_input(
                     if locale == Locale::Tr {
                         "Hesap etiketi (örn. Kişisel / İş)"
@@ -242,7 +245,9 @@ impl CockpitWorkspace {
                     false,
                     cx,
                 );
+                label_input.update(cx, |f, cx| f.set_height(Some(px(30.0)), cx));
                 let token_input = Self::new_modal_input("ghp_... / github_pat_...", "", false, cx);
+                token_input.update(cx, |f, cx| f.set_height(Some(px(30.0)), cx));
                 self.modal_subscriptions.clear();
                 self.modal_subscriptions
                     .push(cx.subscribe(&token_input, |this, _, event, cx| {
@@ -1646,17 +1651,19 @@ impl CockpitWorkspace {
             .map(|p| p.full_name.clone());
 
         let header = div()
+            .flex_shrink_0()
             .w_full()
-            .px(px(8.0))
+            .min_h(px(34.0))
+            .px(px(10.0))
             .py(px(5.0))
-            .bg(palette.card.gpui())
+            .bg(palette.sidebar_bg.gpui())
             .border_b_1()
             .border_color(palette.border.gpui())
             .flex()
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap(px(6.0))
+            .gap(px(8.0))
             .child(
                 div()
                     .flex()
@@ -1753,16 +1760,47 @@ impl CockpitWorkspace {
                         cx,
                     ))
                     .when(self.active_github_remote.is_some(), |el| {
-                        el.child(Self::gh_action_chip(
-                            "gh-btn-view",
-                            if locale == Locale::Tr {
-                                "GitHub'da Aç ↗"
-                            } else {
-                                "View on GitHub ↗"
-                            },
-                            CommandId::ViewRepoOnGitHub,
-                            cx,
-                        ))
+                        el.child(
+                            div()
+                                .id("gh-btn-view")
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(palette.card.gpui())
+                                .border_1()
+                                .border_color(palette.border.gpui())
+                                .hover(|s| {
+                                    s.bg(palette.hover.gpui())
+                                        .border_color(palette.border_strong.gpui())
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(5.0))
+                                .text_xs()
+                                .text_color(palette.text.gpui())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.execute_command(
+                                            CommandId::ViewRepoOnGitHub,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(if locale == Locale::Tr {
+                                    "GitHub'da Aç"
+                                } else {
+                                    "View on GitHub"
+                                })
+                                .child(render_ui_icon(
+                                    UiIcon::ExternalLink,
+                                    11.0,
+                                    palette.muted.gpui(),
+                                )),
+                        )
                     }),
             );
 
@@ -1771,23 +1809,24 @@ impl CockpitWorkspace {
             None
         } else {
             let mut row = div()
+                .flex_shrink_0()
                 .w_full()
-                .px(px(8.0))
-                .py(px(3.5))
-                .bg(palette.sidebar_bg.gpui())
+                .px(px(10.0))
+                .py(px(5.0))
+                .bg(palette.panel.gpui())
                 .border_b_1()
                 .border_color(palette.border.gpui())
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(5.0));
+                .gap(px(6.0));
             for (idx, acc) in prefs.github_accounts.iter().enumerate() {
                 let default_account_id = acc.id.clone();
                 let remove_account_id = acc.id.clone();
                 row = row.child(
                     div()
-                        .px(px(7.0))
-                        .py(px(2.0))
+                        .h(px(24.0))
+                        .px(px(8.0))
                         .rounded(px(5.0))
                         .bg(if acc.is_default {
                             palette.select_soft.gpui()
@@ -1807,6 +1846,9 @@ impl CockpitWorkspace {
                         .child(
                             div()
                                 .id(("gh-acc-def", idx))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
                                 .text_color(palette.text.gpui())
                                 .cursor_pointer()
                                 .on_mouse_down(
@@ -1821,18 +1863,31 @@ impl CockpitWorkspace {
                                         );
                                     }),
                                 )
-                                .child(format!(
-                                    "{} @{} ({} · {})",
-                                    if acc.is_default { "★" } else { "○" },
-                                    acc.login,
-                                    acc.label,
-                                    acc.host
-                                )),
+                                .child(render_ui_icon(
+                                    if acc.is_default {
+                                        UiIcon::StarFilled
+                                    } else {
+                                        UiIcon::Star
+                                    },
+                                    11.0,
+                                    if acc.is_default {
+                                        palette.primary.gpui()
+                                    } else {
+                                        palette.subtle.gpui()
+                                    },
+                                ))
+                                .child(format!("@{} ({} · {})", acc.login, acc.label, acc.host)),
                         )
                         .child(
                             div()
                                 .id(("gh-acc-signout", idx))
-                                .text_color(palette.danger.gpui())
+                                .w(px(16.0))
+                                .h(px(16.0))
+                                .rounded(px(3.0))
+                                .hover(|s| s.bg(palette.hover.gpui()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .cursor_pointer()
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -1846,7 +1901,7 @@ impl CockpitWorkspace {
                                         );
                                     }),
                                 )
-                                .child("✕"),
+                                .child(render_ui_icon(UiIcon::Close, 9.5, palette.danger.gpui())),
                         ),
                 );
             }
@@ -2240,20 +2295,56 @@ impl CockpitWorkspace {
             );
             let has_account = signed_in_account.is_some();
 
+            let empty_secondary_btn =
+                |id: &'static str,
+                 icon: UiIcon,
+                 label: &'static str,
+                 cmd: CommandId,
+                 cx: &mut Context<Self>| {
+                    div()
+                        .id(id)
+                        .h(px(26.0))
+                        .px(px(10.0))
+                        .rounded(px(5.0))
+                        .bg(palette.card.gpui())
+                        .border_1()
+                        .border_color(palette.border.gpui())
+                        .hover(|s| {
+                            s.bg(palette.hover.gpui())
+                                .border_color(palette.border_strong.gpui())
+                        })
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(5.0))
+                        .text_xs()
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(palette.text.gpui())
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                this.execute_command(cmd.clone(), window, cx);
+                            }),
+                        )
+                        .child(render_ui_icon(icon, 12.0, palette.muted.gpui()))
+                        .child(label)
+                };
+
             div()
                 .flex_1()
                 .min_h_0()
+                .w_full()
                 .p(px(24.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(
                     div()
-                        .w_full()
-                        .max_w(px(560.0))
+                        .w(px(560.0))
                         .p(px(18.0))
-                        .rounded(px(10.0))
-                        .bg(palette.card.gpui())
+                        .rounded(px(8.0))
+                        .bg(palette.sidebar_bg.gpui())
                         .border_1()
                         .border_color(palette.border.gpui())
                         .flex()
@@ -2261,12 +2352,13 @@ impl CockpitWorkspace {
                         .gap(px(12.0))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.0))
                                 .child(
                                     div()
-                                        .text_base()
+                                        .text_sm()
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(palette.text.gpui())
                                         .child(if locale == Locale::Tr {
@@ -2278,6 +2370,7 @@ impl CockpitWorkspace {
                                 .child(
                                     div()
                                         .text_xs()
+                                        .line_height(px(17.0))
                                         .text_color(palette.muted.gpui())
                                         .child(if locale == Locale::Tr {
                                             "Sol kenar çubuğundan bir Pull Request seçin veya aşağıdaki hızlı işlemlerle GitHub hesabınızı bağlayın, depo klonlayın ya da yeni PR oluşturun."
@@ -2288,47 +2381,75 @@ impl CockpitWorkspace {
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .w_full()
                                 .px(px(10.0))
-                                .py(px(7.0))
+                                .py(px(8.0))
                                 .rounded(px(6.0))
                                 .bg(palette.panel.gpui())
                                 .border_1()
                                 .border_color(palette.border.gpui())
                                 .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
+                                .flex_col()
+                                .gap(px(4.0))
                                 .text_xs()
                                 .child(
                                     div()
                                         .font_family(crate::theme::active_code_font())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(palette.text.gpui())
                                         .child(repo_summary_line),
                                 )
                                 .child(
                                     div()
-                                        .text_color(if has_account {
-                                            palette.success.gpui()
-                                        } else {
-                                            palette.subtle.gpui()
-                                        })
-                                        .child(account_status),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded(px(999.0))
+                                                .flex_shrink_0()
+                                                .bg(if has_account {
+                                                    palette.success.gpui()
+                                                } else {
+                                                    palette.subtle.gpui()
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(if has_account {
+                                                    palette.success.gpui()
+                                                } else {
+                                                    palette.subtle.gpui()
+                                                })
+                                                .child(account_status),
+                                        ),
                                 ),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
+                                .w_full()
+                                .pt(px(2.0))
                                 .flex()
-                                .flex_wrap()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(6.0))
                                 .child(
                                     div()
                                         .id("gh-empty-primary-cta")
-                                        .px(px(12.0))
-                                        .py(px(6.0))
-                                        .rounded(px(6.0))
+                                        .h(px(26.0))
+                                        .px(px(11.0))
+                                        .rounded(px(5.0))
                                         .bg(palette.primary.gpui())
+                                        .border_1()
+                                        .border_color(palette.primary.gpui())
+                                        .hover(|s| s.opacity(0.92))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(5.0))
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(palette.primary_text.gpui())
@@ -2344,11 +2465,16 @@ impl CockpitWorkspace {
                                                 this.execute_command(cmd, window, cx);
                                             }),
                                         )
+                                        .child(render_ui_icon(
+                                            UiIcon::PullRequest,
+                                            12.0,
+                                            palette.primary_text.gpui(),
+                                        ))
                                         .child(if has_account {
                                             if locale == Locale::Tr {
-                                                "+ Pull Request Oluştur"
+                                                "Pull Request Oluştur"
                                             } else {
-                                                "+ Create Pull Request"
+                                                "Create Pull Request"
                                             }
                                         } else if locale == Locale::Tr {
                                             "GitHub ile Giriş Yap"
@@ -2356,8 +2482,9 @@ impl CockpitWorkspace {
                                             "Sign In to GitHub"
                                         }),
                                 )
-                                .child(Self::gh_action_chip(
+                                .child(empty_secondary_btn(
                                     "gh-empty-clone",
+                                    UiIcon::Download,
                                     if locale == Locale::Tr {
                                         "GitHub'dan Klonla"
                                     } else {
@@ -2366,8 +2493,9 @@ impl CockpitWorkspace {
                                     CommandId::OpenCloneFromGitHubDialog,
                                     cx,
                                 ))
-                                .child(Self::gh_action_chip(
+                                .child(empty_secondary_btn(
                                     "gh-empty-publish",
+                                    UiIcon::ArrowUp,
                                     if locale == Locale::Tr {
                                         "GitHub'a Yayınla"
                                     } else {
@@ -2376,8 +2504,9 @@ impl CockpitWorkspace {
                                     CommandId::OpenPublishGitHubDialog,
                                     cx,
                                 ))
-                                .child(Self::gh_action_chip(
+                                .child(empty_secondary_btn(
                                     "gh-empty-refresh",
+                                    UiIcon::Refresh,
                                     if locale == Locale::Tr {
                                         "Yenile"
                                     } else {
@@ -2412,14 +2541,20 @@ impl CockpitWorkspace {
         let palette = active_palette();
         div()
             .id(id)
-            .px(px(7.0))
-            .py(px(2.5))
-            .rounded(px(4.0))
-            .bg(palette.panel.gpui())
+            .h(px(24.0))
+            .px(px(8.0))
+            .rounded(px(5.0))
+            .bg(palette.card.gpui())
             .border_1()
             .border_color(palette.border.gpui())
-            .hover(|s| s.bg(palette.hover.gpui()))
-            .text_size(px(11.0))
+            .hover(|s| {
+                s.bg(palette.hover.gpui())
+                    .border_color(palette.border_strong.gpui())
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
             .text_color(palette.text.gpui())
             .cursor_pointer()
             .on_mouse_down(
@@ -2449,7 +2584,8 @@ impl CockpitWorkspace {
                 .top_0()
                 .left_0()
                 .size_full()
-                .bg(gpui::rgba(0x00_00_00_78))
+                .p(px(20.0))
+                .bg(gpui::rgba(0x00_00_00_94))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -2465,26 +2601,36 @@ impl CockpitWorkspace {
             div()
                 .id("github-modal-card")
                 .w(px(w))
-                .p(px(12.0))
-                .rounded(px(8.0))
+                .max_w_full()
+                .p(px(14.0))
+                .rounded(px(10.0))
                 .bg(palette.popup.gpui())
                 .border_1()
                 .border_color(palette.border_strong.gpui())
+                .shadow_lg()
                 .flex()
                 .flex_col()
-                .gap(px(7.0))
+                .gap(px(10.0))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
         let cancel_btn = |cx: &mut Context<Self>| {
             div()
                 .id("github-modal-cancel")
-                .px(px(10.0))
-                .py(px(4.0))
+                .h(px(28.0))
+                .px(px(12.0))
                 .rounded(px(5.0))
                 .bg(palette.card.gpui())
                 .border_1()
                 .border_color(palette.border.gpui())
+                .hover(|s| {
+                    s.bg(palette.hover.gpui())
+                        .border_color(palette.border_strong.gpui())
+                })
+                .flex()
+                .items_center()
+                .justify_center()
                 .text_xs()
+                .font_weight(gpui::FontWeight::MEDIUM)
                 .text_color(palette.text.gpui())
                 .cursor_pointer()
                 .on_mouse_down(
@@ -2527,17 +2673,18 @@ impl CockpitWorkspace {
                     None
                 } else {
                     let mut list = div()
-                        .p(px(7.0))
-                        .rounded(px(6.0))
+                        .flex_shrink_0()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
                         .bg(palette.card.gpui())
                         .border_1()
                         .border_color(palette.border.gpui())
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(6.0))
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(px(11.0))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(palette.muted.gpui())
                                 .child(if locale == Locale::Tr {
@@ -2554,14 +2701,20 @@ impl CockpitWorkspace {
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap(px(6.0))
-                                .px(px(6.0))
-                                .py(px(3.0))
-                                .rounded(px(4.0))
+                                .gap(px(8.0))
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
                                 .bg(if acc.is_default {
                                     palette.select_soft.gpui()
                                 } else {
-                                    palette.chrome.gpui()
+                                    palette.panel.gpui()
+                                })
+                                .border_1()
+                                .border_color(if acc.is_default {
+                                    palette.active_border.gpui()
+                                } else {
+                                    palette.border.gpui()
                                 })
                                 .text_xs()
                                 .child(
@@ -2569,8 +2722,9 @@ impl CockpitWorkspace {
                                         .id(("auth-modal-acc-def", idx))
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
-                                        .text_color(palette.text.gpui())
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -2595,21 +2749,51 @@ impl CockpitWorkspace {
                                                 cx.notify();
                                             }),
                                         )
-                                        .child(format!(
-                                            "{} @{} ({} · {})",
-                                            if acc.is_default { "★" } else { "○" },
-                                            acc.login,
-                                            acc.label,
-                                            acc.host
-                                        )),
+                                        .child(render_ui_icon(
+                                            if acc.is_default {
+                                                UiIcon::StarFilled
+                                            } else {
+                                                UiIcon::Star
+                                            },
+                                            12.0,
+                                            if acc.is_default {
+                                                palette.primary.gpui()
+                                            } else {
+                                                palette.subtle.gpui()
+                                            },
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(palette.text.gpui())
+                                                .font_weight(if acc.is_default {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::NORMAL
+                                                })
+                                                .child(format!(
+                                                    "@{} · {} ({})",
+                                                    acc.login, acc.label, acc.host
+                                                )),
+                                        ),
                                 )
                                 .child(
                                     div()
                                         .id(("auth-modal-acc-rm", idx))
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .hover(|s| s.bg(palette.hover.gpui()))
+                                        .flex_shrink_0()
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(palette.card.gpui())
+                                        .border_1()
+                                        .border_color(palette.border.gpui())
+                                        .hover(|s| {
+                                            s.bg(palette.hover.gpui())
+                                                .border_color(palette.danger.gpui())
+                                        })
+                                        .text_size(px(11.0))
                                         .text_color(palette.danger.gpui())
                                         .cursor_pointer()
                                         .on_mouse_down(
@@ -2653,28 +2837,37 @@ impl CockpitWorkspace {
                     let token_btn = token_for_tabs.clone();
                     div()
                         .id(id)
-                        .px(px(9.0))
-                        .py(px(4.5))
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(28.0))
+                        .px(px(8.0))
                         .rounded(px(5.0))
                         .bg(if active {
-                            palette.active.gpui()
+                            palette.select_soft.gpui()
                         } else {
-                            palette.card.gpui()
+                            gpui::rgba(0x00_00_00_00)
                         })
                         .border_1()
                         .border_color(if active {
                             palette.active_border.gpui()
                         } else {
-                            palette.border.gpui()
+                            gpui::rgba(0x00_00_00_00)
                         })
-                        .hover(|s| s.bg(palette.hover.gpui()))
-                        .text_xs()
+                        .when(!active, |el| el.hover(|s| s.bg(palette.hover.gpui())))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.5))
                         .font_weight(if active {
                             gpui::FontWeight::SEMIBOLD
                         } else {
-                            gpui::FontWeight::NORMAL
+                            gpui::FontWeight::MEDIUM
                         })
-                        .text_color(palette.text.gpui())
+                        .text_color(if active {
+                            palette.primary.gpui()
+                        } else {
+                            palette.muted.gpui()
+                        })
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
@@ -2711,502 +2904,670 @@ impl CockpitWorkspace {
                                 cx.notify();
                             }),
                         )
-                        .child(title)
+                        .child(div().truncate().child(title))
                 };
 
-                Some(
-                    backdrop(cx)
-                        .child(
-                            card(530.0)
-                                .max_h(px(620.0))
-                                .overflow_y_scroll()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(palette.text.gpui())
-                                        .child(if locale == Locale::Tr {
-                                            "GitHub Giriş ve Hesaplar (OS Kasa + GHES)"
-                                        } else {
-                                            "GitHub Sign In & Accounts (OS Keyring Vault + GHES)"
-                                        }),
-                                )
-                                .when_some(connected_accounts, ParentElement::child)
-                                // Mode switcher tabs
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(px(6.0))
-                                        .child(tab_btn(
-                                            "auth-tab-quick",
-                                            GitHubAuthTab::QuickSignIn,
-                                            if locale == Locale::Tr {
-                                                "Hızlı Giriş (Git / gh)"
+                let auth_header = div()
+                    .flex_shrink_0()
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .bg(palette.sidebar_bg.gpui())
+                    .border_b_1()
+                    .border_color(palette.border.gpui())
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(palette.text.gpui())
+                                    .child(if locale == Locale::Tr {
+                                        "GitHub Giriş ve Hesaplar"
+                                    } else {
+                                        "GitHub Sign In & Accounts"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(palette.muted.gpui())
+                                    .child(if locale == Locale::Tr {
+                                        "OS Kasa · Çoklu Hesap ve GitHub Enterprise (GHES)"
+                                    } else {
+                                        "OS Keyring Vault · Multi-Account & GitHub Enterprise (GHES)"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("auth-modal-close-x")
+                            .flex_shrink_0()
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .rounded(px(6.0))
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.overlay = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(render_ui_icon(UiIcon::Close, 13.0, palette.muted.gpui())),
+                    );
+
+                let auth_body = div()
+                    .id("auth-modal-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(16.0))
+                    .py(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .when_some(connected_accounts, ParentElement::child)
+                    // Full-width segmented mode switcher tabs
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .w_full()
+                            .p(px(3.0))
+                            .rounded(px(7.0))
+                            .bg(palette.chrome.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .child(tab_btn(
+                                "auth-tab-quick",
+                                GitHubAuthTab::QuickSignIn,
+                                if locale == Locale::Tr {
+                                    "Hızlı Giriş (Git / gh)"
+                                } else {
+                                    "Quick Sign-In (Git / gh)"
+                                },
+                                cx,
+                            ))
+                            .child(tab_btn(
+                                "auth-tab-pat",
+                                GitHubAuthTab::PersonalAccessToken,
+                                "Personal Access Token",
+                                cx,
+                            ))
+                            .child(tab_btn(
+                                "auth-tab-device",
+                                GitHubAuthTab::DeviceFlow,
+                                "OAuth Device Flow",
+                                cx,
+                            )),
+                    )
+                    // Host + Label side-by-side
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_start()
+                            .gap(px(10.0))
+                            .w_full()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(palette.muted.gpui())
+                                            .child(if locale == Locale::Tr {
+                                                "GitHub Sunucusu"
                                             } else {
-                                                "Quick Sign-In (Git / gh)"
-                                            },
-                                            cx,
-                                        ))
-                                        .child(tab_btn(
-                                            "auth-tab-pat",
-                                            GitHubAuthTab::PersonalAccessToken,
-                                            "Personal Access Token (PAT)",
-                                            cx,
-                                        ))
-                                        .child(tab_btn(
-                                            "auth-tab-device",
-                                            GitHubAuthTab::DeviceFlow,
-                                            "OAuth Device Flow",
-                                            cx,
-                                        )),
-                                )
-                                // Host + Label side-by-side
+                                                "GitHub Host"
+                                            }),
+                                    )
+                                    .child(host_input),
+                            )
+                            .child(
+                                div()
+                                    .w(px(176.0))
+                                    .flex_shrink_0()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(palette.muted.gpui())
+                                            .child(if locale == Locale::Tr {
+                                                "Hesap Etiketi"
+                                            } else {
+                                                "Account Label"
+                                            }),
+                                    )
+                                    .child(label_input),
+                            ),
+                    )
+                    // Tab-specific section
+                    .when(tab == GitHubAuthTab::QuickSignIn, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .p(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(palette.card.gpui())
+                                .border_1()
+                                .border_color(palette.border.gpui())
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
                                 .child(
                                     div()
                                         .flex()
-                                        .gap(px(8.0))
-                                        .w_full()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(render_ui_icon(
+                                            UiIcon::Check,
+                                            13.0,
+                                            palette.primary.gpui(),
+                                        ))
                                         .child(
                                             div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(3.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.0))
-                                                        .text_color(palette.muted.gpui())
-                                                        .child(if locale == Locale::Tr {
-                                                            "GitHub Sunucusu"
-                                                        } else {
-                                                            "GitHub Host"
-                                                        }),
-                                                )
-                                                .child(host_input),
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(palette.text.gpui())
+                                                .child(if locale == Locale::Tr {
+                                                    "Tek tıkla mevcut GitHub oturumunuzu kullanın"
+                                                } else {
+                                                    "Use your existing GitHub session in one click"
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .line_height(px(17.0))
+                                        .text_color(palette.muted.gpui())
+                                        .child(if locale == Locale::Tr {
+                                            "Sistemdeki GitHub CLI (gh) veya Git Credential Manager oturumunu otomatik algılar (oturum yoksa tarayıcı giriş penceresini açar) ve belirteci güvenli OS kasasında saklar."
+                                        } else {
+                                            "Automatically imports your GitHub CLI (gh) or Git Credential Manager session (or launches Git Credential Manager browser sign-in) and saves the verified token in the OS Credential Vault."
+                                        }),
+                                ),
+                        )
+                    })
+                    .when(tab == GitHubAuthTab::PersonalAccessToken, |el| {
+                        let pat_url_open = pat_url.clone();
+                        let token_pat_render = token_input.clone();
+                        let token_pat_paste = token_input.clone();
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .p(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(palette.card.gpui())
+                                .border_1()
+                                .border_color(palette.border.gpui())
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(palette.muted.gpui())
+                                                .child("Personal Access Token"),
                                         )
                                         .child(
                                             div()
-                                                .w(px(170.0))
+                                                .id("auth-pat-create-url")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.panel.gpui())
+                                                .border_1()
+                                                .border_color(palette.border.gpui())
+                                                .hover(|s| {
+                                                    s.bg(palette.hover.gpui())
+                                                        .border_color(palette.border_strong.gpui())
+                                                })
                                                 .flex()
-                                                .flex_col()
-                                                .gap(px(3.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.0))
-                                                        .text_color(palette.muted.gpui())
-                                                        .child(if locale == Locale::Tr {
-                                                            "Hesap Etiketi"
-                                                        } else {
-                                                            "Account Label"
-                                                        }),
-                                                )
-                                                .child(label_input),
-                                        ),
-                                )
-                                // Tab-specific section
-                                .when(tab == GitHubAuthTab::QuickSignIn, |el| {
-                                    el.child(
-                                        div()
-                                            .p(px(9.0))
-                                            .rounded(px(6.0))
-                                            .bg(palette.card.gpui())
-                                            .border_1()
-                                            .border_color(palette.border.gpui())
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(palette.text.gpui())
-                                                    .child(if locale == Locale::Tr {
-                                                        "Tek tıkla mevcut GitHub oturumunuzu kullanın"
-                                                    } else {
-                                                        "Use your existing GitHub session in one click"
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(palette.muted.gpui())
-                                                    .child(if locale == Locale::Tr {
-                                                        "Sistemdeki GitHub CLI (gh) veya Git Credential Manager oturumunu otomatik algılar (oturum yoksa tarayıcı giriş penceresini açar) ve belirteci güvenli OS kasasında saklar."
-                                                    } else {
-                                                        "Automatically imports your GitHub CLI (gh) or Git Credential Manager session (or launches Git Credential Manager browser sign-in) and saves the verified token in the OS Credential Vault."
-                                                    }),
-                                            ),
-                                    )
-                                })
-                                .when(tab == GitHubAuthTab::PersonalAccessToken, |el| {
-                                    let pat_url_open = pat_url.clone();
-                                    let token_pat_render = token_input.clone();
-                                    let token_pat_paste = token_input.clone();
-                                    el.child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(8.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.0))
-                                                            .text_color(palette.muted.gpui())
-                                                            .child("Personal Access Token"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("auth-pat-create-url")
-                                                            .px(px(7.0))
-                                                            .py(px(2.0))
-                                                            .rounded(px(4.0))
-                                                            .bg(palette.card.gpui())
-                                                            .border_1()
-                                                            .border_color(palette.border.gpui())
-                                                            .hover(|s| s.bg(palette.hover.gpui()))
-                                                            .text_size(px(11.0))
-                                                            .text_color(palette.primary.gpui())
-                                                            .cursor_pointer()
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                cx.listener(move |this, _, _, cx| {
-                                                                    let res = open_url_in_browser(
-                                                                        &pat_url_open,
-                                                                    );
-                                                                    this.report_core_result(
-                                                                        res, None, cx,
-                                                                    );
-                                                                }),
-                                                            )
-                                                            .child(if locale == Locale::Tr {
-                                                                "GitHub'da Token Oluştur ↗"
-                                                            } else {
-                                                                "Generate Token on GitHub ↗"
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .child(token_pat_render),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("auth-pat-paste-btn")
-                                                            .px(px(8.0))
-                                                            .h(px(24.0))
-                                                            .rounded(px(5.0))
-                                                            .bg(palette.card.gpui())
-                                                            .border_1()
-                                                            .border_color(palette.border.gpui())
-                                                            .hover(|s| s.bg(palette.hover.gpui()))
-                                                            .flex()
-                                                            .items_center()
-                                                            .text_xs()
-                                                            .text_color(palette.text.gpui())
-                                                            .cursor_pointer()
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                cx.listener(move |_this, _, window, cx| {
-                                                                    if let Some(item) =
-                                                                        cx.read_from_clipboard()
-                                                                        && let Some(text) =
-                                                                            item.text()
-                                                                    {
-                                                                        let clean =
-                                                                            text.trim().to_string();
-                                                                        token_pat_paste
-                                                                            .update(cx, |f, cx| {
-                                                                                f.set_text(
-                                                                                    clean, cx,
-                                                                                );
-                                                                                f.focus(window);
-                                                                            });
-                                                                    }
-                                                                }),
-                                                            )
-                                                            .child(if locale == Locale::Tr {
-                                                                "Yapıştır"
-                                                            } else {
-                                                                "Paste"
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(palette.subtle.gpui())
-                                                    .child(if locale == Locale::Tr {
-                                                        "Klasik (ghp_...) veya Fine-Grained (github_pat_...) token desteklenir. Önerilen yetkiler: repo, read:org, read:user."
-                                                    } else {
-                                                        "Supports Classic (ghp_...) and Fine-Grained (github_pat_...) tokens. Recommended scopes: repo, read:org, read:user."
-                                                    }),
-                                            ),
-                                    )
-                                })
-                                .when(tab == GitHubAuthTab::DeviceFlow, |el| {
-                                    let oauth_url_open = oauth_apps_url.clone();
-                                    el.child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(8.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.0))
-                                                            .text_color(palette.muted.gpui())
-                                                            .child("GitHub OAuth App Client ID"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("auth-oauth-apps-url")
-                                                            .px(px(7.0))
-                                                            .py(px(2.0))
-                                                            .rounded(px(4.0))
-                                                            .bg(palette.card.gpui())
-                                                            .border_1()
-                                                            .border_color(palette.border.gpui())
-                                                            .hover(|s| s.bg(palette.hover.gpui()))
-                                                            .text_size(px(11.0))
-                                                            .text_color(palette.primary.gpui())
-                                                            .cursor_pointer()
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                cx.listener(move |this, _, _, cx| {
-                                                                    let res = open_url_in_browser(
-                                                                        &oauth_url_open,
-                                                                    );
-                                                                    this.report_core_result(
-                                                                        res, None, cx,
-                                                                    );
-                                                                }),
-                                                            )
-                                                            .child(if locale == Locale::Tr {
-                                                                "OAuth App Ayarları ↗"
-                                                            } else {
-                                                                "OAuth App Settings ↗"
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(token_input.clone())
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(palette.subtle.gpui())
-                                                    .child(if locale == Locale::Tr {
-                                                        "Kendi GitHub OAuth App Client ID'nizi (Device Flow etkin) girin veya GITRUST_GITHUB_CLIENT_ID ortam değişkenini tanımlayın."
-                                                    } else {
-                                                        "Enter your GitHub OAuth App Client ID (with Device Flow enabled) or set GITRUST_GITHUB_CLIENT_ID."
-                                                    }),
-                                            ),
-                                    )
-                                })
-                                .when_some(device_flow, |el, flow| {
-                                    let uri_open = flow.verification_uri.clone();
-                                    let uri_label = flow.verification_uri.clone();
-                                    let code_copy = flow.user_code.clone();
-                                    el.child(
-                                        div()
-                                            .p(px(10.0))
-                                            .rounded(px(6.0))
-                                            .bg(palette.select_soft.gpui())
-                                            .border_1()
-                                            .border_color(palette.active_border.gpui())
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .font_family(crate::theme::active_code_font())
-                                                    .text_base()
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(palette.primary.gpui())
-                                                    .child(flow.user_code),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(palette.text.gpui())
-                                                    .child(flow.status_message),
-                                            )
-                                            .child(
-                                                div()
-                                                    .font_family(crate::theme::active_code_font())
-                                                    .text_size(px(11.0))
-                                                    .text_color(palette.muted.gpui())
-                                                    .child(uri_label),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        div()
-                                                            .id("auth-device-copy")
-                                                            .px(px(8.0))
-                                                            .py(px(3.5))
-                                                            .rounded(px(4.0))
-                                                            .bg(palette.card.gpui())
-                                                            .border_1()
-                                                            .border_color(palette.border.gpui())
-                                                            .hover(|s| s.bg(palette.hover.gpui()))
-                                                            .text_xs()
-                                                            .text_color(palette.text.gpui())
-                                                            .cursor_pointer()
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                cx.listener(move |this, _, _, cx| {
-                                                                    cx.write_to_clipboard(
-                                                                        ClipboardItem::new_string(
-                                                                            code_copy.clone(),
-                                                                        ),
-                                                                    );
-                                                                    this.status_bar.update(
-                                                                        cx,
-                                                                        |bar, cx| {
-                                                                            bar.push_notice(
-                                                                                NoticeLevel::Info,
-                                                                                if active_locale()
-                                                                                    == Locale::Tr
-                                                                                {
-                                                                                    "Doğrulama kodu panoya kopyalandı."
-                                                                                } else {
-                                                                                    "Verification code copied to clipboard."
-                                                                                },
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                }),
-                                                            )
-                                                            .child(if locale == Locale::Tr {
-                                                                "Kodu Kopyala"
-                                                            } else {
-                                                                "Copy Code"
-                                                            }),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("auth-device-open-url")
-                                                            .px(px(8.0))
-                                                            .py(px(3.5))
-                                                            .rounded(px(4.0))
-                                                            .bg(palette.card.gpui())
-                                                            .border_1()
-                                                            .border_color(palette.border.gpui())
-                                                            .hover(|s| s.bg(palette.hover.gpui()))
-                                                            .text_xs()
-                                                            .text_color(palette.primary.gpui())
-                                                            .cursor_pointer()
-                                                            .on_mouse_down(
-                                                                MouseButton::Left,
-                                                                cx.listener(move |this, _, _, cx| {
-                                                                    let res = open_url_in_browser(
-                                                                        &uri_open,
-                                                                    );
-                                                                    this.report_core_result(
-                                                                        res, None, cx,
-                                                                    );
-                                                                }),
-                                                            )
-                                                            .child(if locale == Locale::Tr {
-                                                                "Doğrulama Sayfasını Aç ↗"
-                                                            } else {
-                                                                "Open Verification URL ↗"
-                                                            }),
-                                                    ),
-                                            ),
-                                    )
-                                })
-                                .when_some(error, |el, err| {
-                                    el.child(
-                                        div()
-                                            .p(px(8.0))
-                                            .rounded(px(5.0))
-                                            .bg(palette.card.gpui())
-                                            .border_1()
-                                            .border_color(palette.danger.gpui())
-                                            .text_xs()
-                                            .text_color(palette.danger.gpui())
-                                            .child(err),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .pt(px(4.0))
-                                        .flex()
-                                        .justify_end()
-                                        .gap(px(8.0))
-                                        .child(cancel_btn(cx))
-                                        .child(
-                                            div()
-                                                .id("auth-modal-submit")
-                                                .px(px(12.0))
-                                                .py(px(6.0))
-                                                .rounded(px(6.0))
-                                                .bg(palette.primary.gpui())
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(palette.primary_text.gpui())
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .text_size(px(11.0))
+                                                .text_color(palette.primary.gpui())
                                                 .cursor_pointer()
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(move |this, _, _, cx| {
-                                                        this.submit_active_github_auth_dialog(cx);
+                                                        let res = open_url_in_browser(&pat_url_open);
+                                                        this.report_core_result(res, None, cx);
                                                     }),
                                                 )
-                                                .child(if busy {
-                                                    if locale == Locale::Tr {
-                                                        "Doğrulanıyor..."
-                                                    } else {
-                                                        "Signing in..."
-                                                    }
+                                                .child(if locale == Locale::Tr {
+                                                    "GitHub'da Token Oluştur"
                                                 } else {
-                                                    match tab {
-                                                        GitHubAuthTab::QuickSignIn => {
-                                                            if locale == Locale::Tr {
-                                                                "Git / GitHub CLI ile Giriş Yap"
-                                                            } else {
-                                                                "Sign In with Git / gh CLI"
-                                                            }
+                                                    "Generate Token on GitHub"
+                                                })
+                                                .child(render_ui_icon(
+                                                    UiIcon::ExternalLink,
+                                                    10.0,
+                                                    palette.primary.gpui(),
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div().flex_1().min_w_0().child(token_pat_render),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("auth-pat-paste-btn")
+                                                .flex_shrink_0()
+                                                .px(px(10.0))
+                                                .h(px(30.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.panel.gpui())
+                                                .border_1()
+                                                .border_color(palette.border.gpui())
+                                                .hover(|s| {
+                                                    s.bg(palette.hover.gpui())
+                                                        .border_color(palette.border_strong.gpui())
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .text_color(palette.text.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |_this, _, window, cx| {
+                                                        if let Some(item) =
+                                                            cx.read_from_clipboard()
+                                                            && let Some(text) = item.text()
+                                                        {
+                                                            let clean = text.trim().to_string();
+                                                            token_pat_paste.update(cx, |f, cx| {
+                                                                f.set_text(clean, cx);
+                                                                f.focus(window);
+                                                            });
                                                         }
-                                                        GitHubAuthTab::PersonalAccessToken => {
-                                                            if locale == Locale::Tr {
-                                                                "PAT Doğrula ve Kaydet"
-                                                            } else {
-                                                                "Verify & Save PAT"
-                                                            }
-                                                        }
-                                                        GitHubAuthTab::DeviceFlow => {
-                                                            if locale == Locale::Tr {
-                                                                "Tarayıcıda Yetkilendir"
-                                                            } else {
-                                                                "Authorize in Browser"
-                                                            }
-                                                        }
-                                                    }
+                                                    }),
+                                                )
+                                                .child(if locale == Locale::Tr {
+                                                    "Yapıştır"
+                                                } else {
+                                                    "Paste"
                                                 }),
                                         ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .line_height(px(16.0))
+                                        .text_color(palette.subtle.gpui())
+                                        .child(if locale == Locale::Tr {
+                                            "Klasik (ghp_...) veya Fine-Grained (github_pat_...) token desteklenir. Önerilen yetkiler: repo, read:org, read:user."
+                                        } else {
+                                            "Supports Classic (ghp_...) and Fine-Grained (github_pat_...) tokens. Recommended scopes: repo, read:org, read:user."
+                                        }),
                                 ),
+                        )
+                    })
+                    .when(tab == GitHubAuthTab::DeviceFlow, |el| {
+                        let oauth_url_open = oauth_apps_url.clone();
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .p(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(palette.card.gpui())
+                                .border_1()
+                                .border_color(palette.border.gpui())
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(palette.muted.gpui())
+                                                .child("GitHub OAuth App Client ID"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("auth-oauth-apps-url")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.panel.gpui())
+                                                .border_1()
+                                                .border_color(palette.border.gpui())
+                                                .hover(|s| {
+                                                    s.bg(palette.hover.gpui())
+                                                        .border_color(palette.border_strong.gpui())
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .text_size(px(11.0))
+                                                .text_color(palette.primary.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        let res =
+                                                            open_url_in_browser(&oauth_url_open);
+                                                        this.report_core_result(res, None, cx);
+                                                    }),
+                                                )
+                                                .child(if locale == Locale::Tr {
+                                                    "OAuth App Ayarları"
+                                                } else {
+                                                    "OAuth App Settings"
+                                                })
+                                                .child(render_ui_icon(
+                                                    UiIcon::ExternalLink,
+                                                    10.0,
+                                                    palette.primary.gpui(),
+                                                )),
+                                        ),
+                                )
+                                .child(token_input.clone())
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .line_height(px(16.0))
+                                        .text_color(palette.subtle.gpui())
+                                        .child(if locale == Locale::Tr {
+                                            "Kendi GitHub OAuth App Client ID'nizi (Device Flow etkin) girin veya GITRUST_GITHUB_CLIENT_ID ortam değişkenini tanımlayın."
+                                        } else {
+                                            "Enter your GitHub OAuth App Client ID (with Device Flow enabled) or set GITRUST_GITHUB_CLIENT_ID."
+                                        }),
+                                ),
+                        )
+                    })
+                    .when_some(device_flow, |el, flow| {
+                        let uri_open = flow.verification_uri.clone();
+                        let uri_label = flow.verification_uri.clone();
+                        let code_copy = flow.user_code.clone();
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .p(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(palette.select_soft.gpui())
+                                .border_1()
+                                .border_color(palette.active_border.gpui())
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .font_family(crate::theme::active_code_font())
+                                        .text_base()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(palette.primary.gpui())
+                                        .child(flow.user_code),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .line_height(px(16.0))
+                                        .text_color(palette.text.gpui())
+                                        .child(flow.status_message),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(crate::theme::active_code_font())
+                                        .text_size(px(11.0))
+                                        .text_color(palette.muted.gpui())
+                                        .child(uri_label),
+                                )
+                                .child(
+                                    div()
+                                        .pt(px(2.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("auth-device-copy")
+                                                .h(px(26.0))
+                                                .px(px(10.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.card.gpui())
+                                                .border_1()
+                                                .border_color(palette.border.gpui())
+                                                .hover(|s| s.bg(palette.hover.gpui()))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .text_xs()
+                                                .text_color(palette.text.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                code_copy.clone(),
+                                                            ),
+                                                        );
+                                                        this.status_bar.update(cx, |bar, cx| {
+                                                            bar.push_notice(
+                                                                NoticeLevel::Info,
+                                                                if active_locale() == Locale::Tr {
+                                                                    "Doğrulama kodu panoya kopyalandı."
+                                                                } else {
+                                                                    "Verification code copied to clipboard."
+                                                                },
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                                )
+                                                .child(render_ui_icon(
+                                                    UiIcon::Copy,
+                                                    11.0,
+                                                    palette.muted.gpui(),
+                                                ))
+                                                .child(if locale == Locale::Tr {
+                                                    "Kodu Kopyala"
+                                                } else {
+                                                    "Copy Code"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("auth-device-open-url")
+                                                .h(px(26.0))
+                                                .px(px(10.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.card.gpui())
+                                                .border_1()
+                                                .border_color(palette.border.gpui())
+                                                .hover(|s| s.bg(palette.hover.gpui()))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .text_xs()
+                                                .text_color(palette.primary.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        let res = open_url_in_browser(&uri_open);
+                                                        this.report_core_result(res, None, cx);
+                                                    }),
+                                                )
+                                                .child(if locale == Locale::Tr {
+                                                    "Doğrulama Sayfasını Aç"
+                                                } else {
+                                                    "Open Verification URL"
+                                                })
+                                                .child(render_ui_icon(
+                                                    UiIcon::ExternalLink,
+                                                    10.0,
+                                                    palette.primary.gpui(),
+                                                )),
+                                        ),
+                                ),
+                        )
+                    })
+                    .when_some(error, |el, err| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .p(px(10.0))
+                                .rounded(px(6.0))
+                                .bg(palette.card.gpui())
+                                .border_1()
+                                .border_color(palette.danger.gpui())
+                                .flex()
+                                .items_start()
+                                .gap(px(7.0))
+                                .child(render_ui_icon(
+                                    UiIcon::Warning,
+                                    13.0,
+                                    palette.danger.gpui(),
+                                ))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .line_height(px(16.0))
+                                        .text_color(palette.danger.gpui())
+                                        .child(err),
+                                ),
+                        )
+                    });
+
+                let auth_footer = div()
+                    .flex_shrink_0()
+                    .px(px(16.0))
+                    .py(px(12.0))
+                    .bg(palette.sidebar_bg.gpui())
+                    .border_t_1()
+                    .border_color(palette.border.gpui())
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(cancel_btn(cx))
+                    .child(
+                        div()
+                            .id("auth-modal-submit")
+                            .h(px(28.0))
+                            .px(px(14.0))
+                            .rounded(px(5.0))
+                            .bg(palette.primary.gpui())
+                            .border_1()
+                            .border_color(palette.primary.gpui())
+                            .when(busy, |el| el.opacity(0.65))
+                            .when(!busy, |el| el.hover(|s| s.opacity(0.92)).cursor_pointer())
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(palette.primary_text.gpui())
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if !busy {
+                                        this.submit_active_github_auth_dialog(cx);
+                                    }
+                                }),
+                            )
+                            .child(if busy {
+                                if locale == Locale::Tr {
+                                    "Doğrulanıyor..."
+                                } else {
+                                    "Signing in..."
+                                }
+                            } else {
+                                match tab {
+                                    GitHubAuthTab::QuickSignIn => {
+                                        if locale == Locale::Tr {
+                                            "Git / GitHub CLI ile Giriş Yap"
+                                        } else {
+                                            "Sign In with Git / gh CLI"
+                                        }
+                                    }
+                                    GitHubAuthTab::PersonalAccessToken => {
+                                        if locale == Locale::Tr {
+                                            "PAT Doğrula ve Kaydet"
+                                        } else {
+                                            "Verify & Save PAT"
+                                        }
+                                    }
+                                    GitHubAuthTab::DeviceFlow => {
+                                        if locale == Locale::Tr {
+                                            "Tarayıcıda Yetkilendir"
+                                        } else {
+                                            "Authorize in Browser"
+                                        }
+                                    }
+                                }
+                            }),
+                    );
+
+                Some(
+                    backdrop(cx)
+                        .child(
+                            div()
+                                .id("github-auth-modal-card")
+                                .w(px(560.0))
+                                .max_w_full()
+                                .max_h(px(640.0))
+                                .rounded(px(10.0))
+                                .bg(palette.panel.gpui())
+                                .border_1()
+                                .border_color(palette.border_strong.gpui())
+                                .shadow_lg()
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(auth_header)
+                                .child(auth_body)
+                                .child(auth_footer),
                         )
                         .into_any_element(),
                 )
@@ -3598,16 +3959,22 @@ impl CockpitWorkspace {
                             .child(
                                 div()
                                     .flex()
+                                    .items_center()
                                     .justify_end()
                                     .gap(px(8.0))
                                     .child(cancel_btn(cx))
                                     .child(
                                         div()
                                             .id("pub-submit-btn")
-                                            .px(px(12.0))
-                                            .py(px(6.0))
-                                            .rounded(px(6.0))
+                                            .h(px(28.0))
+                                            .px(px(14.0))
+                                            .rounded(px(5.0))
                                             .bg(palette.primary.gpui())
+                                            .border_1()
+                                            .border_color(palette.primary.gpui())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(palette.primary_text.gpui())
@@ -3711,18 +4078,26 @@ impl CockpitWorkspace {
                             .child(
                                 div()
                                     .flex()
+                                    .items_center()
                                     .justify_end()
                                     .gap(px(8.0))
                                     .child(cancel_btn(cx))
                                     .child(
                                         div()
                                             .id("create-pr-browser-btn")
-                                            .px(px(10.0))
-                                            .py(px(6.0))
-                                            .rounded(px(6.0))
+                                            .h(px(28.0))
+                                            .px(px(12.0))
+                                            .rounded(px(5.0))
                                             .bg(palette.card.gpui())
                                             .border_1()
                                             .border_color(palette.border.gpui())
+                                            .hover(|s| {
+                                                s.bg(palette.hover.gpui())
+                                                    .border_color(palette.border_strong.gpui())
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .text_xs()
                                             .text_color(palette.text.gpui())
                                             .cursor_pointer()
@@ -3741,10 +4116,15 @@ impl CockpitWorkspace {
                                     .child(
                                         div()
                                             .id("create-pr-api-btn")
-                                            .px(px(12.0))
-                                            .py(px(6.0))
-                                            .rounded(px(6.0))
+                                            .h(px(28.0))
+                                            .px(px(14.0))
+                                            .rounded(px(5.0))
                                             .bg(palette.primary.gpui())
+                                            .border_1()
+                                            .border_color(palette.primary.gpui())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
                                             .text_xs()
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(palette.primary_text.gpui())

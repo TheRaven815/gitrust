@@ -4,6 +4,8 @@
 //! `HoveredHintBar`, virtualized lists, Command Palette, popovers, dialogs, vector file icons),
 //! platform keymap, and the 3-column cockpit workspace.
 
+#![cfg_attr(test, allow(unknown_lints, clippy::assert_is_empty))]
+
 pub mod a11y;
 pub mod app_menu;
 pub mod components;

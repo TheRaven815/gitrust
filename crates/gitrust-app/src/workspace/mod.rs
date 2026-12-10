@@ -98,6 +98,7 @@ pub(crate) enum DragTarget {
     InspectorSize,
     CommitBoxHeight,
     MarkdownSplit,
+    HistoryScrollbar,
 }
 
 /// Root GPUI desktop view for `GitRust`.
@@ -620,7 +621,10 @@ impl CockpitWorkspace {
                 multi_commit_summary: None,
                 selected_commit_file_idx: 0,
                 selected_commit_parent_idx: None,
+                expanded_commit_body_sha: None,
                 log_list_state: VirtualListState::new(None),
+                log_scrollbar_hovered: false,
+                log_scrollbar_grab_offset: 0.0,
                 search_input: history_search_input,
             },
             editor: EditorUi {
@@ -1697,6 +1701,27 @@ impl CockpitWorkspace {
                         .max(300.0);
                 self.editor.split_ratio = (self.editor.split_ratio + dx / width).clamp(0.2, 0.8);
             }
+            DragTarget::HistoryScrollbar => {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    self.active_drag = None;
+                    cx.notify();
+                    return;
+                }
+                if let Some((track_top, thumb)) =
+                    self.history.log_list_state.vertical_scrollbar_metrics(
+                        crate::workspace::graph_view::SCROLLBAR_TRACK_PAD_Y,
+                        crate::workspace::graph_view::SCROLLBAR_MIN_THUMB_PX,
+                    )
+                {
+                    let next_top = crate::components::virtual_list::scroll_top_for_thumb_drag(
+                        f32::from(event.position.y),
+                        track_top,
+                        self.history.log_scrollbar_grab_offset,
+                        thumb,
+                    );
+                    self.history.log_list_state.set_scroll_top(next_top);
+                }
+            }
         }
         self.active_drag = Some((target, event.position));
         cx.notify();
@@ -1709,7 +1734,10 @@ impl CockpitWorkspace {
         cx: &mut Context<Self>,
     ) {
         if let Some((target, _)) = self.active_drag.take() {
-            if target != DragTarget::MarkdownSplit {
+            if !matches!(
+                target,
+                DragTarget::MarkdownSplit | DragTarget::HistoryScrollbar
+            ) {
                 self.persist_layout_preferences();
             }
             cx.notify();

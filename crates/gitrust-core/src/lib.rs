@@ -1,6 +1,8 @@
 //! `gitrust-core` — Headless pure-Rust Git engine, platform hardening, async runtime,
 //! SQLite registry, preferences, and TR/EN localization layer for `GitRust`.
 
+#![cfg_attr(test, allow(unknown_lints, clippy::assert_is_empty))]
+
 pub mod advanced_git;
 pub mod analysis;
 pub mod commit;
