@@ -106,6 +106,8 @@ pub struct CockpitWorkspace {
     pub(crate) auto_fetch: Option<AutoFetchScheduler>,
     pub(crate) active_cancel: Option<CancellationToken>,
     pub(crate) refresh_generation: u64,
+    pub(crate) refresh_in_flight: bool,
+    pub(crate) refresh_pending: bool,
     pub(crate) initial_repo_loaded: bool,
     pub(crate) typography: TypographyMetrics,
     pub(crate) focus_handle: FocusHandle,
@@ -440,6 +442,15 @@ impl CockpitWorkspace {
             },
         ));
 
+        // Pressing Enter inside the GitHub Sign-In modal submits the active tab.
+        subscriptions.push(cx.subscribe(&dialog_tertiary_input, |this, _, event, cx| {
+            if matches!(event, TextFieldEvent::Submitted(_))
+                && matches!(this.overlay, Some(ActiveOverlay::GitHubAuthDialog { .. }))
+            {
+                this.submit_active_github_auth_dialog(cx);
+            }
+        }));
+
         // Lightweight file-watcher / auto-fetch wakeup loop (zero work when idle).
         let dirty_for_loop = Arc::clone(&watch_dirty);
         cx.spawn(async move |this, cx| {
@@ -449,7 +460,7 @@ impl CockpitWorkspace {
                     .await;
                 if dirty_for_loop.swap(false, Ordering::AcqRel) {
                     let updated = this.update(cx, |ws, cx| {
-                        ws.refresh_active_repo(cx);
+                        ws.refresh_active_repo_coalesced(cx);
                     });
                     if updated.is_err() {
                         break;
@@ -474,6 +485,8 @@ impl CockpitWorkspace {
             auto_fetch,
             active_cancel: None,
             refresh_generation: 0,
+            refresh_in_flight: false,
+            refresh_pending: false,
             initial_repo_loaded: false,
             typography,
             focus_handle,
@@ -1302,7 +1315,7 @@ impl CockpitWorkspace {
     #[allow(clippy::too_many_lines)]
     fn render_active_overlay(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let overlay = self.overlay.clone()?;
@@ -1501,16 +1514,64 @@ impl CockpitWorkspace {
                 )
             }
             ActiveOverlay::ContextMenu(menu) => {
+                let viewport_w: f32 = window.bounds().size.width.into();
+                let viewport_h: f32 = window.bounds().size.height.into();
+                let margin = 10.0_f32;
+
+                let mut est_w = 244.0_f32;
+                let mut est_h = 12.0_f32;
+                for item in &menu.items {
+                    match item {
+                        ContextMenuItem::Header(title) => {
+                            let w = (title.chars().count() as f32) * 6.6 + 24.0;
+                            est_w = est_w.max(w);
+                            est_h += 20.0;
+                        }
+                        ContextMenuItem::Action {
+                            label, shortcut, ..
+                        } => {
+                            let sc_w = shortcut
+                                .as_ref()
+                                .map_or(0.0, |s| (s.chars().count() as f32) * 6.8 + 24.0);
+                            let w = (label.chars().count() as f32) * 7.2 + sc_w + 34.0;
+                            est_w = est_w.max(w);
+                            est_h += 25.0;
+                        }
+                        ContextMenuItem::Separator => {
+                            est_h += 7.0;
+                        }
+                    }
+                }
+                let menu_w = est_w
+                    .clamp(244.0, 340.0)
+                    .min((viewport_w - margin * 2.0).max(180.0));
+                let clamped_x = menu
+                    .x
+                    .min((viewport_w - menu_w - margin).max(margin))
+                    .max(margin);
+
+                let avail_below = (viewport_h - menu.y - margin).max(0.0);
+                let avail_above = (menu.y - margin).max(0.0);
+                let (clamped_y, max_h) = if est_h <= avail_below {
+                    (menu.y.max(margin), avail_below.max(160.0))
+                } else if avail_above > avail_below + 48.0 {
+                    let top = (menu.y - est_h.min(avail_above)).max(margin);
+                    (top, (menu.y - top).max(160.0))
+                } else {
+                    let top = menu.y.max(margin);
+                    (top, (viewport_h - top - margin).max(180.0))
+                };
+
                 let mut col = div()
                     .id("context-menu-card")
                     .absolute()
-                    .left(px(menu.x))
-                    .top(px(menu.y))
-                    .w(px(212.0))
-                    .max_h(px(420.0))
+                    .left(px(clamped_x))
+                    .top(px(clamped_y))
+                    .w(px(menu_w))
+                    .max_h(px(max_h))
                     .overflow_y_scroll()
-                    .p(px(4.0))
-                    .rounded(px(7.0))
+                    .p(px(5.0))
+                    .rounded(px(8.0))
                     .bg(palette.popup.gpui())
                     .border_1()
                     .border_color(palette.border_strong.gpui())
@@ -1522,12 +1583,26 @@ impl CockpitWorkspace {
 
                 for (idx, item) in menu.items.into_iter().enumerate() {
                     match item {
+                        ContextMenuItem::Header(title) => {
+                            col = col.child(
+                                div()
+                                    .w_full()
+                                    .px(px(8.0))
+                                    .pt(px(4.0))
+                                    .pb(px(1.5))
+                                    .text_size(px(10.0))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.subtle.gpui())
+                                    .truncate()
+                                    .child(title),
+                            );
+                        }
                         ContextMenuItem::Separator => {
                             col = col.child(
                                 div()
                                     .w_full()
                                     .h(px(1.0))
-                                    .my(px(2.0))
+                                    .my(px(2.5))
                                     .bg(palette.border.gpui()),
                             );
                         }
@@ -1540,13 +1615,16 @@ impl CockpitWorkspace {
                             col = col.child(
                                 div()
                                     .id(("ctx-menu-item", idx))
-                                    .px(px(7.0))
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(8.0))
                                     .py(px(3.5))
                                     .rounded(px(4.0))
                                     .hover(|s| s.bg(palette.hover.gpui()))
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(10.0))
                                     .text_xs()
                                     .text_color(if danger {
                                         palette.danger.gpui()
@@ -1560,12 +1638,20 @@ impl CockpitWorkspace {
                                             this.execute_command(id.clone(), window, cx);
                                         }),
                                     )
-                                    .child(label)
+                                    .child(div().flex_1().min_w_0().truncate().child(label))
                                     .when_some(shortcut, |el, sc| {
                                         el.child(
                                             div()
+                                                .flex_shrink_0()
+                                                .px(px(4.5))
+                                                .py(px(0.5))
+                                                .rounded(px(3.0))
+                                                .bg(palette.chrome.gpui())
+                                                .border_1()
+                                                .border_color(palette.border.gpui())
                                                 .font_family("JetBrains Mono")
-                                                .text_color(palette.subtle.gpui())
+                                                .text_size(px(10.0))
+                                                .text_color(palette.muted.gpui())
                                                 .child(sc),
                                         )
                                     }),
@@ -1583,6 +1669,13 @@ impl CockpitWorkspace {
                         .size_full()
                         .on_mouse_down(
                             MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.overlay = None;
+                                cx.notify();
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
                             cx.listener(|this, _, _, cx| {
                                 this.overlay = None;
                                 cx.notify();
@@ -1765,7 +1858,7 @@ impl Render for CockpitWorkspace {
 
         let top_bar = self.render_top_chrome_bar(window, cx);
         let rail = self.render_activity_rail(window, cx);
-        let left_sidebar = if effective.show_sidebar {
+        let left_sidebar = if effective.show_sidebar && self.rail_tab != ActivityRailTab::Settings {
             Some(self.render_left_sidebar(effective, window, cx))
         } else {
             None
@@ -1806,7 +1899,18 @@ impl Render for CockpitWorkspace {
                 }),
             );
 
-        let center_plus_inspector = match effective.inspector_dock {
+        let inspector_relevant = self.rail_tab != ActivityRailTab::Settings
+            && matches!(
+                self.center_tab,
+                CenterTab::Log | CenterTab::CommitDiff | CenterTab::FileHistory
+            );
+        let active_inspector_dock = if inspector_relevant {
+            effective.inspector_dock
+        } else {
+            InspectorDock::Hidden
+        };
+
+        let center_plus_inspector = match active_inspector_dock {
             InspectorDock::Right => div()
                 .flex_1()
                 .min_w_0()

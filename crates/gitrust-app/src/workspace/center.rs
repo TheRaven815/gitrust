@@ -31,7 +31,7 @@ use crate::theme::{active_palette, theme_mode};
 #[cfg(feature = "gui")]
 use crate::workspace::CockpitWorkspace;
 #[cfg(feature = "gui")]
-use crate::workspace::model::{ActivityRailTab, CenterTab, EffectiveLayout};
+use crate::workspace::model::{ActivityRailTab, CenterTab, EffectiveLayout, InspectorDock};
 
 #[cfg(feature = "gui")]
 impl CockpitWorkspace {
@@ -135,7 +135,7 @@ impl CockpitWorkspace {
             (if is_tr { "Çakışmalar" } else { "Conflicts" }).to_string()
         };
 
-        let tabs = vec![
+        let all_tabs = vec![
             (
                 CenterTab::Log,
                 format!("{} · {branch}", strings.center_tab_log),
@@ -147,13 +147,13 @@ impl CockpitWorkspace {
             ),
             (
                 CenterTab::FileViewer,
-                strings.center_tab_file_viewer.to_string(),
+                (if is_tr { "Dosyalar" } else { "Files" }).to_string(),
             ),
             (
                 CenterTab::StashDiff,
                 strings.center_tab_stash_diff.to_string(),
             ),
-            (CenterTab::PrDiff, strings.center_tab_pr_diff.to_string()),
+            (CenterTab::PrDiff, "PR / GitHub".to_string()),
             (CenterTab::Conflicts, conflicts_label),
             (
                 CenterTab::FileHistory,
@@ -173,6 +173,28 @@ impl CockpitWorkspace {
                 (if is_tr { "Depo / LFS" } else { "Repo / LFS" }).to_string(),
             ),
         ];
+
+        // Keep the inline tab strip clean and unclipped: always show the core workflow tabs,
+        // plus contextual tabs whenever they are active or have active items (conflicts/stashes).
+        // Every tab remains 1-click reachable in the `Diğer ▾` / `More ▾` dropdown menu.
+        let has_stashes = !self.real_stashes.is_empty() || !self.shelves.is_empty();
+        let visible_tabs: Vec<(CenterTab, String)> = all_tabs
+            .iter()
+            .filter(|(tab, _)| {
+                self.center_tab == *tab
+                    || matches!(
+                        tab,
+                        CenterTab::Log
+                            | CenterTab::Changes
+                            | CenterTab::CommitDiff
+                            | CenterTab::FileViewer
+                            | CenterTab::PrDiff
+                    )
+                    || (*tab == CenterTab::StashDiff && has_stashes)
+                    || (*tab == CenterTab::Conflicts && conflict_badge > 0)
+            })
+            .cloned()
+            .collect();
 
         let mut bar = div()
             .w_full()
@@ -220,15 +242,15 @@ impl CockpitWorkspace {
                     }
                 }),
             );
-        let menu_tabs = tabs.clone();
-        for (idx, (tab, label)) in tabs.into_iter().enumerate() {
+        let menu_tabs = all_tabs;
+        for (idx, (tab, label)) in visible_tabs.into_iter().enumerate() {
             let active = self.center_tab == tab;
             tab_group = tab_group.child(
                 div()
                     .id(("center-tab", idx))
                     .flex_shrink_0()
                     .whitespace_nowrap()
-                    .px(px(7.0))
+                    .px(px(8.0))
                     .h(px(22.0))
                     .rounded(px(4.0))
                     .bg(if active {
@@ -246,6 +268,11 @@ impl CockpitWorkspace {
                     .flex()
                     .items_center()
                     .text_xs()
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
                     .text_color(if active {
                         palette.text.gpui()
                     } else {
@@ -272,15 +299,15 @@ impl CockpitWorkspace {
         let controls = div()
             .flex()
             .items_center()
-            .gap(px(3.0))
+            .gap(px(4.0))
             .flex_shrink_0()
-            .pl(px(4.0))
+            .pl(px(6.0))
             .border_l_1()
             .border_color(palette.border.gpui())
             .child(
                 div()
                     .id("center-tabs-overflow-menu")
-                    .w(px(22.0))
+                    .px(px(7.0))
                     .h(px(22.0))
                     .rounded(px(4.0))
                     .bg(palette.card.gpui())
@@ -289,15 +316,17 @@ impl CockpitWorkspace {
                     .hover(|s| s.bg(palette.hover.gpui()))
                     .flex()
                     .items_center()
-                    .justify_center()
+                    .gap(px(4.0))
+                    .text_size(px(11.0))
+                    .text_color(palette.muted.gpui())
                     .cursor_pointer()
                     .on_hover(move |hovered, _, cx| {
                         let hint = hovered.then(|| {
                             if locale == Locale::Tr {
-                                "Tüm orta sekmeler (yatay kaydırmak için fare tekerleğini kullanın)"
+                                "Tüm sekmeler (Stash, Çakışmalar, Dosya/Blame, Karşılaştır, Depo/LFS)"
                                     .to_string()
                             } else {
-                                "All center tabs (use mouse wheel to scroll tabs horizontally)"
+                                "All workspace tabs (Stash, Conflicts, File/Blame, Compare, Repo/LFS)"
                                     .to_string()
                             }
                         });
@@ -308,9 +337,13 @@ impl CockpitWorkspace {
                         cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                             let x: f32 = ev.position.x.into();
                             let y: f32 = ev.position.y.into();
-                            let items = menu_tabs
-                                .iter()
-                                .map(|(tab, label)| ContextMenuItem::Action {
+                            let mut items = vec![ContextMenuItem::Header(if locale == Locale::Tr {
+                                "TÜM SEKMELER".to_string()
+                            } else {
+                                "ALL TABS".to_string()
+                            })];
+                            items.extend(menu_tabs.iter().map(|(tab, label)| {
+                                ContextMenuItem::Action {
                                     id: CommandId::SelectCenterTab(*tab),
                                     label: if *tab == active_center_tab {
                                         format!("• {label}")
@@ -319,14 +352,19 @@ impl CockpitWorkspace {
                                     },
                                     shortcut: None,
                                     danger: false,
-                                })
-                                .collect();
-                            this.open_context_menu((x - 160.0).max(16.0), y + 12.0, items, cx);
+                                }
+                            }));
+                            this.open_context_menu((x - 180.0).max(12.0), y + 12.0, items, cx);
                         }),
                     )
+                    .child(if locale == Locale::Tr {
+                        "Diğer"
+                    } else {
+                        "More"
+                    })
                     .child(render_ui_icon(
                         UiIcon::ChevronDown,
-                        12.0,
+                        11.0,
                         palette.muted.gpui(),
                     )),
             )
@@ -404,6 +442,39 @@ impl CockpitWorkspace {
                             palette.muted.gpui()
                         },
                     )),
+            )
+            .when(
+                self.layout.inspector_dock == InspectorDock::Hidden
+                    && matches!(
+                        self.center_tab,
+                        CenterTab::Log | CenterTab::CommitDiff | CenterTab::FileHistory
+                    ),
+                |el| {
+                    el.child(
+                        div()
+                            .id("center-show-inspector")
+                            .px(px(6.0))
+                            .h(px(22.0))
+                            .rounded(px(4.0))
+                            .bg(palette.card.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .text_color(palette.muted.gpui())
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.layout.inspector_dock = InspectorDock::Right;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(strings.inspector_title),
+                    )
+                },
             );
 
         bar = bar.child(tab_group).child(controls);
@@ -637,26 +708,48 @@ impl CockpitWorkspace {
             .id("settings-scroll-body")
             .flex_1()
             .min_h_0()
-            .p(px(12.0))
+            .w_full()
             .overflow_y_scroll()
+            .p(px(18.0))
+            .pb(px(32.0))
             .child(
                 div()
                     .w_full()
-                    .max_w(px(640.0))
+                    .max_w(px(680.0))
+                    .mx_auto()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(12.0))
                     .child(
                         div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .text_color(palette.text.gpui())
-                            .child(strings.settings_title),
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_base()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(palette.text.gpui())
+                                    .child(if locale == Locale::Tr {
+                                        "Ayarlar"
+                                    } else {
+                                        "Settings"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.subtle.gpui())
+                                    .child(strings.settings_title),
+                            ),
                     )
                     // Grouped Appearance, Locale & Typography card (label-left / controls-right)
                     .child(
                         div()
-                            .rounded(px(7.0))
+                            .flex_shrink_0()
+                            .w_full()
+                            .rounded(px(8.0))
                             .bg(palette.card.gpui())
                             .border_1()
                             .border_color(palette.border.gpui())
@@ -927,15 +1020,17 @@ impl CockpitWorkspace {
                     // Background Auto-Fetch Cadence & Scope
                     .child(
                         div()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .rounded(px(7.0))
+                            .flex_shrink_0()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(8.0))
                             .bg(palette.card.gpui())
                             .border_1()
                             .border_color(palette.border.gpui())
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .flex()
@@ -1095,15 +1190,17 @@ impl CockpitWorkspace {
                     // SHA-256 Verified In-App Update Checker
                     .child(
                         div()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .rounded(px(7.0))
+                            .flex_shrink_0()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(8.0))
                             .bg(palette.card.gpui())
                             .border_1()
                             .border_color(palette.border.gpui())
                             .flex()
                             .flex_col()
-                            .gap(px(5.0))
+                            .gap(px(6.0))
                             .child(
                                 div()
                                     .flex()
@@ -1176,49 +1273,83 @@ impl CockpitWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let palette = active_palette();
-        let editors = detect_installed_editors();
-        let terminals = detect_installed_terminals();
+        let all_editors = detect_installed_editors();
+        let mut editors: Vec<_> = all_editors
+            .iter()
+            .filter(|ed| {
+                ed.installed || prefs.external_editor.as_deref() == Some(ed.command.as_str())
+            })
+            .cloned()
+            .collect();
+        if editors.is_empty() {
+            editors = all_editors.into_iter().take(4).collect();
+        }
+        let all_terminals = detect_installed_terminals();
+        let terminals: Vec<_> = all_terminals
+            .into_iter()
+            .filter(|t| t.installed || prefs.external_terminal == t.kind)
+            .collect();
 
         div()
+            .flex_shrink_0()
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(12.0))
             // External Editor selector
             .child(
                 div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(7.0))
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(8.0))
                     .bg(palette.card.gpui())
                     .border_1()
                     .border_color(palette.border.gpui())
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(7.0))
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.muted.gpui())
-                            .child(if locale == Locale::Tr {
-                                "Harici Editör"
-                            } else {
-                                "External Editor"
-                            }),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.text.gpui())
+                                    .child(if locale == Locale::Tr {
+                                        "Harici Editör"
+                                    } else {
+                                        "External Editor"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(palette.subtle.gpui())
+                                    .child(if locale == Locale::Tr {
+                                        "Yalnızca sistemde kurulu olanlar listelenir"
+                                    } else {
+                                        "Showing editors detected on this PC"
+                                    }),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
-                            .gap(px(4.0))
+                            .gap(px(5.0))
                             .children(editors.into_iter().enumerate().map(|(idx, ed)| {
                                 let active = prefs.external_editor.as_deref()
                                     == Some(ed.command.as_str());
                                 let cmd_str = ed.command.clone();
                                 div()
                                     .id(("set-editor-preset", idx))
-                                    .px(px(7.0))
-                                    .py(px(2.5))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
                                     .rounded(px(5.0))
                                     .bg(if active {
                                         palette.active.gpui()
@@ -1231,12 +1362,9 @@ impl CockpitWorkspace {
                                     } else {
                                         palette.border.gpui()
                                     })
+                                    .hover(|s| s.bg(palette.hover.gpui()))
                                     .text_xs()
-                                    .text_color(if ed.installed {
-                                        palette.text.gpui()
-                                    } else {
-                                        palette.subtle.gpui()
-                                    })
+                                    .text_color(palette.text.gpui())
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -1250,29 +1378,27 @@ impl CockpitWorkspace {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(format!(
-                                        "{} {}",
-                                        if ed.installed { "●" } else { "○" },
-                                        ed.display_name
-                                    ))
+                                    .child(ed.display_name)
                             })),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
-                            .child(div().flex_1().child(self.settings_editor_input.clone()))
+                            .gap(px(6.0))
+                            .child(div().flex_1().min_w_0().child(self.settings_editor_input.clone()))
                             .child(
                                 div()
                                     .id("set-editor-save-custom")
-                                    .px(px(9.0))
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
                                     .h(px(24.0))
                                     .rounded(px(5.0))
                                     .bg(palette.primary.gpui())
                                     .flex()
                                     .items_center()
                                     .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(palette.primary_text.gpui())
                                     .cursor_pointer()
                                     .on_mouse_down(
@@ -1302,20 +1428,22 @@ impl CockpitWorkspace {
             // External Terminal selector
             .child(
                 div()
-                    .px(px(10.0))
-                    .py(px(8.0))
-                    .rounded(px(7.0))
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(8.0))
                     .bg(palette.card.gpui())
                     .border_1()
                     .border_color(palette.border.gpui())
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(7.0))
                     .child(
                         div()
                             .text_xs()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.muted.gpui())
+                            .text_color(palette.text.gpui())
                             .child(if locale == Locale::Tr {
                                 "Harici Terminal"
                             } else {
@@ -1326,14 +1454,14 @@ impl CockpitWorkspace {
                         div()
                             .flex()
                             .flex_wrap()
-                            .gap(px(4.0))
+                            .gap(px(5.0))
                             .children(terminals.into_iter().enumerate().map(|(idx, term)| {
                                 let active = prefs.external_terminal == term.kind;
                                 let kind = term.kind.clone();
                                 div()
                                     .id(("set-term-preset", idx))
-                                    .px(px(7.0))
-                                    .py(px(2.5))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
                                     .rounded(px(5.0))
                                     .bg(if active {
                                         palette.active.gpui()
@@ -1346,12 +1474,9 @@ impl CockpitWorkspace {
                                     } else {
                                         palette.border.gpui()
                                     })
+                                    .hover(|s| s.bg(palette.hover.gpui()))
                                     .text_xs()
-                                    .text_color(if term.installed {
-                                        palette.text.gpui()
-                                    } else {
-                                        palette.subtle.gpui()
-                                    })
+                                    .text_color(palette.text.gpui())
                                     .cursor_pointer()
                                     .on_mouse_down(
                                         MouseButton::Left,
@@ -1363,29 +1488,27 @@ impl CockpitWorkspace {
                                             cx.notify();
                                         }),
                                     )
-                                    .child(format!(
-                                        "{} {}",
-                                        if term.installed { "●" } else { "○" },
-                                        term.display_name
-                                    ))
+                                    .child(term.display_name)
                             })),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
-                            .child(div().flex_1().child(self.settings_terminal_input.clone()))
+                            .gap(px(6.0))
+                            .child(div().flex_1().min_w_0().child(self.settings_terminal_input.clone()))
                             .child(
                                 div()
                                     .id("set-term-save-custom")
-                                    .px(px(9.0))
+                                    .flex_shrink_0()
+                                    .px(px(10.0))
                                     .h(px(24.0))
                                     .rounded(px(5.0))
                                     .bg(palette.primary.gpui())
                                     .flex()
                                     .items_center()
                                     .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(palette.primary_text.gpui())
                                     .cursor_pointer()
                                     .on_mouse_down(
@@ -1408,68 +1531,115 @@ impl CockpitWorkspace {
                                         }),
                                     )
                                     .child(if locale == Locale::Tr {
-                                        "Özel Terminal"
+                                        "Kaydet"
                                     } else {
-                                        "Set Custom"
+                                        "Save"
                                     }),
                             ),
                     ),
             )
-            // GitHub Accounts quick card
+            // GitHub Accounts card
             .child(
                 div()
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .rounded(px(7.0))
+                    .flex_shrink_0()
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(8.0))
                     .bg(palette.card.gpui())
                     .border_1()
                     .border_color(palette.border.gpui())
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
+                    .flex_col()
+                    .gap(px(7.0))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(palette.text.gpui())
-                            .child(format!(
-                                "{} ({})",
-                                if locale == Locale::Tr {
-                                    "GitHub / GHES Hesapları (OS Kasa)"
-                                } else {
-                                    "GitHub / GHES Accounts (OS Vault)"
-                                },
-                                prefs.github_accounts.len()
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("set-github-manage-btn")
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(5.0))
-                            .bg(palette.select_soft.gpui())
-                            .border_1()
-                            .border_color(palette.active_border.gpui())
-                            .text_xs()
-                            .text_color(palette.primary.gpui())
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.execute_command(
-                                        crate::components::overlays::CommandId::OpenGitHubAuthDialog,
-                                        window,
-                                        cx,
-                                    );
-                                }),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.text.gpui())
+                                    .child(format!(
+                                        "{} ({})",
+                                        if locale == Locale::Tr {
+                                            "GitHub Hesapları (OS Kasa)"
+                                        } else {
+                                            "GitHub Accounts (OS Vault)"
+                                        },
+                                        prefs.github_accounts.len()
+                                    )),
                             )
-                            .child(if locale == Locale::Tr {
-                                "+ GitHub Giriş"
-                            } else {
-                                "+ Sign In to GitHub"
-                            }),
-                    ),
+                            .child(
+                                div()
+                                    .id("set-github-manage-btn")
+                                    .flex_shrink_0()
+                                    .px(px(9.0))
+                                    .py(px(3.5))
+                                    .rounded(px(5.0))
+                                    .bg(palette.select_soft.gpui())
+                                    .border_1()
+                                    .border_color(palette.active_border.gpui())
+                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.primary.gpui())
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.execute_command(
+                                                crate::components::overlays::CommandId::OpenGitHubAuthDialog,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(if prefs.github_accounts.is_empty() {
+                                        if locale == Locale::Tr {
+                                            "+ GitHub Giriş"
+                                        } else {
+                                            "+ Sign In to GitHub"
+                                        }
+                                    } else if locale == Locale::Tr {
+                                        "Hesapları Yönet"
+                                    } else {
+                                        "Manage Accounts"
+                                    }),
+                            ),
+                    )
+                    .when(!prefs.github_accounts.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .children(prefs.github_accounts.iter().map(|acc| {
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(palette.panel.gpui())
+                                        .border_1()
+                                        .border_color(if acc.is_default {
+                                            palette.active_border.gpui()
+                                        } else {
+                                            palette.border.gpui()
+                                        })
+                                        .text_xs()
+                                        .text_color(palette.text.gpui())
+                                        .child(format!(
+                                            "{} @{} · {}",
+                                            if acc.is_default { "★" } else { "○" },
+                                            acc.login,
+                                            acc.host
+                                        ))
+                                })),
+                        )
+                    }),
             )
     }
 }

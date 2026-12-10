@@ -220,7 +220,9 @@ impl UnifiedSelection {
 pub fn read_working_tree_status(repo_root: &Path) -> CoreResult<WorkingTreeStatus> {
     let clean = strip_verbatim_prefix(repo_root);
     let out = GitCommand::in_repo(&clean)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args([
+            "--no-optional-locks",
             "status",
             "--porcelain=v2",
             "-z",

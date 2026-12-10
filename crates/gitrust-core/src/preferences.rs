@@ -119,6 +119,13 @@ impl AppPreferences {
         if self.font_family.trim().is_empty() {
             self.font_family = "JetBrains Mono".to_string();
         }
+        if self
+            .github_oauth_client_id
+            .as_deref()
+            .is_some_and(crate::github_auth::is_placeholder_oauth_client_id)
+        {
+            self.github_oauth_client_id = None;
+        }
     }
 
     /// Synchronizes global runtime singletons (active locale and Git executable routing) with

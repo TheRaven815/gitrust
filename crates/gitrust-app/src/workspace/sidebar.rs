@@ -39,6 +39,7 @@ use crate::workspace::{CockpitWorkspace, DragTarget};
 
 #[cfg(feature = "gui")]
 impl CockpitWorkspace {
+    #[allow(clippy::too_many_lines)]
     pub(super) fn render_activity_rail(
         &mut self,
         _window: &mut Window,
@@ -126,6 +127,13 @@ impl CockpitWorkspace {
                                     }
                                 }
                                 ActivityRailTab::Git => {
+                                    if this.sidebar_tab == SidebarTab::Prs {
+                                        this.sidebar_tab = if this.working_files.is_empty() {
+                                            SidebarTab::Repos
+                                        } else {
+                                            SidebarTab::Changes
+                                        };
+                                    }
                                     if matches!(
                                         this.center_tab,
                                         CenterTab::FileViewer | CenterTab::PrDiff
@@ -277,6 +285,8 @@ impl CockpitWorkspace {
             );
         }
 
+        let status_bar_refresh = self.status_bar.clone();
+        let refresh_locale = active_locale();
         let tab_strip = div()
             .w_full()
             .border_b_1()
@@ -289,11 +299,52 @@ impl CockpitWorkspace {
                 div()
                     .w_full()
                     .px(px(7.0))
-                    .pb(px(3.0))
-                    .text_size(px(10.5))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(palette.subtle.gpui())
-                    .child(active_tab_title),
+                    .pb(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(palette.muted.gpui())
+                            .child(active_tab_title),
+                    )
+                    .child(
+                        div()
+                            .id("sidebar-refresh-repo-btn")
+                            .px(px(5.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .text_size(px(10.5))
+                            .text_color(palette.subtle.gpui())
+                            .cursor_pointer()
+                            .on_hover(move |hovered, _, cx| {
+                                let hint = hovered.then(|| {
+                                    if refresh_locale == Locale::Tr {
+                                        "Depo durumunu, dalları ve geçmişi yenile".to_string()
+                                    } else {
+                                        "Refresh repository status, branches & history".to_string()
+                                    }
+                                });
+                                status_bar_refresh
+                                    .update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.refresh_active_repo(cx);
+                                    if this.sidebar_tab == SidebarTab::Prs {
+                                        this.refresh_github_context(cx);
+                                    }
+                                }),
+                            )
+                            .child(render_ui_icon(UiIcon::Refresh, 11.0, palette.subtle.gpui())),
+                    ),
             );
 
         // Upper sidebar content according to active segmented tab
@@ -1844,10 +1895,13 @@ impl CockpitWorkspace {
                                 "branches-new-btn"
                             })
                             .px(px(5.0))
-                            .py(px(1.0))
+                            .py(px(1.5))
                             .rounded(px(4.0))
+                            .bg(palette.card.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
                             .hover(|s| s.bg(palette.hover.gpui()))
-                            .text_xs()
+                            .text_size(px(10.5))
                             .text_color(palette.primary.gpui())
                             .cursor_pointer()
                             .on_mouse_down(
@@ -1860,7 +1914,11 @@ impl CockpitWorkspace {
                                     );
                                 }),
                             )
-                            .child("+B"),
+                            .child(if active_locale() == Locale::Tr {
+                                "+ Dal"
+                            } else {
+                                "+ Branch"
+                            }),
                     )
                     .child(
                         div()
@@ -1870,10 +1928,13 @@ impl CockpitWorkspace {
                                 "tags-new-btn"
                             })
                             .px(px(5.0))
-                            .py(px(1.0))
+                            .py(px(1.5))
                             .rounded(px(4.0))
+                            .bg(palette.card.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
                             .hover(|s| s.bg(palette.hover.gpui()))
-                            .text_xs()
+                            .text_size(px(10.5))
                             .text_color(palette.warning.gpui())
                             .cursor_pointer()
                             .on_mouse_down(
@@ -1886,7 +1947,11 @@ impl CockpitWorkspace {
                                     );
                                 }),
                             )
-                            .child("+T"),
+                            .child(if active_locale() == Locale::Tr {
+                                "+ Etiket"
+                            } else {
+                                "+ Tag"
+                            }),
                     )
                     .child(
                         div()

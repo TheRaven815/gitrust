@@ -118,6 +118,10 @@ impl RepoFileWatcher {
             let Ok(event) = res else {
                 return;
             };
+            // Ignore pure read/access notifications so read-only Git probes never self-trigger.
+            if matches!(event.kind, notify::EventKind::Access(_)) {
+                return;
+            }
             let mut merged: Option<WatchEventKind> = None;
             for path in &event.paths {
                 if should_ignore_watch_path(path) {

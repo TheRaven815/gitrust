@@ -19,113 +19,49 @@ env:
 
 jobs:
   package-windows:
-    name: Package Windows (${{ matrix.arch }})
+    name: Package Windows (x64)
     runs-on: windows-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            target: x86_64-pc-windows-msvc
-          - arch: arm64
-            target: aarch64-pc-windows-msvc
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@v2
       - name: Build & Package Windows artifacts
         shell: pwsh
         run: |
           ./packaging/package-windows.ps1 `
             -Version "${{ inputs.tag || github.ref_name }}" `
-            -Arch "${{ matrix.arch }}" `
-            -Target "${{ matrix.target }}" `
+            -Arch "x64" `
+            -Target "x86_64-pc-windows-msvc" `
             -OutDir "dist"
       - uses: actions/upload-artifact@v4
         with:
-          name: dist-windows-${{ matrix.arch }}
-          path: dist/*
-
-  package-macos:
-    name: Package macOS (${{ matrix.arch }})
-    runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: arm64
-            target: aarch64-apple-darwin
-          - arch: x64
-            target: x86_64-apple-darwin
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-      - name: Build & Package macOS DMG
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          chmod +x packaging/package-macos.sh
-          ./packaging/package-macos.sh "${{ inputs.tag || github.ref_name }}" "${{ matrix.arch }}" "${{ matrix.target }}" "dist"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-macos-${{ matrix.arch }}
-          path: dist/*
-
-  package-linux:
-    name: Package Linux (x64 Wayland + X11)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install Linux desktop & packaging dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libssl-dev \
-            libfontconfig1-dev \
-            libx11-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libwayland-dev \
-            libvulkan-dev \
-            libdbus-1-dev \
-            libsecret-1-dev \
-            dpkg-dev
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Build & Package Linux (.tar.gz, .deb, .AppImage)
-        run: |
-          chmod +x packaging/package-linux.sh
-          ./packaging/package-linux.sh "${{ inputs.tag || github.ref_name }}" "x64" "x86_64-unknown-linux-gnu" "dist"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: dist-linux-x64
+          name: dist-windows-x64
           path: dist/*
 
   publish-release:
     name: Publish GitHub Release & SHA256SUMS
-    needs: [package-windows, package-macos, package-linux]
-    runs-on: ubuntu-latest
+    needs: [package-windows]
+    runs-on: windows-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: release-artifacts
           merge-multiple: true
       - name: Generate unified SHA256SUMS.txt
+        shell: pwsh
         working-directory: release-artifacts
         run: |
-          find . -maxdepth 1 -type f ! -name "*.sha256" ! -name "SHA256SUMS.txt" -printf "%f\n" \
-            | sort \
-            | xargs sha256sum > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          $lines = Get-ChildItem -File |
+            Where-Object { $_.Name -notlike "*.sha256" -and $_.Name -ne "SHA256SUMS.txt" } |
+            Sort-Object Name |
+            ForEach-Object {
+              $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+              "$hash  $($_.Name)"
+            }
+          Set-Content -Path "SHA256SUMS.txt" -Value $lines -Encoding Ascii
+          Get-Content "SHA256SUMS.txt"
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

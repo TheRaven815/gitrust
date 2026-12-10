@@ -150,17 +150,31 @@ impl CockpitWorkspace {
         }
     }
 
+    /// Coalesced refresh used by OS file-watcher ticks and focus-return checks so background
+    /// bursts never cancel an already running snapshot before it renders.
+    pub(crate) fn refresh_active_repo_coalesced(&mut self, cx: &mut Context<Self>) {
+        if self.refresh_in_flight {
+            self.refresh_pending = true;
+            return;
+        }
+        self.refresh_active_repo(cx);
+    }
+
     /// Asynchronously refreshes status, branches & tags, worktrees, stashes, paginated commit
     /// history, recent commit messages, and active diff on the background thread pool so zero
     /// `git.exe` subprocesses ever block the UI message loop (e.g. during window drag/focus).
     #[allow(clippy::too_many_lines)]
     pub(crate) fn refresh_active_repo(&mut self, cx: &mut Context<Self>) {
         let Some(repo_path) = self.active_real_repo_path() else {
+            self.refresh_in_flight = false;
+            self.refresh_pending = false;
             return;
         };
 
         self.ensure_file_watcher(&repo_path);
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        self.refresh_in_flight = true;
+        self.refresh_pending = false;
         let generation = self.refresh_generation;
         let search_raw = self.history_search_input.read(cx).text().to_string();
         let locale = active_locale();
@@ -171,37 +185,190 @@ impl CockpitWorkspace {
             .map(|b| b.name.clone())
             .collect();
         let target_path = repo_path.clone();
+        let target_path_extra = repo_path.clone();
 
         cx.spawn(async move |this, cx| {
-            let snapshot = cx
+            // Phase 1 (fast): status, branches/tags, commit history & HEAD detail so the UI
+            // populates immediately without waiting for slower `git lfs` / submodule probes.
+            let core_snapshot = cx
                 .background_executor()
                 .spawn(async move {
-                    let status = read_working_tree_status(&target_path).ok();
-                    let refs = list_branches_and_tags(&target_path).ok();
+                    let status = read_working_tree_status(&target_path);
+                    let refs = list_branches_and_tags(&target_path);
                     let recent = recent_commit_messages(&target_path, 8).unwrap_or_default();
-                    let worktrees = Self::load_real_worktrees(&target_path);
-                    let stashes = Self::load_real_stashes(&target_path);
 
                     let mut query = HistoryQuery::parse_search_bar(&search_raw);
                     query.limit = DEFAULT_HISTORY_PAGE_SIZE;
                     query.skip = 0;
-                    let history = load_commit_history(&target_path, &query).ok();
+                    let history = load_commit_history(&target_path, &query);
                     let first_detail = history
                         .as_ref()
+                        .ok()
                         .and_then(|p| p.commits.first())
                         .and_then(|c| load_commit_detail(&target_path, &c.sha).ok());
-                    let repo_snap = Self::collect_repo_snapshot(&target_path);
 
-                    (
-                        status,
-                        refs,
-                        recent,
-                        worktrees,
-                        stashes,
-                        history,
-                        first_detail,
-                        repo_snap,
-                    )
+                    (status, refs, recent, history, first_detail)
+                })
+                .await;
+
+            let still_current = this
+                .update(cx, |ws, cx| {
+                    if ws.refresh_generation != generation
+                        || ws.active_real_repo_path().as_deref() != Some(repo_path.as_path())
+                    {
+                        return false;
+                    }
+
+                    let (status_res, refs_res, recent, history_res, first_detail) = core_snapshot;
+                    let mut first_error: Option<gitrust_core::CoreError> = None;
+
+                    match status_res {
+                        Ok(status) => {
+                            let prev_paths: BTreeSet<String> =
+                                ws.status_entries.iter().map(|e| e.path.clone()).collect();
+                            if ws.status_entries.is_empty() && ws.unified_selection.is_empty() {
+                                ws.unified_selection =
+                                    UnifiedSelection::select_all_from(&status.entries);
+                            } else {
+                                ws.unified_selection.reconcile(&status.entries, &prev_paths);
+                            }
+
+                            ws.working_files = status
+                                .entries
+                                .iter()
+                                .map(ChangedFileEntry::from_status_entry)
+                                .collect();
+                            ws.status_entries = status.entries;
+
+                            if let Some(repo) = ws.repos.get_mut(ws.active_repo_idx) {
+                                if let Some(b) = status.branch.clone() {
+                                    repo.active_branch = b;
+                                } else if status.is_detached {
+                                    repo.active_branch = "HEAD (detached)".to_string();
+                                }
+                                repo.upstream.clone_from(&status.upstream);
+                                repo.ahead = status.counts.ahead;
+                                repo.behind = status.counts.behind;
+                                repo.dirty_count = ws.working_files.len();
+                            }
+
+                            if ws.selected_change_idx >= ws.working_files.len() {
+                                ws.selected_change_idx = 0;
+                            }
+                        }
+                        Err(err) => {
+                            first_error.get_or_insert(err);
+                        }
+                    }
+
+                    match refs_res {
+                        Ok(refs) => {
+                            let mut list = Vec::new();
+                            for b in refs.local_branches {
+                                list.push(BranchEntry {
+                                    favorite: favs.contains(&b.name),
+                                    kind: if b.is_head {
+                                        RefKind::Head
+                                    } else {
+                                        RefKind::Local
+                                    },
+                                    name: b.name,
+                                    ahead: b.ahead,
+                                    behind: b.behind,
+                                });
+                            }
+                            for b in refs.remote_branches {
+                                list.push(BranchEntry {
+                                    favorite: favs.contains(&b.name),
+                                    kind: RefKind::Remote,
+                                    name: b.name,
+                                    ahead: 0,
+                                    behind: 0,
+                                });
+                            }
+                            for t in refs.tags {
+                                list.push(BranchEntry {
+                                    favorite: favs.contains(&t.name),
+                                    kind: RefKind::Tag,
+                                    name: t.name,
+                                    ahead: 0,
+                                    behind: 0,
+                                });
+                            }
+                            ws.branches = list;
+                        }
+                        Err(err) => {
+                            first_error.get_or_insert(err);
+                        }
+                    }
+
+                    ws.recent_commit_messages = recent;
+
+                    match history_res {
+                        Ok(page) => {
+                            let mut mapped: Vec<CommitEntry> = page
+                                .commits
+                                .iter()
+                                .zip(page.graph_rows)
+                                .map(|(rec, graph)| CommitEntry::from_core(rec, graph, locale))
+                                .collect();
+                            if let (Some(first), Some(detail)) = (mapped.first_mut(), first_detail)
+                            {
+                                first.body = detail.body;
+                                first.containing_branches = detail.containing_branches;
+                                first.containing_tags = detail.containing_tags;
+                                first.changed_files = detail
+                                    .changed_files
+                                    .iter()
+                                    .map(ChangedFileEntry::from_commit_file)
+                                    .collect();
+                            }
+                            ws.commits = mapped;
+                            ws.log_list_state.selected_index =
+                                if ws.commits.is_empty() { None } else { Some(0) };
+                            ws.history_has_more = page.has_more;
+                            ws.history_next_skip = page.next_skip;
+                        }
+                        Err(err) => {
+                            first_error.get_or_insert(err);
+                            ws.commits.clear();
+                            ws.log_list_state.selected_index = None;
+                            ws.history_has_more = false;
+                            ws.history_next_skip = 0;
+                        }
+                    }
+
+                    if let Some(err) = first_error {
+                        ws.report_core_error(&err, cx);
+                    }
+
+                    if !ws.initial_repo_loaded {
+                        ws.initial_repo_loaded = true;
+                        let _ = ws.focus_guard.check_on_focus(&repo_path);
+                        if ws.commits.is_empty() && !ws.working_files.is_empty() {
+                            ws.sidebar_tab = crate::workspace::model::SidebarTab::Changes;
+                            ws.center_tab = CenterTab::Changes;
+                        }
+                    }
+
+                    ws.reload_active_diff(false, cx);
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+
+            if !still_current {
+                return;
+            }
+
+            // Phase 2 (secondary): worktrees, stashes, shelves, remotes, LFS & submodules.
+            let extra_snapshot = cx
+                .background_executor()
+                .spawn(async move {
+                    let worktrees = Self::load_real_worktrees(&target_path_extra);
+                    let stashes = Self::load_real_stashes(&target_path_extra);
+                    let repo_snap = Self::collect_repo_snapshot(&target_path_extra);
+                    (worktrees, stashes, repo_snap)
                 })
                 .await;
 
@@ -211,131 +378,17 @@ impl CockpitWorkspace {
                 {
                     return;
                 }
-
-                let (
-                    status_opt,
-                    refs_opt,
-                    recent,
-                    worktrees,
-                    stashes,
-                    history_opt,
-                    first_detail,
-                    repo_snap,
-                ) = snapshot;
-
-                if let Some(status) = status_opt {
-                    let prev_paths: BTreeSet<String> =
-                        ws.status_entries.iter().map(|e| e.path.clone()).collect();
-                    if ws.status_entries.is_empty() && ws.unified_selection.is_empty() {
-                        ws.unified_selection = UnifiedSelection::select_all_from(&status.entries);
-                    } else {
-                        ws.unified_selection.reconcile(&status.entries, &prev_paths);
-                    }
-
-                    ws.working_files = status
-                        .entries
-                        .iter()
-                        .map(ChangedFileEntry::from_status_entry)
-                        .collect();
-                    ws.status_entries = status.entries;
-
-                    if let Some(repo) = ws.repos.get_mut(ws.active_repo_idx) {
-                        if let Some(b) = status.branch.clone() {
-                            repo.active_branch = b;
-                        } else if status.is_detached {
-                            repo.active_branch = "HEAD (detached)".to_string();
-                        }
-                        repo.upstream.clone_from(&status.upstream);
-                        repo.ahead = status.counts.ahead;
-                        repo.behind = status.counts.behind;
-                        repo.dirty_count = ws.working_files.len();
-                    }
-
-                    if ws.selected_change_idx >= ws.working_files.len() {
-                        ws.selected_change_idx = 0;
-                    }
-                }
-
-                if let Some(refs) = refs_opt {
-                    let mut list = Vec::new();
-                    for b in refs.local_branches {
-                        list.push(BranchEntry {
-                            favorite: favs.contains(&b.name),
-                            kind: if b.is_head {
-                                RefKind::Head
-                            } else {
-                                RefKind::Local
-                            },
-                            name: b.name,
-                            ahead: b.ahead,
-                            behind: b.behind,
-                        });
-                    }
-                    for b in refs.remote_branches {
-                        list.push(BranchEntry {
-                            favorite: favs.contains(&b.name),
-                            kind: RefKind::Remote,
-                            name: b.name,
-                            ahead: 0,
-                            behind: 0,
-                        });
-                    }
-                    for t in refs.tags {
-                        list.push(BranchEntry {
-                            favorite: favs.contains(&t.name),
-                            kind: RefKind::Tag,
-                            name: t.name,
-                            ahead: 0,
-                            behind: 0,
-                        });
-                    }
-                    ws.branches = list;
-                }
-
-                ws.recent_commit_messages = recent;
+                let (worktrees, stashes, repo_snap) = extra_snapshot;
                 ws.real_worktrees = worktrees;
                 ws.real_stashes = stashes;
-
-                if let Some(page) = history_opt {
-                    let mut mapped: Vec<CommitEntry> = page
-                        .commits
-                        .iter()
-                        .zip(page.graph_rows)
-                        .map(|(rec, graph)| CommitEntry::from_core(rec, graph, locale))
-                        .collect();
-                    if let (Some(first), Some(detail)) = (mapped.first_mut(), first_detail) {
-                        first.body = detail.body;
-                        first.containing_branches = detail.containing_branches;
-                        first.containing_tags = detail.containing_tags;
-                        first.changed_files = detail
-                            .changed_files
-                            .iter()
-                            .map(ChangedFileEntry::from_commit_file)
-                            .collect();
-                    }
-                    ws.commits = mapped;
-                    ws.log_list_state.selected_index =
-                        if ws.commits.is_empty() { None } else { Some(0) };
-                    ws.history_has_more = page.has_more;
-                    ws.history_next_skip = page.next_skip;
-                } else {
-                    ws.commits.clear();
-                    ws.log_list_state.selected_index = None;
-                    ws.history_has_more = false;
-                    ws.history_next_skip = 0;
-                }
-
-                if !ws.initial_repo_loaded {
-                    ws.initial_repo_loaded = true;
-                    if ws.commits.is_empty() && !ws.working_files.is_empty() {
-                        ws.sidebar_tab = crate::workspace::model::SidebarTab::Changes;
-                        ws.center_tab = CenterTab::Changes;
-                    }
-                }
-
                 ws.apply_repo_snapshot(repo_snap, cx);
-                ws.reload_active_diff(false, cx);
+                ws.refresh_in_flight = false;
+                let run_again = ws.refresh_pending;
+                ws.refresh_pending = false;
                 cx.notify();
+                if run_again {
+                    ws.refresh_active_repo(cx);
+                }
             });
         })
         .detach();
@@ -880,13 +933,16 @@ impl CockpitWorkspace {
 
     /// Silent stale-while-revalidate refresh triggered when window regains OS focus.
     pub(crate) fn on_window_focus_return(&mut self, cx: &mut Context<Self>) {
+        if !self.initial_repo_loaded {
+            return;
+        }
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
         if let Ok(decision) = self.focus_guard.check_on_focus(&repo_path)
             && decision != FocusRefreshDecision::UnchangedSkip
         {
-            self.refresh_active_repo(cx);
+            self.refresh_active_repo_coalesced(cx);
         }
     }
 

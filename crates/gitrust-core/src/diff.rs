@@ -449,9 +449,6 @@ pub fn parse_unified_diff(path: &str, raw: &[u8], opts: DiffOptions) -> Computed
     }
 
     let text = String::from_utf8_lossy(raw);
-    if text.contains("Binary files ") && text.contains(" differ") {
-        return binary_diff(path);
-    }
 
     let mut old_path: Option<String> = None;
     let mut hunks = Vec::new();
@@ -467,7 +464,13 @@ pub fn parse_unified_diff(path: &str, raw: &[u8], opts: DiffOptions) -> Computed
     let mut idx = 0usize;
 
     while idx < lines.len() && !lines[idx].starts_with("@@ ") {
-        if let Some(p) = lines[idx].strip_prefix("rename from ") {
+        let header_line = lines[idx];
+        if (header_line.starts_with("Binary files ") && header_line.ends_with(" differ"))
+            || header_line == "GIT binary patch"
+        {
+            return binary_diff(path);
+        }
+        if let Some(p) = header_line.strip_prefix("rename from ") {
             old_path = Some(p.trim().to_string());
         }
         idx += 1;
@@ -1040,5 +1043,35 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(is_image_path("docs/hero.WEBP"));
         assert!(is_image_path("icons/branch.svg"));
         assert!(!is_image_path("src/main.rs"));
+    }
+
+    #[test]
+    fn does_not_misclassify_text_diff_mentioning_binary_files_as_binary() {
+        let source_diff = "\
+diff --git a/src/diff.rs b/src/diff.rs
+new file mode 100644
+--- /dev/null
++++ b/src/diff.rs
+@@ -0,0 +1,3 @@
++fn is_binary_header(line: &str) -> bool {
++    line.starts_with(\"Binary files \") && line.ends_with(\" differ\")
++}
+";
+        let parsed = parse_unified_diff(
+            "src/diff.rs",
+            source_diff.as_bytes(),
+            DiffOptions::default(),
+        );
+        assert!(!parsed.is_binary);
+        assert_eq!(parsed.additions, 3);
+        assert_eq!(parsed.hunks.len(), 1);
+
+        let real_bin =
+            b"diff --git a/img.bin b/img.bin\nBinary files a/img.bin and b/img.bin differ\n";
+        assert!(parse_unified_diff("img.bin", real_bin, DiffOptions::default()).is_binary);
+
+        let git_bin_patch =
+            b"diff --git a/data.bin b/data.bin\nGIT binary patch\nliteral 4\nLcmZQzU|<0R00031\n";
+        assert!(parse_unified_diff("data.bin", git_bin_patch, DiffOptions::default()).is_binary);
     }
 }

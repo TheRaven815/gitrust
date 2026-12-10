@@ -246,6 +246,7 @@ pub struct ConfirmDialogSpec {
 /// Single entry inside a right-click context menu.
 #[derive(Debug, Clone)]
 pub enum ContextMenuItem {
+    Header(String),
     Action {
         id: CommandId,
         label: String,
@@ -296,11 +297,12 @@ pub enum BranchDialogMode {
     },
 }
 
-/// Tab inside the GitHub Sign-In modal (OAuth Device Flow vs Personal Access Token).
+/// Tab inside the GitHub Sign-In modal (Quick Git/gh CLI Sign-In, Personal Access Token, or OAuth Device Flow).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitHubAuthTab {
-    DeviceFlow,
+    QuickSignIn,
     PersonalAccessToken,
+    DeviceFlow,
 }
 
 /// Live state of an active OAuth Device Flow authorization attempt.
@@ -313,6 +315,7 @@ pub struct ActiveDeviceFlow {
     pub user_code: String,
     pub verification_uri: String,
     pub interval_secs: u64,
+    pub expires_in: u64,
     pub status_message: String,
 }
 

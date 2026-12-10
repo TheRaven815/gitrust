@@ -1,49 +1,134 @@
+<div align="center">
+
 # GitRust
+
+**A GPU-accelerated, pure-Rust native desktop Git & GitHub client built with [GPUI](https://www.gpui.rs/).**
 
 [![CI](https://github.com/TheRaven815/gitrust/actions/workflows/ci.yml/badge.svg)](https://github.com/TheRaven815/gitrust/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust 1.85+](https://img.shields.io/badge/Rust-1.85%2B-orange.svg)](https://www.rust-lang.org/)
+[![Rust 1.85+](https://img.shields.io/badge/Rust-1.85%2B%20(Edition%202024)-orange.svg)](https://www.rust-lang.org/)
 [![Zero Unsafe](https://img.shields.io/badge/unsafe-forbid-brightgreen.svg)](Cargo.toml)
+[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](.github/workflows/release.yml)
 
-**GitRust** is a GPU-accelerated, pure-Rust native desktop Git and GitHub client built on [GPUI](https://www.gpui.rs/). It pairs a low-latency 120Hz+ cockpit UI with a headless, zero-`unsafe` Git engine for fast everyday workflows, multi-repository management, and deep history inspection.
+**English** · [Türkçe](README.tr.md)
+
+<br />
+
+<img src="docs/screenshots/diff-changes.png" alt="GitRust — Working Changes and Syntax-Highlighted Split Diff Viewer" width="100%" />
+
+</div>
+
+---
+
+## Overview
+
+**GitRust** pairs a low-latency 120Hz+ GPU-rendered desktop cockpit with a headless, zero-`unsafe` Rust Git engine. Designed to eliminate Electron and WebView overhead, it delivers instant repository switching, smooth virtualized history browsing, rich syntax-highlighted diffs, first-class Git Worktrees, and native GitHub workflows in a single lightweight binary.
+
+### Highlights
+
+- **Pure Rust & GPU-Rendered:** Native desktop UI powered by GPUI — no Chromium, no Electron, no JS bundle overhead.
+- **Zero `unsafe` Code:** Enforced workspace-wide via `unsafe_code = "forbid"` in [`Cargo.toml`](Cargo.toml).
+- **Keyboard-First & Accessible:** Command Palette, quick switchers, deterministic focus-ring navigation, and WCAG AAA High-Contrast themes.
+- **Live Bilingual UI:** Switch seamlessly between **English** and **Turkish** at runtime without restarting.
+- **Offline-First & Predictable:** Non-locking Git status/history queries (`GIT_OPTIONAL_LOCKS=0`) and deterministic offline tests.
+
+---
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%">
+      <strong>Commit History &amp; Commit Inspector</strong><br />
+      <sub>Vector commit graph, branch/tag sidebar, and streamlined commit inspector with quick actions and 2-line changed file rows.</sub>
+      <br /><br />
+      <img src="docs/screenshots/history-cockpit.png" alt="Commit History and Commit Inspector" width="100%" />
+    </td>
+    <td width="50%">
+      <strong>Working Changes &amp; Split Diff Viewer</strong><br />
+      <sub>Unified or Classic staging modes, commit composer, inline word-level diff emphasis, hunk staging, and interactive overview ruler.</sub>
+      <br /><br />
+      <img src="docs/screenshots/diff-changes.png" alt="Working Changes and Split Diff Viewer" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Commit Diff &amp; Code Inspection</strong><br />
+      <sub>Syntax-highlighted historical commit diffs with circuit-breaker guards, file-to-file navigation, and synchronized inspector selection.</sub>
+      <br /><br />
+      <img src="docs/screenshots/commit-diff.png" alt="Commit Diff Viewer" width="100%" />
+    </td>
+    <td width="50%">
+      <strong>Settings, Themes &amp; Integrations</strong><br />
+      <sub>Live theme &amp; language switching, WCAG AAA high contrast, auto-fetch, external editor/terminal detection, OS Vault accounts, and SHA-256 verified updates.</sub>
+      <br /><br />
+      <img src="docs/screenshots/settings.png" alt="Settings Panel" width="100%" />
+    </td>
+  </tr>
+</table>
 
 ---
 
 ## Features
 
 ### Native Cockpit UI & Accessibility
-- **GPU-Accelerated Desktop Shell:** 3-column adaptive layout (Activity Rail, Sidebar, Diff/Graph/Tool Workspace, Inspector Dock) with virtualized lists for 10,000+ rows.
-- **Keyboard-First Navigation:** Global Command Palette (`Ctrl/Cmd+Shift+P`), Quick Repo & Branch Switchers (`Ctrl/Cmd+O`, `Ctrl/Cmd+B`), deterministic `Tab` / `Shift+Tab` focus-ring landmarks, and platform-native shortcut badges.
-- **Themes & High Contrast:** Live-switched Light, Dark, and System themes plus WCAG AAA High-Contrast Dark & Light palettes (`Alt+Shift+H`).
-- **Live Bilingual UI:** Built-in English (`en`) and Turkish (`tr`) localization with live switching and `GITRUST_LANG` startup override.
+- **3-Column Adaptive Layout:** Activity Rail, collapsible Sidebar, multi-tab Center Workspace (Log, Changes, Commit Diff, Files, PR / GitHub, Conflicts, Blame, Compare), and dockable/collapsible Commit Inspector.
+- **Virtualized Lists:** Smooth scrolling through 10,000+ commits and files with minimal memory footprint.
+- **Themes & High Contrast:** Live-switched **System**, **Dark**, and **Light** themes plus **WCAG AAA** High-Contrast Dark & Light modes (`Alt+Shift+H`).
+- **Live Localization:** Built-in English (`en`) and Turkish (`tr`) interface with instant runtime switching and `GITRUST_LANG` startup override.
 
 ### Everyday Git & Diff Engine
-- **Unified & Staging-Area Modes:** Switch seamlessly between single-step checkbox commits and traditional Staged/Unstaged workflows, with per-hunk and per-block staging/discarding and 1-click Undo Last Commit.
-- **High-Performance Diff Viewer:** Split and Unified modes, cubic-bezier bridge bands, inline word-level diff emphasis, interactive overview ruler, image diff preview, and binary/large-file guards.
-- **Safe Syntax Highlighting:** Asynchronous `syntect` highlighting with strict circuit breakers (line byte limits, scope-depth guards, and time budgets) to prevent stalls on minified or huge files.
+- **Unified & Classic Staging Modes:** Toggle between single-step checkbox commits (GitHub Desktop style) and traditional Staged/Unstaged workflows, with per-hunk and per-block staging/discarding plus 1-click **Undo Last Commit**.
+- **High-Performance Diff Viewer:** Split and Unified views, inline word-level diff emphasis, cubic-bezier bridge bands, interactive overview ruler, image diff preview, and accurate binary/large-file guards.
+- **Circuit-Breaker Syntax Highlighting:** Asynchronous `syntect` highlighting with strict line-length, scope-depth, and time budgets so minified or huge files never stall the UI.
 - **Smart Sync & Auto-Fetch:** Pull strategy picker (Fast-Forward Only, Rebase + Autostash, Merge), Smart Push with outgoing commit preview, OID-locked `--force-with-lease`, push up to a specific commit, and debounced background auto-fetch.
 
 ### Commit Graph & Code Analysis
-- **Vector Commit Graph:** High-DPI cubic-bezier lane rendering, paginated history, dimmed Conventional Commit prefixes, and structured search (`author:`, `branch:`, `path:`, `after:`, `before:`, SHA, keyword).
-- **Multi-Commit & Revision Inspection:** Combined net diff across multiple selected commits, file history, line-by-line Git Blame, and arbitrary revision comparison.
+- **Vector Commit Graph:** High-DPI cubic-bezier lane rendering, paginated commit history, dimmed Conventional Commit prefixes, and structured search (`author:`, `branch:`, `path:`, `after:`, `before:`, SHA, keyword).
+- **Deep Inspection:** Combined net diff across multiple selected commits, file history, line-by-line Git Blame, and arbitrary revision comparison.
 - **Built-In Project Explorer:** Code viewer/editor with inline Git gutter diff, single-hunk revert, and rendered Markdown preview.
 
 ### Advanced Git & Multi-Repository Workflows
-- **Multi-Repo Groups & Nested Discovery:** Organize repositories into collapsible SQLite-backed groups, discover nested repositories with junction/symlink loop guards, and run error-isolated batch fetch across groups or all repos.
-- **First-Class Git Worktrees:** Create, lock/unlock, prune, remove, switch context in-place, and run 1-click **Sync with Main Worktree**.
+- **Multi-Repo Groups & Discovery:** Organize repositories into collapsible SQLite-backed groups, discover nested repositories with symlink/junction loop protection, and run error-isolated batch fetch across groups or all repos.
+- **First-Class Git Worktrees:** Create, lock/unlock, prune, remove, switch context in place, and run 1-click **Sync with Main Worktree**.
 - **Conflict Resolution & Recovery:** Persistent in-progress operation banner (`Continue` / `Skip` / `Abort`) and built-in 3-way visual conflict resolver.
 - **Power Operations:** Merge with commit preview, Visual Interactive Rebase (`pick` / `reword` / `squash` / `fixup` / `drop` + reorder), Cherry-Pick, Revert, and Reset (`soft` / `mixed` / `hard` / `keep`) with affected-file preview.
-- **Layered Stash & Independent Patch Shelf:** Inspect Staged/Unstaged/Untracked stash layers or store independent patch shelves without touching `refs/stash`.
+- **Layered Stash & Patch Shelf:** Inspect Staged/Unstaged/Untracked stash layers or keep independent patch shelves without touching `refs/stash`.
 - **Repository Administration:** Manage Remotes (separate fetch/push URLs), Git LFS (`pull` / `fetch` / `prune`), and Git Submodules (`status` / `init` / `update` / `sync`).
 
 ### GitHub Integration
-- **Authentication & Accounts:** OAuth Device Flow and Personal Access Token (PAT) sign-in stored securely in the OS Keyring (Windows Credential Manager, macOS Keychain, Linux Secret Service), supporting multiple accounts and GitHub Enterprise Server (GHES).
-- **Repositories, Forks & PRs:** Clone from GitHub, 1-click Publish, Fork sync, Pull Request browsing/filtering/creation (with `.github/PULL_REQUEST_TEMPLATE.md` auto-loading), 1-click local PR checkout (including fork PRs), and live GitHub Actions CI status badges.
+- **Flexible Authentication:** Sign in effortlessly with **Quick Sign-In** (auto-imports from `gh` CLI or Git Credential Manager), **Personal Access Token (PAT)**, or **OAuth Device Flow** — securely persisted in your OS Keyring (Windows Credential Manager, macOS Keychain, Linux Secret Service). Supports multiple accounts and GitHub Enterprise Server (GHES).
+- **Pull Requests & Repositories:** Browse, filter, create (with `.github/PULL_REQUEST_TEMPLATE.md` auto-loading), and 1-click checkout Pull Requests (including fork PRs), clone from GitHub, publish local repos, sync forks, and monitor live GitHub Actions CI checks.
 
 ### Security & Integrity
-- **Zero `unsafe` Code:** Enforced workspace-wide via `unsafe_code = "forbid"`.
-- **Secret Redaction:** Automatic redaction of credentials, tokens (`ghp_`, `github_pat_`, `Bearer`, `Basic`), and URL query secrets across logs, error messages, and remote displays.
-- **Verified Updates:** Built-in GitHub Releases update checker with pure-Rust FIPS 180-4 SHA-256 verification.
+- **Workspace-Wide Memory Safety:** `unsafe_code = "forbid"` across both `gitrust-core` and `gitrust-app`.
+- **Automatic Secret Redaction:** Redacts credentials, tokens (`ghp_`, `github_pat_`, `Bearer`, `Basic`), and URL query secrets across logs, error surfaces, and remote URLs.
+- **SHA-256 Verified Updates:** Built-in GitHub Releases update checker with pure-Rust FIPS 180-4 SHA-256 verification.
+
+---
+
+## Keyboard Shortcuts
+
+GitRust uses platform-native modifiers (`Ctrl` on Windows/Linux, `Cmd` on macOS):
+
+| Shortcut | Action |
+| --- | --- |
+| `Ctrl+Shift+P` | Open Command Palette |
+| `Ctrl+O` | Quick Repository Switcher |
+| `Ctrl+T` | Switch or Filter Branch |
+| `Ctrl+K` | Focus Working Changes & Commit Composer |
+| `Ctrl+L` | Focus Commit History Log |
+| `Ctrl+Enter` | Commit Staged Changes |
+| `Ctrl+Shift+Enter` | Commit & Push |
+| `Ctrl+Shift+K` | Open Push Dialog |
+| `Ctrl+B` | Detach / Attach Branches Column in Log |
+| `Ctrl+\` | Toggle Left Sidebar |
+| `Ctrl+1` .. `Ctrl+5` | Switch Sidebar Tabs (Repos, Changes, Worktrees, Stash/Shelf, PRs) |
+| `Alt+Shift+H` | Toggle WCAG AAA High-Contrast Mode |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom In / Zoom Out / Reset UI Scale (100%) |
+| `Tab` / `Shift+Tab` | Cycle Focus Between Cockpit Regions |
+| `F2` | Rename Selected Branch or Item |
+| `Esc` | Dismiss Overlay or Dialog |
 
 ---
 
@@ -52,12 +137,19 @@
 ```text
 gitrust/
 ├── crates/
-│   ├── gitrust-core/     # Headless pure-Rust Git engine, async runtime, SQLite registry,
-│   │                     # diff/highlight/analysis, GitHub API, security, updater & tests
-│   └── gitrust-app/      # GPUI desktop cockpit shell, themes, a11y, views & dialogs
-├── packaging/            # Cross-platform packaging scripts (Windows, macOS, Linux)
-└── .github/workflows/    # CI matrix and tagged cross-platform release workflows
+│   ├── gitrust-core/        # Headless pure-Rust Git engine, async worker, SQLite registry,
+│   │                        # diff/highlight/analysis, GitHub API & auth, security, updater
+│   └── gitrust-app/         # GPUI desktop cockpit shell, themes, a11y, keymaps, views & dialogs
+├── docs/
+│   └── screenshots/         # Application UI screenshots used in documentation
+├── packaging/               # Packaging scripts (Windows MSI/NSIS/ZIP, plus macOS/Linux scripts)
+└── .github/workflows/       # Windows x64 CI checks and tagged GitHub Release pipeline
 ```
+
+| Crate | Responsibility |
+| --- | --- |
+| [`crates/gitrust-core`](crates/gitrust-core) | Pure-Rust Git CLI/engine abstraction, non-locking status & history loaders, diff parser, `syntect` highlighter, SQLite repository registry, GitHub REST/Auth client, secret redaction, and offline test suites. |
+| [`crates/gitrust-app`](crates/gitrust-app) | Native GPUI desktop application shell, theme & high-contrast palettes, EN/TR localization, keyboard navigation, diff/graph/explorer/PR/settings views, and modal workflows. |
 
 ---
 
@@ -66,7 +158,7 @@ gitrust/
 ### Prerequisites
 - **Rust** `1.85` or newer (`edition = "2024"`)
 - **Git** installed and available on `PATH`
-- **Linux only** (Wayland + X11 desktop libraries):
+- **Optional (Linux source builds only):** Wayland + X11 desktop libraries:
   ```bash
   sudo apt-get install -y pkg-config libssl-dev libfontconfig1-dev \
     libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
@@ -76,6 +168,10 @@ gitrust/
 ### Build & Run
 
 ```bash
+# Clone the repository
+git clone https://github.com/TheRaven815/gitrust.git
+cd gitrust
+
 # Run the desktop application
 cargo run -p gitrust-app
 
@@ -91,12 +187,12 @@ cargo run -p gitrust-app --no-default-features
 
 ---
 
-## Testing & Quality Checks
+## Testing & Quality Gates
 
 The test suite is fully offline and deterministic (backed by an embedded Git bundle fixture):
 
 ```bash
-# Formatting & strict pedantic lints
+# Code formatting & strict pedantic lints
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
@@ -115,15 +211,11 @@ cargo test --release -p gitrust-core --test perf_budgets -- --nocapture
 
 ## Packaging & Releases
 
-Cross-platform packaging scripts are provided in [`packaging/`](packaging/):
+CI and official GitHub Releases target **Windows x64** (`x86_64-pc-windows-msvc`):
 
-| Platform | Script | Artifacts |
-| --- | --- | --- |
-| Windows (x64 / ARM64) | `packaging/package-windows.ps1` | `.zip`, WiX `.msi`, NSIS `.exe` + `.sha256` |
-| macOS (ARM64 / x64) | `packaging/package-macos.sh` | Signed/notarized `.app` & `.dmg` + `.sha256` |
-| Linux (x64) | `packaging/package-linux.sh` | `.tar.gz`, `.deb`, `.AppImage` + `.sha256` |
-
-Pushing a version tag (`v*`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build artifacts for all platforms, generate a unified `SHA256SUMS.txt`, and publish a GitHub Release.
+- **Continuous Integration** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)): Runs `rustfmt`, `clippy -D warnings`, headless checks, the full offline workspace test suite, and release build verification on `windows-latest`.
+- **Automated Releases** ([`.github/workflows/release.yml`](.github/workflows/release.yml)): Pushing a version tag (`v*`) builds Windows x64 `.zip`, WiX `.msi`, and NSIS `.exe` installers via [`packaging/package-windows.ps1`](packaging/package-windows.ps1), generates a unified `SHA256SUMS.txt`, and publishes a GitHub Release.
+- Additional source packaging scripts for macOS (`packaging/package-macos.sh`) and Linux (`packaging/package-linux.sh`) are also available in [`packaging/`](packaging/).
 
 ---
 

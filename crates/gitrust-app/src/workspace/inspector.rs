@@ -12,6 +12,8 @@ use gpui::{
 use gitrust_core::active_locale;
 
 #[cfg(feature = "gui")]
+use crate::components::overlays::{CommandId, ContextMenuItem};
+#[cfg(feature = "gui")]
 use crate::components::status_bar::NoticeLevel;
 #[cfg(feature = "gui")]
 use crate::components::ui_icons::{UiIcon, render_ui_icon};
@@ -64,22 +66,51 @@ impl CockpitWorkspace {
             )
             .child(
                 div()
-                    .id("inspector-dock-toggle")
-                    .px(px(5.0))
-                    .py(px(1.5))
-                    .rounded(px(4.0))
-                    .bg(palette.card.gpui())
-                    .border_1()
-                    .border_color(palette.border.gpui())
-                    .hover(|s| s.bg(palette.hover.gpui()))
-                    .text_size(px(11.0))
-                    .text_color(palette.muted.gpui())
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| this.toggle_inspector_dock(cx)),
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .id("inspector-dock-toggle")
+                            .px(px(5.0))
+                            .py(px(1.5))
+                            .rounded(px(4.0))
+                            .bg(palette.card.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .text_size(px(11.0))
+                            .text_color(palette.muted.gpui())
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.toggle_inspector_dock(cx)),
+                            )
+                            .child(dock_toggle_label),
                     )
-                    .child(dock_toggle_label),
+                    .child(
+                        div()
+                            .id("inspector-hide-btn")
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded(px(4.0))
+                            .bg(palette.card.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.layout.inspector_dock = InspectorDock::Hidden;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(render_ui_icon(UiIcon::Close, 10.0, palette.muted.gpui())),
+                    ),
             );
 
         let body = if self.selected_commit_indices.len() >= 2 {
@@ -243,7 +274,7 @@ impl CockpitWorkspace {
                 );
             }
 
-            let mut files_col = div().flex().flex_col().gap(px(1.5)).w_full();
+            let mut files_col = div().flex().flex_col().gap(px(2.0)).w_full();
             for (idx, file) in commit.changed_files.iter().enumerate() {
                 let icon = icon_for_path(&file.path);
                 let icon_color = ColorToken::rgb(icon.hex_for_theme(is_dark)).gpui();
@@ -255,6 +286,8 @@ impl CockpitWorkspace {
                     FileChangeStatus::Untracked => palette.warning.gpui(),
                     FileChangeStatus::Modified | FileChangeStatus::Renamed => palette.remote.gpui(),
                 };
+                let is_active_file = self.center_tab == CenterTab::CommitDiff
+                    && idx == self.selected_commit_file_idx;
                 let file_path = file.path.clone();
                 let (parent_dir, file_name) = match file.path.rsplit_once('/') {
                     Some((dir, name)) => (Some(dir.to_string()), name.to_string()),
@@ -266,14 +299,24 @@ impl CockpitWorkspace {
                         .id(("inspector-file", idx))
                         .w_full()
                         .min_w_0()
-                        .px(px(5.0))
-                        .py(px(2.5))
+                        .px(px(6.0))
+                        .py(px(4.0))
                         .rounded(px(4.0))
+                        .bg(if is_active_file {
+                            palette.select_soft.gpui()
+                        } else {
+                            gpui::rgba(0x00_00_00_00)
+                        })
+                        .border_1()
+                        .border_color(if is_active_file {
+                            palette.active_border.gpui()
+                        } else {
+                            gpui::rgba(0x00_00_00_00)
+                        })
                         .hover(|s| s.bg(palette.hover.gpui()))
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(5.0))
+                        .flex_col()
+                        .gap(px(1.5))
                         .overflow_hidden()
                         .cursor_pointer()
                         .on_hover(move |hovered, _, cx| {
@@ -289,29 +332,12 @@ impl CockpitWorkspace {
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
-                                .min_w_0()
-                                .flex_1()
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .w(px(20.0))
-                                        .h(px(15.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(3.0))
-                                        .bg(palette.card.gpui())
-                                        .border_1()
-                                        .border_color(palette.border.gpui())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(10.0))
-                                        .font_family("JetBrains Mono")
-                                        .text_color(icon_color)
-                                        .child(icon.badge),
-                                )
+                                .justify_between()
+                                .gap(px(6.0))
                                 .child(
                                     div()
                                         .flex()
@@ -322,53 +348,84 @@ impl CockpitWorkspace {
                                         .overflow_hidden()
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .text_color(palette.text.gpui())
+                                                .w(px(20.0))
+                                                .h(px(15.0))
                                                 .flex_shrink_0()
-                                                .child(file_name),
+                                                .rounded(px(3.0))
+                                                .bg(palette.card.gpui())
+                                                .border_1()
+                                                .border_color(palette.border.gpui())
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.0))
+                                                .font_family("JetBrains Mono")
+                                                .text_color(icon_color)
+                                                .child(icon.badge),
                                         )
-                                        .when_some(parent_dir, |el, dir| {
-                                            el.child(
-                                                div()
-                                                    .min_w_0()
-                                                    .flex_1()
-                                                    .overflow_hidden()
-                                                    .truncate()
-                                                    .text_xs()
-                                                    .text_color(palette.subtle.gpui())
-                                                    .child(dir),
-                                            )
-                                        }),
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_weight(if is_active_file {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::NORMAL
+                                                })
+                                                .text_color(palette.text.gpui())
+                                                .child(file_name),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .flex_shrink_0()
+                                        .text_size(px(11.0))
+                                        .font_family("JetBrains Mono")
+                                        .child(
+                                            div()
+                                                .text_color(palette.success.gpui())
+                                                .child(format!("+{}", file.additions)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_color(palette.danger.gpui())
+                                                .child(format!("-{}", file.deletions)),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(14.0))
+                                                .flex()
+                                                .justify_center()
+                                                .text_color(status_color)
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .child(file.status.badge()),
+                                        ),
                                 ),
                         )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .flex_shrink_0()
-                                .text_xs()
-                                .font_family("JetBrains Mono")
-                                .child(
-                                    div()
-                                        .text_color(palette.success.gpui())
-                                        .child(format!("+{}", file.additions)),
-                                )
-                                .child(
-                                    div()
-                                        .text_color(palette.danger.gpui())
-                                        .child(format!("-{}", file.deletions)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(14.0))
-                                        .flex()
-                                        .justify_center()
-                                        .text_color(status_color)
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .child(file.status.badge()),
-                                ),
-                        ),
+                        .when_some(parent_dir, |el, dir| {
+                            el.child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .pl(px(25.0))
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(10.5))
+                                            .text_color(palette.subtle.gpui())
+                                            .child(dir),
+                                    ),
+                            )
+                        }),
                 );
             }
 
@@ -378,18 +435,22 @@ impl CockpitWorkspace {
                 commit.parents.join("  ")
             };
 
+            let is_tr = active_locale() == gitrust_core::Locale::Tr;
+            let sha_actions = commit.sha.clone();
+
             div()
                 .id("inspector-scroll-body")
                 .flex_1()
                 .min_h_0()
-                .p(px(8.0))
+                .p(px(10.0))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
+                .gap(px(8.0))
                 .overflow_y_scroll()
                 // Commit subject
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_xs()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(palette.text.gpui())
@@ -398,6 +459,7 @@ impl CockpitWorkspace {
                 // Author · relative time + copyable SHA on one compact row
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -485,9 +547,10 @@ impl CockpitWorkspace {
                 // Parents & Refs
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .flex_col()
-                        .gap(px(2.5))
+                        .gap(px(3.0))
                         .child(
                             div()
                                 .flex()
@@ -522,128 +585,67 @@ impl CockpitWorkspace {
                             )
                         }),
                 )
-                // Quick action buttons
+                // Clean single-row action bar (primary actions + structured Actions dropdown)
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
-                        .flex_wrap()
-                        .gap(px(4.0))
-                        .child(Self::inspector_action_btn("insp-act-diff", strings.action_open_diff, CenterTab::CommitDiff, cx))
+                        .items_center()
+                        .gap(px(5.0))
                         .child(
                             div()
-                                .id("insp-act-push-upto")
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(palette.card.gpui())
+                                .id("insp-act-diff")
+                                .flex_1()
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(if self.center_tab == CenterTab::CommitDiff {
+                                    palette.select_soft.gpui()
+                                } else {
+                                    palette.card.gpui()
+                                })
                                 .border_1()
-                                .border_color(palette.border.gpui())
+                                .border_color(if self.center_tab == CenterTab::CommitDiff {
+                                    palette.active_border.gpui()
+                                } else {
+                                    palette.border.gpui()
+                                })
                                 .hover(|s| s.bg(palette.hover.gpui()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
                                 .text_size(px(11.0))
-                                .text_color(palette.primary.gpui())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(palette.text.gpui())
                                 .cursor_pointer()
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    {
-                                        let sha_push = commit.sha.clone();
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.execute_command(
-                                                crate::components::overlays::CommandId::OpenSmartPushDialog(Some(sha_push.clone())),
-                                                window,
-                                                cx,
-                                            );
-                                        })
-                                    },
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.center_tab = CenterTab::CommitDiff;
+                                        if this.active_commit_diff.is_none() {
+                                            this.reload_active_diff(true, cx);
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    }),
                                 )
-                                .child(if active_locale() == gitrust_core::Locale::Tr {
-                                    "Buraya Push"
-                                } else {
-                                    "Push up to here"
-                                }),
+                                .child(strings.action_open_diff),
                         )
-                        .child(Self::action_chip(
-                            "insp-act-cp",
-                            strings.action_cherry_pick,
-                            false,
-                            false,
-                            {
-                                let sha_cp = commit.sha.clone();
-                                cx.listener(move |this, _, window, cx| {
-                                    this.execute_command(
-                                        crate::components::overlays::CommandId::OpenCherryPickDialog(
-                                            vec![sha_cp.clone()],
-                                        ),
-                                        window,
-                                        cx,
-                                    );
-                                })
-                            },
-                        ))
-                        .child(Self::action_chip(
-                            "insp-act-rev",
-                            strings.action_revert,
-                            false,
-                            false,
-                            {
-                                let sha_rev = commit.sha.clone();
-                                cx.listener(move |this, _, window, cx| {
-                                    this.execute_command(
-                                        crate::components::overlays::CommandId::OpenRevertDialog(
-                                            vec![sha_rev.clone()],
-                                        ),
-                                        window,
-                                        cx,
-                                    );
-                                })
-                            },
-                        ))
-                        .child(Self::action_chip(
-                            "insp-act-rebase",
-                            "Rebase -i",
-                            false,
-                            false,
-                            {
-                                let sha_rb = commit.sha.clone();
-                                cx.listener(move |this, _, window, cx| {
-                                    this.execute_command(
-                                        crate::components::overlays::CommandId::OpenInteractiveRebaseDialog(
-                                            sha_rb.clone(),
-                                        ),
-                                        window,
-                                        cx,
-                                    );
-                                })
-                            },
-                        ))
-                        .child(Self::action_chip(
-                            "insp-act-reset",
-                            "Reset...",
-                            false,
-                            true,
-                            {
-                                let sha_rs = commit.sha.clone();
-                                cx.listener(move |this, _, window, cx| {
-                                    this.execute_command(
-                                        crate::components::overlays::CommandId::OpenResetDialog(
-                                            sha_rs.clone(),
-                                        ),
-                                        window,
-                                        cx,
-                                    );
-                                })
-                            },
-                        ))
                         .when(self.active_github_remote.is_some(), |el| {
                             el.child(
                                 div()
                                     .id("insp-act-github")
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
                                     .bg(palette.card.gpui())
                                     .border_1()
                                     .border_color(palette.border.gpui())
                                     .hover(|s| s.bg(palette.hover.gpui()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(4.0))
                                     .text_size(px(11.0))
                                     .text_color(palette.primary.gpui())
                                     .cursor_pointer()
@@ -651,15 +653,12 @@ impl CockpitWorkspace {
                                         MouseButton::Left,
                                         cx.listener(|this, _, window, cx| {
                                             this.execute_command(
-                                                crate::components::overlays::CommandId::ViewCommitOnGitHub,
+                                                CommandId::ViewCommitOnGitHub,
                                                 window,
                                                 cx,
                                             );
                                         }),
                                     )
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(3.0))
                                     .child("GitHub")
                                     .child(render_ui_icon(
                                         UiIcon::ExternalLink,
@@ -667,17 +666,120 @@ impl CockpitWorkspace {
                                         palette.primary.gpui(),
                                     )),
                             )
-                        }),
+                        })
+                        .child(
+                            div()
+                                .id("insp-act-more-menu")
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(palette.card.gpui())
+                                .border_1()
+                                .border_color(palette.border.gpui())
+                                .hover(|s| s.bg(palette.hover.gpui()))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(4.0))
+                                .text_size(px(11.0))
+                                .text_color(palette.text.gpui())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                        let sha = sha_actions.clone();
+                                        let items = vec![
+                                            ContextMenuItem::Header(if is_tr {
+                                                "COMMIT İŞLEMLERİ".to_string()
+                                            } else {
+                                                "COMMIT ACTIONS".to_string()
+                                            }),
+                                            ContextMenuItem::Action {
+                                                id: CommandId::OpenSmartPushDialog(Some(
+                                                    sha.clone(),
+                                                )),
+                                                label: if is_tr {
+                                                    "Bu Commit'e Kadar Push...".to_string()
+                                                } else {
+                                                    "Push Up to Here...".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: false,
+                                            },
+                                            ContextMenuItem::Action {
+                                                id: CommandId::OpenCherryPickDialog(vec![
+                                                    sha.clone(),
+                                                ]),
+                                                label: if is_tr {
+                                                    "Cherry-pick Uygula...".to_string()
+                                                } else {
+                                                    "Cherry-pick Commit...".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: false,
+                                            },
+                                            ContextMenuItem::Action {
+                                                id: CommandId::OpenRevertDialog(vec![sha.clone()]),
+                                                label: if is_tr {
+                                                    "Geri Al (Revert)...".to_string()
+                                                } else {
+                                                    "Revert Commit...".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: false,
+                                            },
+                                            ContextMenuItem::Separator,
+                                            ContextMenuItem::Header(if is_tr {
+                                                "GEÇMİŞİ DÜZENLE".to_string()
+                                            } else {
+                                                "REWRITE HISTORY".to_string()
+                                            }),
+                                            ContextMenuItem::Action {
+                                                id: CommandId::OpenInteractiveRebaseDialog(
+                                                    sha.clone(),
+                                                ),
+                                                label: if is_tr {
+                                                    "Etkileşimli Rebase (Rebase -i)...".to_string()
+                                                } else {
+                                                    "Interactive Rebase (Rebase -i)...".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: false,
+                                            },
+                                            ContextMenuItem::Action {
+                                                id: CommandId::OpenResetDialog(sha),
+                                                label: if is_tr {
+                                                    "Bu Commit'e Sıfırla (Reset)...".to_string()
+                                                } else {
+                                                    "Reset Branch to Here...".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: true,
+                                            },
+                                        ];
+                                        let x: f32 = ev.position.x.into();
+                                        let y: f32 = ev.position.y.into();
+                                        this.open_context_menu(x, y + 14.0, items, cx);
+                                    }),
+                                )
+                                .child(if is_tr { "İşlemler" } else { "Actions" })
+                                .child(render_ui_icon(
+                                    UiIcon::ChevronDown,
+                                    10.0,
+                                    palette.muted.gpui(),
+                                )),
+                        ),
                 )
                 // Changed files header + list
                 .child(
                     div()
-                        .pt(px(5.0))
+                        .flex_shrink_0()
+                        .pt(px(6.0))
                         .border_t_1()
                         .border_color(palette.border.gpui())
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
+                        .gap(px(5.0))
                         .child(
                             div()
                                 .flex()
@@ -692,8 +794,8 @@ impl CockpitWorkspace {
                                 )
                                 .child(
                                     div()
-                                        .px(px(5.0))
-                                        .py(px(0.5))
+                                        .px(px(6.0))
+                                        .py(px(1.0))
                                         .rounded(px(999.0))
                                         .bg(palette.card.gpui())
                                         .text_color(palette.muted.gpui())
@@ -747,37 +849,5 @@ impl CockpitWorkspace {
         }
 
         panel
-    }
-
-    fn inspector_action_btn(
-        id: &'static str,
-        label: &'static str,
-        target_tab: CenterTab,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let palette = active_palette();
-        div()
-            .id(id)
-            .px(px(6.0))
-            .py(px(2.0))
-            .rounded(px(4.0))
-            .bg(palette.card.gpui())
-            .border_1()
-            .border_color(palette.border.gpui())
-            .hover(|s| s.bg(palette.hover.gpui()))
-            .text_size(px(11.0))
-            .text_color(palette.text.gpui())
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.center_tab = target_tab;
-                    this.status_bar.update(cx, |bar, cx| {
-                        bar.push_notice(NoticeLevel::Info, label, cx);
-                    });
-                    cx.notify();
-                }),
-            )
-            .child(label)
     }
 }

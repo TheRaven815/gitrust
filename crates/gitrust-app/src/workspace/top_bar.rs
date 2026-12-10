@@ -482,10 +482,10 @@ impl CockpitWorkspace {
                         MouseButton::Left,
                         cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                             let x: f32 = ev.position.x.into();
-                            let y: f32 = ev.position.y.into();
+                            let is_tr = locale == gitrust_core::Locale::Tr;
                             this.open_context_menu(
-                                (x - 190.0).max(16.0),
-                                y + 12.0,
+                                (x - 270.0).max(12.0),
+                                36.0,
                                 vec![
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenCommandPalette,
@@ -494,9 +494,14 @@ impl CockpitWorkspace {
                                         danger: false,
                                     },
                                     ContextMenuItem::Separator,
+                                    ContextMenuItem::Header(if is_tr {
+                                        "GİT İŞLEMLERİ".to_string()
+                                    } else {
+                                        "GIT ACTIONS".to_string()
+                                    }),
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenMergeDialog(None),
-                                        label: if locale == gitrust_core::Locale::Tr {
+                                        label: if is_tr {
                                             "Branch Birleştir (Merge)...".to_string()
                                         } else {
                                             "Merge Branch...".to_string()
@@ -509,7 +514,7 @@ impl CockpitWorkspace {
                                             left: "HEAD~1".to_string(),
                                             right: "HEAD".to_string(),
                                         },
-                                        label: if locale == gitrust_core::Locale::Tr {
+                                        label: if is_tr {
                                             "Revizyon Karşılaştır (Compare)".to_string()
                                         } else {
                                             "Compare Revisions".to_string()
@@ -519,7 +524,7 @@ impl CockpitWorkspace {
                                     },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenSaveStashDialog,
-                                        label: if locale == gitrust_core::Locale::Tr {
+                                        label: if is_tr {
                                             "Stash Kaydet...".to_string()
                                         } else {
                                             "Save Stash...".to_string()
@@ -529,7 +534,7 @@ impl CockpitWorkspace {
                                     },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenShelveFilesDialog,
-                                        label: if locale == gitrust_core::Locale::Tr {
+                                        label: if is_tr {
                                             "Patch Shelf'e Rafa Kaldır...".to_string()
                                         } else {
                                             "Shelve Selected Files...".to_string()
@@ -539,8 +544,8 @@ impl CockpitWorkspace {
                                     },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenRepoManageTab,
-                                        label: if locale == gitrust_core::Locale::Tr {
-                                            "Uzak Sunucular, Git LFS ve Submodule".to_string()
+                                        label: if is_tr {
+                                            "Uzak Sunucular, LFS ve Submodule".to_string()
                                         } else {
                                             "Remotes, Git LFS & Submodules".to_string()
                                         },
@@ -548,22 +553,60 @@ impl CockpitWorkspace {
                                         danger: false,
                                     },
                                     ContextMenuItem::Separator,
+                                    ContextMenuItem::Header(if is_tr {
+                                        "GÖRÜNÜM".to_string()
+                                    } else {
+                                        "VIEW".to_string()
+                                    }),
                                     ContextMenuItem::Action {
                                         id: CommandId::ToggleSidebar,
-                                        label: strings.toggle_sidebar_hint.to_string(),
+                                        label: if is_tr {
+                                            "Sol Kenar Çubuğunu Aç/Kapat".to_string()
+                                        } else {
+                                            "Toggle Left Sidebar".to_string()
+                                        },
                                         shortcut: Some("Ctrl+\\".to_string()),
                                         danger: false,
                                     },
                                     ContextMenuItem::Action {
                                         id: CommandId::ToggleDetachedBranches,
-                                        label: strings.detach_branches_hint.to_string(),
+                                        label: if is_tr {
+                                            "Ayrı Branch Sütunu Aç/Kapat".to_string()
+                                        } else {
+                                            "Toggle Detached Branches Column".to_string()
+                                        },
                                         shortcut: Some("Ctrl+B".to_string()),
                                         danger: false,
                                     },
+                                    ContextMenuItem::Action {
+                                        id: CommandId::CycleTheme,
+                                        label: if is_tr {
+                                            "Tema Değiştir".to_string()
+                                        } else {
+                                            "Cycle Theme".to_string()
+                                        },
+                                        shortcut: None,
+                                        danger: false,
+                                    },
+                                    ContextMenuItem::Action {
+                                        id: CommandId::ToggleLocale,
+                                        label: if is_tr {
+                                            "Dil Değiştir (TR / EN)".to_string()
+                                        } else {
+                                            "Switch Language (EN / TR)".to_string()
+                                        },
+                                        shortcut: None,
+                                        danger: false,
+                                    },
                                     ContextMenuItem::Separator,
+                                    ContextMenuItem::Header(if is_tr {
+                                        "DEPO".to_string()
+                                    } else {
+                                        "REPOSITORY".to_string()
+                                    }),
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenAddRepoDialog,
-                                        label: if locale == gitrust_core::Locale::Tr {
+                                        label: if is_tr {
                                             "Yerel Depo Ekle...".to_string()
                                         } else {
                                             "Add Local Repository...".to_string()
@@ -573,7 +616,7 @@ impl CockpitWorkspace {
                                     },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenCloneRepoDialog,
-                                        label: if locale == gitrust_core::Locale::Tr {
+                                        label: if is_tr {
                                             "URL'den Klonla...".to_string()
                                         } else {
                                             "Clone from URL...".to_string()
@@ -583,7 +626,7 @@ impl CockpitWorkspace {
                                     },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenInitRepoDialog,
-                                        label: if locale == gitrust_core::Locale::Tr {
+                                        label: if is_tr {
                                             "Yeni Depo Başlat (git init)...".to_string()
                                         } else {
                                             "Initialize New Repo (git init)...".to_string()
@@ -591,61 +634,9 @@ impl CockpitWorkspace {
                                         shortcut: None,
                                         danger: false,
                                     },
-                                    ContextMenuItem::Separator,
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenGitHubAuthDialog,
-                                        label: if locale == gitrust_core::Locale::Tr {
-                                            "GitHub Giriş / Hesaplar...".to_string()
-                                        } else {
-                                            "GitHub Sign In / Accounts...".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: false,
-                                    },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenCloneFromGitHubDialog,
-                                        label: if locale == gitrust_core::Locale::Tr {
-                                            "GitHub'dan Klonla...".to_string()
-                                        } else {
-                                            "Clone from GitHub...".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: false,
-                                    },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenPublishGitHubDialog,
-                                        label: if locale == gitrust_core::Locale::Tr {
-                                            "GitHub'a Yayınla...".to_string()
-                                        } else {
-                                            "Publish to GitHub...".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: false,
-                                    },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenCreatePrDialog,
-                                        label: if locale == gitrust_core::Locale::Tr {
-                                            "Pull Request Oluştur...".to_string()
-                                        } else {
-                                            "Create Pull Request...".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: false,
-                                    },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::ViewRepoOnGitHub,
-                                        label: if locale == gitrust_core::Locale::Tr {
-                                            "GitHub'da Görüntüle ↗".to_string()
-                                        } else {
-                                            "View on GitHub ↗".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: false,
-                                    },
-                                    ContextMenuItem::Separator,
                                     ContextMenuItem::Action {
                                         id: CommandId::RevealRepoInExplorer,
-                                        label: if locale == gitrust_core::Locale::Tr {
+                                        label: if is_tr {
                                             "Dosya Gezgininde Göster".to_string()
                                         } else {
                                             "Reveal in File Manager".to_string()
@@ -655,7 +646,7 @@ impl CockpitWorkspace {
                                     },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenRepoInTerminal,
-                                        label: if locale == gitrust_core::Locale::Tr {
+                                        label: if is_tr {
                                             "Terminalde Aç".to_string()
                                         } else {
                                             "Open in Terminal".to_string()
@@ -665,7 +656,7 @@ impl CockpitWorkspace {
                                     },
                                     ContextMenuItem::Action {
                                         id: CommandId::OpenRepoInEditor,
-                                        label: if locale == gitrust_core::Locale::Tr {
+                                        label: if is_tr {
                                             "Harici Editörde Aç".to_string()
                                         } else {
                                             "Open in External Editor".to_string()
@@ -675,7 +666,7 @@ impl CockpitWorkspace {
                                     },
                                     ContextMenuItem::Action {
                                         id: CommandId::CopyRepoPath,
-                                        label: if locale == gitrust_core::Locale::Tr {
+                                        label: if is_tr {
                                             "Depo Yolunu Kopyala".to_string()
                                         } else {
                                             "Copy Repository Path".to_string()
@@ -684,22 +675,61 @@ impl CockpitWorkspace {
                                         danger: false,
                                     },
                                     ContextMenuItem::Separator,
+                                    ContextMenuItem::Header("GITHUB".to_string()),
                                     ContextMenuItem::Action {
-                                        id: CommandId::CycleTheme,
-                                        label: strings.settings_theme.to_string(),
+                                        id: CommandId::OpenGitHubAuthDialog,
+                                        label: if is_tr {
+                                            "GitHub Giriş / Hesaplar...".to_string()
+                                        } else {
+                                            "GitHub Sign In / Accounts...".to_string()
+                                        },
                                         shortcut: None,
                                         danger: false,
                                     },
                                     ContextMenuItem::Action {
-                                        id: CommandId::ToggleLocale,
-                                        label: strings.settings_language.to_string(),
+                                        id: CommandId::OpenCloneFromGitHubDialog,
+                                        label: if is_tr {
+                                            "GitHub'dan Klonla...".to_string()
+                                        } else {
+                                            "Clone from GitHub...".to_string()
+                                        },
+                                        shortcut: None,
+                                        danger: false,
+                                    },
+                                    ContextMenuItem::Action {
+                                        id: CommandId::OpenPublishGitHubDialog,
+                                        label: if is_tr {
+                                            "GitHub'a Yayınla...".to_string()
+                                        } else {
+                                            "Publish to GitHub...".to_string()
+                                        },
+                                        shortcut: None,
+                                        danger: false,
+                                    },
+                                    ContextMenuItem::Action {
+                                        id: CommandId::OpenCreatePrDialog,
+                                        label: if is_tr {
+                                            "Pull Request Oluştur...".to_string()
+                                        } else {
+                                            "Create Pull Request...".to_string()
+                                        },
+                                        shortcut: None,
+                                        danger: false,
+                                    },
+                                    ContextMenuItem::Action {
+                                        id: CommandId::ViewRepoOnGitHub,
+                                        label: if is_tr {
+                                            "GitHub'da Görüntüle ↗".to_string()
+                                        } else {
+                                            "View on GitHub ↗".to_string()
+                                        },
                                         shortcut: None,
                                         danger: false,
                                     },
                                     ContextMenuItem::Separator,
                                     ContextMenuItem::Action {
                                         id: CommandId::DiscardChangesConfirm,
-                                        label: if locale == gitrust_core::Locale::Tr {
+                                        label: if is_tr {
                                             "Değişiklikleri Geri Al...".to_string()
                                         } else {
                                             "Discard Local Changes...".to_string()

@@ -117,6 +117,7 @@ pub fn list_branches_and_tags(repo_root: &Path) -> CoreResult<RefsSnapshot> {
     let mut snapshot = RefsSnapshot::default();
 
     let branch_out = GitCommand::in_repo(&dirs.worktree_root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args([
             "for-each-ref",
             "--sort=-committerdate",

@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -13,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
+use crate::git_env::resolve_git_executable;
+use crate::platform::configure_background_command;
 
 /// Default GitHub.com hostname.
 pub const DEFAULT_GITHUB_HOST: &str = "github.com";
@@ -34,6 +37,7 @@ pub const DEFAULT_GITHUB_OAUTH_CLIENT_ID: &str = "Ov23liGitRustDesktop";
 pub enum GitHubAuthKind {
     OAuthDevice,
     PersonalAccessToken,
+    GitCredentialImport,
 }
 
 /// Non-secret metadata for a connected GitHub.com or GitHub Enterprise Server account.
@@ -236,17 +240,27 @@ pub fn github_web_base(host: &str) -> String {
     }
 }
 
-/// Returns the active OAuth Client ID (honoring `GITRUST_GITHUB_CLIENT_ID` env override).
+/// Returns `true` when `id` is empty or the legacy unconfigured placeholder value.
+pub fn is_placeholder_oauth_client_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_GITHUB_OAUTH_CLIENT_ID)
+}
+
+/// Returns the active OAuth Client ID (honoring `GITRUST_GITHUB_CLIENT_ID` env override), or an
+/// empty string when no real GitHub OAuth App Client ID has been configured yet.
 pub fn resolve_oauth_client_id(override_id: Option<&str>) -> String {
-    if let Some(id) = override_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(id) = override_id
+        .map(str::trim)
+        .filter(|s| !is_placeholder_oauth_client_id(s))
+    {
         return id.to_string();
     }
     if let Ok(env_id) = std::env::var("GITRUST_GITHUB_CLIENT_ID")
-        && !env_id.trim().is_empty()
+        && !is_placeholder_oauth_client_id(&env_id)
     {
         return env_id.trim().to_string();
     }
-    DEFAULT_GITHUB_OAUTH_CLIENT_ID.to_string()
+    String::new()
 }
 
 /// Response from `POST /login/device/code` initiating GitHub OAuth Device Flow.
@@ -329,8 +343,10 @@ pub fn request_device_code(
 ) -> CoreResult<DeviceCodeResponse> {
     let norm_host = normalize_github_host(host)?;
     let cid = client_id.trim();
-    if cid.is_empty() {
-        return Err(CoreError::invalid_input("GitHub OAuth client_id is empty"));
+    if is_placeholder_oauth_client_id(cid) {
+        return Err(CoreError::auth(
+            "OAuth Device Flow requires a registered GitHub OAuth App Client ID (with Device Flow enabled). Use Quick Sign-In (Git / gh CLI) or Personal Access Token (PAT) instead, or enter your own OAuth App Client ID.",
+        ));
     }
     let scope_val = scope.unwrap_or(DEFAULT_OAUTH_SCOPE);
     let url = format!("{}/login/device/code", github_web_base(&norm_host));
@@ -523,6 +539,106 @@ pub fn complete_device_sign_in(
     vault: &dyn TokenVault,
 ) -> CoreResult<GitHubAccount> {
     sign_in_with_token(host, token, label, GitHubAuthKind::OAuthDevice, vault)
+}
+
+/// Parses the `password=<secret>` line from `git credential fill` stdout.
+pub fn parse_git_credential_password(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some(val) = trimmed.strip_prefix("password=") {
+            let secret = val.trim();
+            if !secret.is_empty() {
+                return Some(secret.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn try_gh_cli_token(norm_host: &str) -> Option<String> {
+    let mut cmd = Command::new("gh");
+    cmd.args(["auth", "token", "--hostname", norm_host])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    configure_background_command(&mut cmd);
+    let output = cmd.output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!token.is_empty()).then_some(token)
+}
+
+fn try_git_credential_fill(norm_host: &str, interactive: bool) -> Option<String> {
+    let git_bin = resolve_git_executable(None);
+    let mut cmd = Command::new(&git_bin);
+    cmd.args(["credential", "fill"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env(
+            "GCM_INTERACTIVE",
+            if interactive { "always" } else { "never" },
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    configure_background_command(&mut cmd);
+
+    let mut child = cmd.spawn().ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload = format!("protocol=https\nhost={norm_host}\n\n");
+        let _ = stdin.write_all(payload.as_bytes());
+    }
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_git_credential_password(&stdout)
+}
+
+/// Discovers an existing GitHub token from GitHub CLI (`gh auth token`) or Git Credential Manager
+/// (`git credential fill`). When `allow_interactive` is `true` and no cached credential exists,
+/// Git Credential Manager may launch its native browser OAuth flow.
+pub fn discover_system_github_token(
+    host: &str,
+    allow_interactive: bool,
+) -> CoreResult<(String, &'static str)> {
+    let norm_host = normalize_github_host(host)?;
+
+    if let Some(token) = try_gh_cli_token(&norm_host) {
+        return Ok((token, "GitHub CLI (gh)"));
+    }
+    if let Some(token) = try_git_credential_fill(&norm_host, false) {
+        return Ok((token, "Git Credential Manager"));
+    }
+    if allow_interactive && let Some(token) = try_git_credential_fill(&norm_host, true) {
+        return Ok((token, "Git Credential Manager"));
+    }
+
+    Err(CoreError::auth(format!(
+        "No active GitHub CLI (`gh`) or Git Credential Manager session found for `{norm_host}`. Sign in with a Personal Access Token (PAT) or run `gh auth login`."
+    )))
+}
+
+/// Signs in using an existing GitHub CLI (`gh`) or Git Credential Manager session (optionally
+/// launching Git Credential Manager's browser OAuth flow when `allow_interactive` is `true`),
+/// verifies the token against `/user`, and stores it securely in `vault`.
+pub fn sign_in_with_system_credentials(
+    host: &str,
+    label: Option<&str>,
+    allow_interactive: bool,
+    vault: &dyn TokenVault,
+) -> CoreResult<(GitHubAccount, &'static str)> {
+    let (token, source) = discover_system_github_token(host, allow_interactive)?;
+    let account = sign_in_with_token(
+        host,
+        &token,
+        label,
+        GitHubAuthKind::GitCredentialImport,
+        vault,
+    )?;
+    Ok((account, source))
 }
 
 fn sign_in_with_token(
@@ -903,6 +1019,21 @@ pub fn resolve_primary_github_remote(repo_path: &Path) -> CoreResult<Option<GitH
     Ok(resolve_repo_github_remotes(repo_path)?.into_iter().next())
 }
 
+/// Builds the browser URL for creating a pre-scoped Personal Access Token on GitHub / GHES.
+pub fn github_pat_creation_url(host: &str) -> String {
+    let norm = normalize_github_host(host).unwrap_or_else(|_| DEFAULT_GITHUB_HOST.to_string());
+    format!(
+        "{}/settings/tokens/new?scopes=repo,read:org,read:user,user:email&description=GitRust",
+        github_web_base(&norm)
+    )
+}
+
+/// Builds the browser URL for GitHub Developer Settings (OAuth Apps) on GitHub / GHES.
+pub fn github_oauth_apps_url(host: &str) -> String {
+    let norm = normalize_github_host(host).unwrap_or_else(|_| DEFAULT_GITHUB_HOST.to_string());
+    format!("{}/settings/developers", github_web_base(&norm))
+}
+
 /// Builds the browser URL for a GitHub repository root.
 pub fn github_repo_url(remote: &GitHubRemoteId) -> String {
     format!(
@@ -1045,10 +1176,18 @@ pub(crate) fn map_ureq_error(err: ureq::Error) -> CoreError {
         ureq::Error::Status(code, resp) => {
             let body_text = resp.into_string().unwrap_or_default();
             let detail = extract_github_error_message(&body_text).unwrap_or_else(|| {
-                if body_text.trim().is_empty() {
+                let trimmed = body_text.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if trimmed.is_empty() {
                     format!("HTTP {code}")
+                } else if lower.starts_with("<!doctype html") || lower.starts_with("<html") {
+                    if code == 404 {
+                        "HTTP 404: endpoint or OAuth Client ID not found".to_string()
+                    } else {
+                        format!("HTTP {code}: unexpected HTML error response from host")
+                    }
                 } else {
-                    body_text.chars().take(240).collect()
+                    trimmed.chars().take(240).collect()
                 }
             });
             if code == 401 || code == 403 {
@@ -1254,6 +1393,46 @@ mod tests {
         assert_eq!(vault.get_token(&account.id).expect("read vault"), None);
 
         server.join().expect("join mock server");
+    }
+
+    #[test]
+    fn rejects_placeholder_oauth_client_id_and_parses_git_credential_output() {
+        assert!(is_placeholder_oauth_client_id(""));
+        assert!(is_placeholder_oauth_client_id(
+            DEFAULT_GITHUB_OAUTH_CLIENT_ID
+        ));
+        assert!(!is_placeholder_oauth_client_id("Ov23liRealApp12345"));
+
+        assert_eq!(
+            resolve_oauth_client_id(Some(DEFAULT_GITHUB_OAUTH_CLIENT_ID)),
+            std::env::var("GITRUST_GITHUB_CLIENT_ID")
+                .ok()
+                .filter(|s| !is_placeholder_oauth_client_id(s))
+                .unwrap_or_default()
+        );
+        assert_eq!(
+            resolve_oauth_client_id(Some("Ov23liCustomApp99")),
+            "Ov23liCustomApp99"
+        );
+
+        let err = request_device_code("github.com", DEFAULT_GITHUB_OAUTH_CLIENT_ID, None)
+            .expect_err("placeholder client id must be rejected before HTTP");
+        assert!(err.to_string().contains("OAuth App Client ID"));
+
+        let cred_stdout =
+            "protocol=https\nhost=github.com\nusername=octocat\npassword=gho_secret_token_123\r\n";
+        assert_eq!(
+            parse_git_credential_password(cred_stdout).as_deref(),
+            Some("gho_secret_token_123")
+        );
+        assert_eq!(
+            github_pat_creation_url("github.com"),
+            "https://github.com/settings/tokens/new?scopes=repo,read:org,read:user,user:email&description=GitRust"
+        );
+        assert_eq!(
+            github_oauth_apps_url("git.acme.internal"),
+            "https://git.acme.internal/settings/developers"
+        );
     }
 
     fn read_http_request(stream: &mut std::net::TcpStream) -> String {

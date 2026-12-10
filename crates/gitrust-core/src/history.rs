@@ -155,13 +155,15 @@ pub fn load_commit_history(repo_root: &Path, query: &HistoryQuery) -> CoreResult
     let dirs = resolve_git_dirs(repo_root)?;
     let fetch_count = query.limit.max(1) + 1;
 
-    let mut cmd = GitCommand::in_repo(&dirs.worktree_root).args([
-        "log",
-        "--topo-order",
-        &format!("--max-count={fetch_count}"),
-        &format!("--skip={}", query.skip),
-        "--format=%H%x00%P%x00%an%x00%as%x00%at%x00%D%x00%s%x1e",
-    ]);
+    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "log",
+            "--topo-order",
+            &format!("--max-count={fetch_count}"),
+            &format!("--skip={}", query.skip),
+            "--format=%H%x00%P%x00%an%x00%as%x00%at%x00%D%x00%s%x1e",
+        ]);
 
     if let Some(branch) = &query.branch {
         cmd = cmd.arg(branch);

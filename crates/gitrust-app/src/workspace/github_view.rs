@@ -13,7 +13,7 @@
 #[cfg(feature = "gui")]
 use std::path::PathBuf;
 #[cfg(feature = "gui")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "gui")]
 use gpui::{
@@ -28,11 +28,12 @@ use gitrust_core::{
     OsKeyringVault, PrFilter, PrReviewState, TokenVault, active_locale,
     checkout_pull_request_locally, complete_device_sign_in, ensure_upstream_remote_for_fork,
     filter_pull_requests, github_branch_url, github_commit_url, github_compare_pr_url,
-    github_file_line_url, github_repo_url, load_pull_request_template, open_url_in_browser,
+    github_file_line_url, github_oauth_apps_url, github_pat_creation_url, github_repo_url,
+    is_placeholder_oauth_client_id, load_pull_request_template, open_url_in_browser,
     parse_simple_markdown, poll_device_access_token, publish_local_repo_to_github,
     remove_github_account, request_device_code, resolve_oauth_client_id,
     resolve_primary_github_remote, select_account_for_host, sign_in_with_pat,
-    upsert_github_account,
+    sign_in_with_system_credentials, upsert_github_account,
 };
 
 #[cfg(feature = "gui")]
@@ -211,10 +212,13 @@ impl CockpitWorkspace {
         let locale = active_locale();
         match cmd {
             CommandId::OpenGitHubAuthDialog => {
-                let prefs = self.prefs_store.snapshot();
+                let default_host = self
+                    .active_github_remote
+                    .as_ref()
+                    .map_or_else(|| DEFAULT_GITHUB_HOST.to_string(), |r| r.host.clone());
                 self.dialog_primary_input.update(cx, |f, cx| {
-                    f.set_placeholder("github.com (or GHES host e.g. git.corp.internal)", cx);
-                    f.set_text(DEFAULT_GITHUB_HOST, cx);
+                    f.set_placeholder("github.com (veya GHES: git.corp.internal)", cx);
+                    f.set_text(default_host, cx);
                 });
                 self.dialog_secondary_input.update(cx, |f, cx| {
                     f.set_placeholder(
@@ -234,21 +238,12 @@ impl CockpitWorkspace {
                         cx,
                     );
                 });
-                let default_cid = resolve_oauth_client_id(prefs.github_oauth_client_id.as_deref());
                 self.dialog_tertiary_input.update(cx, |f, cx| {
-                    f.set_placeholder(
-                        if locale == Locale::Tr {
-                            "OAuth Client ID (veya PAT sekmesinde token)"
-                        } else {
-                            "OAuth Client ID (or token in PAT tab)"
-                        },
-                        cx,
-                    );
-                    f.set_text(default_cid, cx);
-                    f.focus(window);
+                    f.set_placeholder("ghp_... / github_pat_...", cx);
+                    f.clear(cx);
                 });
                 self.overlay = Some(ActiveOverlay::GitHubAuthDialog {
-                    tab: GitHubAuthTab::DeviceFlow,
+                    tab: GitHubAuthTab::QuickSignIn,
                     device_flow: None,
                     busy: false,
                     error: None,
@@ -501,6 +496,88 @@ impl CockpitWorkspace {
         });
     }
 
+    pub(crate) fn submit_active_github_auth_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(ActiveOverlay::GitHubAuthDialog { tab, busy, .. }) = self.overlay else {
+            return;
+        };
+        if busy {
+            return;
+        }
+        match tab {
+            GitHubAuthTab::QuickSignIn => self.start_quick_github_login(true, cx),
+            GitHubAuthTab::PersonalAccessToken => self.submit_pat_login(cx),
+            GitHubAuthTab::DeviceFlow => self.start_device_flow_login(cx),
+        }
+    }
+
+    fn start_quick_github_login(&mut self, allow_interactive: bool, cx: &mut Context<Self>) {
+        let host = self.dialog_primary_input.read(cx).text().trim().to_string();
+        let label = self
+            .dialog_secondary_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let host_eff = if host.is_empty() {
+            DEFAULT_GITHUB_HOST.to_string()
+        } else {
+            host
+        };
+
+        self.overlay = Some(ActiveOverlay::GitHubAuthDialog {
+            tab: GitHubAuthTab::QuickSignIn,
+            device_flow: None,
+            busy: true,
+            error: None,
+        });
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    sign_in_with_system_credentials(
+                        &host_eff,
+                        Some(&label),
+                        allow_interactive,
+                        &OsKeyringVault,
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |ws, cx| match res {
+                Ok((account, source)) => {
+                    let login = account.login.clone();
+                    let _ = ws.prefs_store.update(|p| {
+                        upsert_github_account(&mut p.github_accounts, account);
+                    });
+                    ws.github_error = None;
+                    ws.overlay = None;
+                    let msg = if active_locale() == Locale::Tr {
+                        format!("{source} üzerinden @{login} olarak giriş yapıldı ve OS kasaya kaydedildi.")
+                    } else {
+                        format!("Signed in as @{login} via {source} & stored in OS Vault.")
+                    };
+                    ws.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(NoticeLevel::Success, msg, cx);
+                    });
+                    ws.refresh_github_context(cx);
+                    cx.notify();
+                }
+                Err(e) => {
+                    ws.overlay = Some(ActiveOverlay::GitHubAuthDialog {
+                        tab: GitHubAuthTab::QuickSignIn,
+                        device_flow: None,
+                        busy: false,
+                        error: Some(e.user_message_active()),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     #[allow(clippy::too_many_lines)]
     fn start_device_flow_login(&mut self, cx: &mut Context<Self>) {
         let host = self.dialog_primary_input.read(cx).text().trim().to_string();
@@ -522,8 +599,22 @@ impl CockpitWorkspace {
             host
         };
         let cid_eff = resolve_oauth_client_id(Some(&client_id));
+        if is_placeholder_oauth_client_id(&cid_eff) {
+            self.overlay = Some(ActiveOverlay::GitHubAuthDialog {
+                tab: GitHubAuthTab::DeviceFlow,
+                device_flow: None,
+                busy: false,
+                error: Some(if active_locale() == Locale::Tr {
+                    "OAuth Device Flow için geçerli bir GitHub OAuth App Client ID girin (Device Flow etkin olmalı) ya da 'Hızlı Giriş (Git / gh)' / 'Personal Access Token (PAT)' sekmesini kullanın.".to_string()
+                } else {
+                    "Enter a valid GitHub OAuth App Client ID (with Device Flow enabled), or use the 'Quick Sign-In (Git / gh)' or 'Personal Access Token (PAT)' tab.".to_string()
+                }),
+            });
+            cx.notify();
+            return;
+        }
         let _ = self.prefs_store.update(|p| {
-            if !client_id.is_empty() {
+            if !is_placeholder_oauth_client_id(&client_id) {
                 p.github_oauth_client_id = Some(client_id.clone());
             }
         });
@@ -557,6 +648,7 @@ impl CockpitWorkspace {
                         user_code: dc.user_code,
                         verification_uri: dc.verification_uri,
                         interval_secs: dc.interval.max(5),
+                        expires_in: dc.expires_in.clamp(60, 1800),
                         status_message: if active_locale() == Locale::Tr {
                             "Kod panoya kopyalandı — tarayıcıda onay bekleniyor...".to_string()
                         } else {
@@ -584,21 +676,25 @@ impl CockpitWorkspace {
                 }
             });
 
-            // Background OAuth Device Flow polling loop (automatically stops if modal closes).
+            // Background OAuth Device Flow polling loop (automatically stops if modal closes or code expires).
             let Some(mut flow) = poll_state else {
                 return;
             };
-            for _ in 0..60 {
+            let deadline = Instant::now() + Duration::from_secs(flow.expires_in);
+            let mut consecutive_errors: u8 = 0;
+
+            while Instant::now() < deadline {
                 cx.background_executor()
                     .timer(Duration::from_secs(flow.interval_secs.max(5)))
                     .await;
 
-                // Stop polling if user dismissed the dialog.
+                // Stop polling if user dismissed the dialog or switched tabs.
                 let still_open = this
                     .read_with(cx, |ws, _| {
                         matches!(
                             ws.overlay,
                             Some(ActiveOverlay::GitHubAuthDialog {
+                                tab: GitHubAuthTab::DeviceFlow,
                                 device_flow: Some(_),
                                 ..
                             })
@@ -623,6 +719,7 @@ impl CockpitWorkspace {
                         DevicePollOutcome::Pending { interval_secs }
                         | DevicePollOutcome::SlowDown { interval_secs },
                     ) => {
+                        consecutive_errors = 0;
                         flow.interval_secs = interval_secs;
                     }
                     Ok(DevicePollOutcome::Authorized { access_token, .. }) => {
@@ -645,6 +742,7 @@ impl CockpitWorkspace {
                                 let _ = ws.prefs_store.update(|p| {
                                     upsert_github_account(&mut p.github_accounts, account);
                                 });
+                                ws.github_error = None;
                                 ws.overlay = None;
                                 ws.status_bar.update(cx, |bar, cx| {
                                     bar.push_notice(
@@ -686,6 +784,10 @@ impl CockpitWorkspace {
                         break;
                     }
                     Err(e) => {
+                        consecutive_errors = consecutive_errors.saturating_add(1);
+                        if consecutive_errors < 3 {
+                            continue;
+                        }
                         let _ = this.update(cx, |ws, cx| {
                             ws.overlay = Some(ActiveOverlay::GitHubAuthDialog {
                                 tab: GitHubAuthTab::DeviceFlow,
@@ -717,6 +819,22 @@ impl CockpitWorkspace {
             .text()
             .trim()
             .to_string();
+        if token.is_empty() {
+            self.overlay = Some(ActiveOverlay::GitHubAuthDialog {
+                tab: GitHubAuthTab::PersonalAccessToken,
+                device_flow: None,
+                busy: false,
+                error: Some(if active_locale() == Locale::Tr {
+                    "Lütfen GitHub Personal Access Token (ghp_... veya github_pat_...) girin."
+                        .to_string()
+                } else {
+                    "Please enter a GitHub Personal Access Token (ghp_... or github_pat_...)."
+                        .to_string()
+                }),
+            });
+            cx.notify();
+            return;
+        }
         let host_eff = if host.is_empty() {
             DEFAULT_GITHUB_HOST.to_string()
         } else {
@@ -747,6 +865,7 @@ impl CockpitWorkspace {
                     });
                     ws.dialog_tertiary_input
                         .update(cx, crate::text_field::TextField::clear);
+                    ws.github_error = None;
                     ws.overlay = None;
                     ws.status_bar.update(cx, |bar, cx| {
                         bar.push_notice(
@@ -2039,35 +2158,193 @@ impl CockpitWorkspace {
                 .when(!selected_patch.is_empty(), |el| el.child(patch_col))
                 .into_any_element()
         } else {
+            let signed_in_account = prefs
+                .github_accounts
+                .iter()
+                .find(|a| a.is_default)
+                .or_else(|| prefs.github_accounts.first());
+            let open_pr_count = self.pull_requests.len();
+            let repo_summary_line = self.active_github_remote.as_ref().map_or_else(
+                || {
+                    if locale == Locale::Tr {
+                        "Bağlı GitHub deposu yok".to_string()
+                    } else {
+                        "No GitHub repository linked".to_string()
+                    }
+                },
+                |r| {
+                    if locale == Locale::Tr {
+                        format!("{} · {} açık Pull Request", r.full_name(), open_pr_count)
+                    } else {
+                        format!("{} · {} open Pull Requests", r.full_name(), open_pr_count)
+                    }
+                },
+            );
+            let account_status = signed_in_account.map_or_else(
+                || {
+                    if locale == Locale::Tr {
+                        "GitHub hesabı bağlı değil"
+                    } else {
+                        "No GitHub account connected"
+                    }
+                    .to_string()
+                },
+                |acc| {
+                    if locale == Locale::Tr {
+                        format!("Bağlı hesap: @{} ({})", acc.login, acc.host)
+                    } else {
+                        format!("Signed in as @{} ({})", acc.login, acc.host)
+                    }
+                },
+            );
+            let has_account = signed_in_account.is_some();
+
             div()
                 .flex_1()
-                .p(px(14.0))
+                .min_h_0()
+                .p(px(24.0))
+                .flex()
+                .items_center()
+                .justify_center()
                 .child(
                     div()
-                        .max_w(px(520.0))
+                        .w_full()
+                        .max_w(px(560.0))
+                        .p(px(18.0))
+                        .rounded(px(10.0))
+                        .bg(palette.card.gpui())
+                        .border_1()
+                        .border_color(palette.border.gpui())
                         .flex()
                         .flex_col()
-                        .gap(px(5.0))
+                        .gap(px(12.0))
                         .child(
                             div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(palette.text.gpui())
-                                .child(if locale == Locale::Tr {
-                                    "GitHub ve Pull Request Çalışma Alanı"
-                                } else {
-                                    "GitHub & Pull Request Workspace"
-                                }),
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .text_base()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(palette.text.gpui())
+                                        .child(if locale == Locale::Tr {
+                                            "GitHub ve Pull Request Çalışma Alanı"
+                                        } else {
+                                            "GitHub & Pull Request Workspace"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.muted.gpui())
+                                        .child(if locale == Locale::Tr {
+                                            "Sol kenar çubuğundan bir Pull Request seçin veya aşağıdaki hızlı işlemlerle GitHub hesabınızı bağlayın, depo klonlayın ya da yeni PR oluşturun."
+                                        } else {
+                                            "Select a Pull Request from the sidebar, or use the quick actions below to sign in to GitHub, clone repositories, publish your repo, or create a PR."
+                                        }),
+                                ),
                         )
                         .child(
                             div()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(6.0))
+                                .bg(palette.panel.gpui())
+                                .border_1()
+                                .border_color(palette.border.gpui())
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
                                 .text_xs()
-                                .text_color(palette.muted.gpui())
-                                .child(if locale == Locale::Tr {
-                                    "Sol kenar çubuğundaki PR'lar sekmesinden bir Pull Request seçin veya üst araç çubuğundan GitHub hesabınızı bağlayın, depo klonlayın ya da yeni PR oluşturun."
-                                } else {
-                                    "Select a Pull Request from the PRs sidebar tab, or use the toolbar above to sign in to GitHub, clone repositories, publish your local repo, or create a new PR."
-                                }),
+                                .child(
+                                    div()
+                                        .font_family("JetBrains Mono")
+                                        .text_color(palette.text.gpui())
+                                        .child(repo_summary_line),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(if has_account {
+                                            palette.success.gpui()
+                                        } else {
+                                            palette.subtle.gpui()
+                                        })
+                                        .child(account_status),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("gh-empty-primary-cta")
+                                        .px(px(12.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.primary.gpui())
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(palette.primary_text.gpui())
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                let cmd = if has_account {
+                                                    CommandId::OpenCreatePrDialog
+                                                } else {
+                                                    CommandId::OpenGitHubAuthDialog
+                                                };
+                                                this.execute_command(cmd, window, cx);
+                                            }),
+                                        )
+                                        .child(if has_account {
+                                            if locale == Locale::Tr {
+                                                "+ Pull Request Oluştur"
+                                            } else {
+                                                "+ Create Pull Request"
+                                            }
+                                        } else if locale == Locale::Tr {
+                                            "GitHub ile Giriş Yap"
+                                        } else {
+                                            "Sign In to GitHub"
+                                        }),
+                                )
+                                .child(Self::gh_action_chip(
+                                    "gh-empty-clone",
+                                    if locale == Locale::Tr {
+                                        "GitHub'dan Klonla"
+                                    } else {
+                                        "Clone from GitHub"
+                                    },
+                                    CommandId::OpenCloneFromGitHubDialog,
+                                    cx,
+                                ))
+                                .child(Self::gh_action_chip(
+                                    "gh-empty-publish",
+                                    if locale == Locale::Tr {
+                                        "GitHub'a Yayınla"
+                                    } else {
+                                        "Publish to GitHub"
+                                    },
+                                    CommandId::OpenPublishGitHubDialog,
+                                    cx,
+                                ))
+                                .child(Self::gh_action_chip(
+                                    "gh-empty-refresh",
+                                    if locale == Locale::Tr {
+                                        "Yenile"
+                                    } else {
+                                        "Refresh"
+                                    },
+                                    CommandId::RefreshGitHubData,
+                                    cx,
+                                )),
                         ),
                 )
                 .into_any_element()
@@ -2189,230 +2466,711 @@ impl CockpitWorkspace {
                 device_flow,
                 busy,
                 error,
-            } => Some(
-                backdrop(cx)
-                    .child(
-                        card(500.0)
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(palette.text.gpui())
-                                    .child(if locale == Locale::Tr {
-                                        "GitHub Kimlik Doğrulama (OS Kasa + GHES)"
-                                    } else {
-                                        "GitHub Sign In (OS Keyring Vault + GHES)"
-                                    }),
-                            )
-                            // Mode switcher tabs
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .id("auth-tab-device")
-                                            .px(px(10.0))
-                                            .py(px(4.0))
-                                            .rounded(px(5.0))
-                                            .bg(if tab == GitHubAuthTab::DeviceFlow {
-                                                palette.active.gpui()
-                                            } else {
-                                                palette.card.gpui()
-                                            })
-                                            .border_1()
-                                            .border_color(palette.border.gpui())
-                                            .text_xs()
-                                            .text_color(palette.text.gpui())
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    let cid = resolve_oauth_client_id(
-                                                        this.prefs_store
-                                                            .snapshot()
-                                                            .github_oauth_client_id
-                                                            .as_deref(),
-                                                    );
-                                                    this.dialog_tertiary_input.update(cx, |f, cx| {
-                                                        f.set_placeholder("OAuth Client ID", cx);
-                                                        f.set_text(cid, cx);
-                                                    });
-                                                    this.overlay =
-                                                        Some(ActiveOverlay::GitHubAuthDialog {
-                                                            tab: GitHubAuthTab::DeviceFlow,
-                                                            device_flow: None,
-                                                            busy: false,
-                                                            error: None,
-                                                        });
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child("OAuth Device Flow"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("auth-tab-pat")
-                                            .px(px(10.0))
-                                            .py(px(4.0))
-                                            .rounded(px(5.0))
-                                            .bg(if tab == GitHubAuthTab::PersonalAccessToken {
-                                                palette.active.gpui()
-                                            } else {
-                                                palette.card.gpui()
-                                            })
-                                            .border_1()
-                                            .border_color(palette.border.gpui())
-                                            .text_xs()
-                                            .text_color(palette.text.gpui())
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.dialog_tertiary_input.update(cx, |f, cx| {
-                                                        f.set_placeholder(
-                                                            "ghp_... / github_pat_...",
-                                                            cx,
-                                                        );
-                                                        f.clear(cx);
-                                                    });
-                                                    this.overlay =
-                                                        Some(ActiveOverlay::GitHubAuthDialog {
-                                                            tab: GitHubAuthTab::PersonalAccessToken,
-                                                            device_flow: None,
-                                                            busy: false,
-                                                            error: None,
-                                                        });
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child("Personal Access Token (PAT)"),
-                                    ),
-                            )
-                            .child(self.dialog_primary_input.clone())
-                            .child(self.dialog_secondary_input.clone())
-                            .child(self.dialog_tertiary_input.clone())
-                            .when_some(device_flow, |el, flow| {
-                                let uri_open = flow.verification_uri.clone();
-                                let code_copy = flow.user_code.clone();
-                                el.child(
+            } => {
+                let prefs = self.prefs_store.snapshot();
+                let current_host = {
+                    let raw = self.dialog_primary_input.read(cx).text().trim().to_string();
+                    if raw.is_empty() {
+                        DEFAULT_GITHUB_HOST.to_string()
+                    } else {
+                        raw
+                    }
+                };
+                let pat_url = github_pat_creation_url(&current_host);
+                let oauth_apps_url = github_oauth_apps_url(&current_host);
+
+                let connected_accounts = if prefs.github_accounts.is_empty() {
+                    None
+                } else {
+                    let mut list = div()
+                        .p(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(palette.card.gpui())
+                        .border_1()
+                        .border_color(palette.border.gpui())
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.muted.gpui())
+                                .child(if locale == Locale::Tr {
+                                    "Bağlı Hesaplar"
+                                } else {
+                                    "Connected Accounts"
+                                }),
+                        );
+                    for (idx, acc) in prefs.github_accounts.iter().enumerate() {
+                        let def_id = acc.id.clone();
+                        let signout_id = acc.id.clone();
+                        list = list.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(if acc.is_default {
+                                    palette.select_soft.gpui()
+                                } else {
+                                    palette.chrome.gpui()
+                                })
+                                .text_xs()
+                                .child(
                                     div()
-                                        .p(px(10.0))
-                                        .rounded(px(6.0))
-                                        .bg(palette.select_soft.gpui())
-                                        .border_1()
-                                        .border_color(palette.active_border.gpui())
+                                        .id(("auth-modal-acc-def", idx))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(palette.text.gpui())
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let _ = this.prefs_store.update(|p| {
+                                                    if let Some(target_host) = p
+                                                        .github_accounts
+                                                        .iter()
+                                                        .find(|a| a.id == def_id)
+                                                        .map(|a| a.host.clone())
+                                                    {
+                                                        for a in &mut p.github_accounts {
+                                                            if a.host
+                                                                .eq_ignore_ascii_case(&target_host)
+                                                            {
+                                                                a.is_default = a.id == def_id;
+                                                            }
+                                                        }
+                                                    }
+                                                });
+                                                this.refresh_github_context(cx);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(format!(
+                                            "{} @{} ({} · {})",
+                                            if acc.is_default { "★" } else { "○" },
+                                            acc.login,
+                                            acc.label,
+                                            acc.host
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id(("auth-modal-acc-rm", idx))
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .hover(|s| s.bg(palette.hover.gpui()))
+                                        .text_color(palette.danger.gpui())
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let mut accounts =
+                                                    this.prefs_store.snapshot().github_accounts;
+                                                let res = remove_github_account(
+                                                    &mut accounts,
+                                                    &signout_id,
+                                                    &OsKeyringVault,
+                                                );
+                                                if res.is_ok() {
+                                                    let _ = this.prefs_store.update(|p| {
+                                                        p.github_accounts = accounts;
+                                                    });
+                                                    this.refresh_github_context(cx);
+                                                } else {
+                                                    this.report_core_result(res, None, cx);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(if locale == Locale::Tr {
+                                            "Çıkış"
+                                        } else {
+                                            "Sign Out"
+                                        }),
+                                ),
+                        );
+                    }
+                    Some(list)
+                };
+
+                let tab_btn = |id: &'static str,
+                               target: GitHubAuthTab,
+                               title: &'static str,
+                               cx: &mut Context<Self>| {
+                    let active = tab == target;
+                    div()
+                        .id(id)
+                        .px(px(9.0))
+                        .py(px(4.5))
+                        .rounded(px(5.0))
+                        .bg(if active {
+                            palette.active.gpui()
+                        } else {
+                            palette.card.gpui()
+                        })
+                        .border_1()
+                        .border_color(if active {
+                            palette.active_border.gpui()
+                        } else {
+                            palette.border.gpui()
+                        })
+                        .hover(|s| s.bg(palette.hover.gpui()))
+                        .text_xs()
+                        .font_weight(if active {
+                            gpui::FontWeight::SEMIBOLD
+                        } else {
+                            gpui::FontWeight::NORMAL
+                        })
+                        .text_color(palette.text.gpui())
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                match target {
+                                    GitHubAuthTab::QuickSignIn => {
+                                        this.dialog_tertiary_input
+                                            .update(cx, crate::text_field::TextField::clear);
+                                    }
+                                    GitHubAuthTab::PersonalAccessToken => {
+                                        this.dialog_tertiary_input.update(cx, |f, cx| {
+                                            f.set_placeholder("ghp_... / github_pat_...", cx);
+                                            f.clear(cx);
+                                            f.focus(window);
+                                        });
+                                    }
+                                    GitHubAuthTab::DeviceFlow => {
+                                        let cid = resolve_oauth_client_id(
+                                            this.prefs_store
+                                                .snapshot()
+                                                .github_oauth_client_id
+                                                .as_deref(),
+                                        );
+                                        this.dialog_tertiary_input.update(cx, |f, cx| {
+                                            f.set_placeholder(
+                                                "Ov23li... (GitHub OAuth App Client ID)",
+                                                cx,
+                                            );
+                                            f.set_text(cid, cx);
+                                            f.focus(window);
+                                        });
+                                    }
+                                }
+                                this.overlay = Some(ActiveOverlay::GitHubAuthDialog {
+                                    tab: target,
+                                    device_flow: None,
+                                    busy: false,
+                                    error: None,
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        .child(title)
+                };
+
+                Some(
+                    backdrop(cx)
+                        .child(
+                            card(530.0)
+                                .max_h(px(620.0))
+                                .overflow_y_scroll()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(palette.text.gpui())
+                                        .child(if locale == Locale::Tr {
+                                            "GitHub Giriş ve Hesaplar (OS Kasa + GHES)"
+                                        } else {
+                                            "GitHub Sign In & Accounts (OS Keyring Vault + GHES)"
+                                        }),
+                                )
+                                .when_some(connected_accounts, ParentElement::child)
+                                // Mode switcher tabs
+                                .child(
+                                    div()
                                         .flex()
-                                        .flex_col()
+                                        .flex_wrap()
                                         .gap(px(6.0))
+                                        .child(tab_btn(
+                                            "auth-tab-quick",
+                                            GitHubAuthTab::QuickSignIn,
+                                            if locale == Locale::Tr {
+                                                "Hızlı Giriş (Git / gh)"
+                                            } else {
+                                                "Quick Sign-In (Git / gh)"
+                                            },
+                                            cx,
+                                        ))
+                                        .child(tab_btn(
+                                            "auth-tab-pat",
+                                            GitHubAuthTab::PersonalAccessToken,
+                                            "Personal Access Token (PAT)",
+                                            cx,
+                                        ))
+                                        .child(tab_btn(
+                                            "auth-tab-device",
+                                            GitHubAuthTab::DeviceFlow,
+                                            "OAuth Device Flow",
+                                            cx,
+                                        )),
+                                )
+                                // Host + Label side-by-side
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(8.0))
+                                        .w_full()
                                         .child(
                                             div()
-                                                .font_family("JetBrains Mono")
-                                                .text_base()
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(palette.primary.gpui())
-                                                .child(flow.user_code),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.text.gpui())
-                                                .child(flow.status_message),
-                                        )
-                                        .child(
-                                            div()
+                                                .flex_1()
+                                                .min_w_0()
                                                 .flex()
-                                                .gap(px(6.0))
+                                                .flex_col()
+                                                .gap(px(3.0))
                                                 .child(
                                                     div()
-                                                        .id("auth-device-copy")
-                                                        .px(px(8.0))
-                                                        .py(px(3.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(palette.card.gpui())
-                                                        .text_xs()
-                                                        .text_color(palette.text.gpui())
-                                                        .cursor_pointer()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |_, _, _, cx| {
-                                                                cx.write_to_clipboard(
-                                                                    ClipboardItem::new_string(
-                                                                        code_copy.clone(),
-                                                                    ),
-                                                                );
-                                                            }),
-                                                        )
-                                                        .child("Copy Code"),
+                                                        .text_size(px(11.0))
+                                                        .text_color(palette.muted.gpui())
+                                                        .child(if locale == Locale::Tr {
+                                                            "GitHub Sunucusu"
+                                                        } else {
+                                                            "GitHub Host"
+                                                        }),
                                                 )
-                                                .child(Self::gh_action_chip(
-                                                    "auth-device-open-url",
-                                                    "Open Verification URL ↗",
-                                                    CommandId::OpenUrlExternal(uri_open),
-                                                    cx,
-                                                )),
+                                                .child(self.dialog_primary_input.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(170.0))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(3.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(palette.muted.gpui())
+                                                        .child(if locale == Locale::Tr {
+                                                            "Hesap Etiketi"
+                                                        } else {
+                                                            "Account Label"
+                                                        }),
+                                                )
+                                                .child(self.dialog_secondary_input.clone()),
                                         ),
                                 )
-                            })
-                            .when_some(error, |el, err| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.danger.gpui())
-                                        .child(err),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_end()
-                                    .gap(px(8.0))
-                                    .child(cancel_btn(cx))
-                                    .child(
+                                // Tab-specific section
+                                .when(tab == GitHubAuthTab::QuickSignIn, |el| {
+                                    el.child(
                                         div()
-                                            .id("auth-modal-submit")
-                                            .px(px(12.0))
-                                            .py(px(6.0))
+                                            .p(px(9.0))
                                             .rounded(px(6.0))
-                                            .bg(palette.primary.gpui())
+                                            .bg(palette.card.gpui())
+                                            .border_1()
+                                            .border_color(palette.border.gpui())
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text.gpui())
+                                                    .child(if locale == Locale::Tr {
+                                                        "Tek tıkla mevcut GitHub oturumunuzu kullanın"
+                                                    } else {
+                                                        "Use your existing GitHub session in one click"
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.muted.gpui())
+                                                    .child(if locale == Locale::Tr {
+                                                        "Sistemdeki GitHub CLI (gh) veya Git Credential Manager oturumunu otomatik algılar (oturum yoksa tarayıcı giriş penceresini açar) ve belirteci güvenli OS kasasında saklar."
+                                                    } else {
+                                                        "Automatically imports your GitHub CLI (gh) or Git Credential Manager session (or launches Git Credential Manager browser sign-in) and saves the verified token in the OS Credential Vault."
+                                                    }),
+                                            ),
+                                    )
+                                })
+                                .when(tab == GitHubAuthTab::PersonalAccessToken, |el| {
+                                    let pat_url_open = pat_url.clone();
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(palette.muted.gpui())
+                                                            .child("Personal Access Token"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("auth-pat-create-url")
+                                                            .px(px(7.0))
+                                                            .py(px(2.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(palette.card.gpui())
+                                                            .border_1()
+                                                            .border_color(palette.border.gpui())
+                                                            .hover(|s| s.bg(palette.hover.gpui()))
+                                                            .text_size(px(11.0))
+                                                            .text_color(palette.primary.gpui())
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    let res = open_url_in_browser(
+                                                                        &pat_url_open,
+                                                                    );
+                                                                    this.report_core_result(
+                                                                        res, None, cx,
+                                                                    );
+                                                                }),
+                                                            )
+                                                            .child(if locale == Locale::Tr {
+                                                                "GitHub'da Token Oluştur ↗"
+                                                            } else {
+                                                                "Generate Token on GitHub ↗"
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .child(
+                                                                self.dialog_tertiary_input.clone(),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("auth-pat-paste-btn")
+                                                            .px(px(8.0))
+                                                            .h(px(24.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(palette.card.gpui())
+                                                            .border_1()
+                                                            .border_color(palette.border.gpui())
+                                                            .hover(|s| s.bg(palette.hover.gpui()))
+                                                            .flex()
+                                                            .items_center()
+                                                            .text_xs()
+                                                            .text_color(palette.text.gpui())
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(|this, _, window, cx| {
+                                                                    if let Some(item) =
+                                                                        cx.read_from_clipboard()
+                                                                        && let Some(text) =
+                                                                            item.text()
+                                                                    {
+                                                                        let clean =
+                                                                            text.trim().to_string();
+                                                                        this.dialog_tertiary_input
+                                                                            .update(cx, |f, cx| {
+                                                                                f.set_text(
+                                                                                    clean, cx,
+                                                                                );
+                                                                                f.focus(window);
+                                                                            });
+                                                                    }
+                                                                }),
+                                                            )
+                                                            .child(if locale == Locale::Tr {
+                                                                "Yapıştır"
+                                                            } else {
+                                                                "Paste"
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(palette.subtle.gpui())
+                                                    .child(if locale == Locale::Tr {
+                                                        "Klasik (ghp_...) veya Fine-Grained (github_pat_...) token desteklenir. Önerilen yetkiler: repo, read:org, read:user."
+                                                    } else {
+                                                        "Supports Classic (ghp_...) and Fine-Grained (github_pat_...) tokens. Recommended scopes: repo, read:org, read:user."
+                                                    }),
+                                            ),
+                                    )
+                                })
+                                .when(tab == GitHubAuthTab::DeviceFlow, |el| {
+                                    let oauth_url_open = oauth_apps_url.clone();
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.0))
+                                                            .text_color(palette.muted.gpui())
+                                                            .child("GitHub OAuth App Client ID"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("auth-oauth-apps-url")
+                                                            .px(px(7.0))
+                                                            .py(px(2.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(palette.card.gpui())
+                                                            .border_1()
+                                                            .border_color(palette.border.gpui())
+                                                            .hover(|s| s.bg(palette.hover.gpui()))
+                                                            .text_size(px(11.0))
+                                                            .text_color(palette.primary.gpui())
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    let res = open_url_in_browser(
+                                                                        &oauth_url_open,
+                                                                    );
+                                                                    this.report_core_result(
+                                                                        res, None, cx,
+                                                                    );
+                                                                }),
+                                                            )
+                                                            .child(if locale == Locale::Tr {
+                                                                "OAuth App Ayarları ↗"
+                                                            } else {
+                                                                "OAuth App Settings ↗"
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(self.dialog_tertiary_input.clone())
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(palette.subtle.gpui())
+                                                    .child(if locale == Locale::Tr {
+                                                        "Kendi GitHub OAuth App Client ID'nizi (Device Flow etkin) girin veya GITRUST_GITHUB_CLIENT_ID ortam değişkenini tanımlayın."
+                                                    } else {
+                                                        "Enter your GitHub OAuth App Client ID (with Device Flow enabled) or set GITRUST_GITHUB_CLIENT_ID."
+                                                    }),
+                                            ),
+                                    )
+                                })
+                                .when_some(device_flow, |el, flow| {
+                                    let uri_open = flow.verification_uri.clone();
+                                    let uri_label = flow.verification_uri.clone();
+                                    let code_copy = flow.user_code.clone();
+                                    el.child(
+                                        div()
+                                            .p(px(10.0))
+                                            .rounded(px(6.0))
+                                            .bg(palette.select_soft.gpui())
+                                            .border_1()
+                                            .border_color(palette.active_border.gpui())
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .font_family("JetBrains Mono")
+                                                    .text_base()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(palette.primary.gpui())
+                                                    .child(flow.user_code),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.text.gpui())
+                                                    .child(flow.status_message),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family("JetBrains Mono")
+                                                    .text_size(px(11.0))
+                                                    .text_color(palette.muted.gpui())
+                                                    .child(uri_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .id("auth-device-copy")
+                                                            .px(px(8.0))
+                                                            .py(px(3.5))
+                                                            .rounded(px(4.0))
+                                                            .bg(palette.card.gpui())
+                                                            .border_1()
+                                                            .border_color(palette.border.gpui())
+                                                            .hover(|s| s.bg(palette.hover.gpui()))
+                                                            .text_xs()
+                                                            .text_color(palette.text.gpui())
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    cx.write_to_clipboard(
+                                                                        ClipboardItem::new_string(
+                                                                            code_copy.clone(),
+                                                                        ),
+                                                                    );
+                                                                    this.status_bar.update(
+                                                                        cx,
+                                                                        |bar, cx| {
+                                                                            bar.push_notice(
+                                                                                NoticeLevel::Info,
+                                                                                if active_locale()
+                                                                                    == Locale::Tr
+                                                                                {
+                                                                                    "Doğrulama kodu panoya kopyalandı."
+                                                                                } else {
+                                                                                    "Verification code copied to clipboard."
+                                                                                },
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                            )
+                                                            .child(if locale == Locale::Tr {
+                                                                "Kodu Kopyala"
+                                                            } else {
+                                                                "Copy Code"
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("auth-device-open-url")
+                                                            .px(px(8.0))
+                                                            .py(px(3.5))
+                                                            .rounded(px(4.0))
+                                                            .bg(palette.card.gpui())
+                                                            .border_1()
+                                                            .border_color(palette.border.gpui())
+                                                            .hover(|s| s.bg(palette.hover.gpui()))
+                                                            .text_xs()
+                                                            .text_color(palette.primary.gpui())
+                                                            .cursor_pointer()
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(move |this, _, _, cx| {
+                                                                    let res = open_url_in_browser(
+                                                                        &uri_open,
+                                                                    );
+                                                                    this.report_core_result(
+                                                                        res, None, cx,
+                                                                    );
+                                                                }),
+                                                            )
+                                                            .child(if locale == Locale::Tr {
+                                                                "Doğrulama Sayfasını Aç ↗"
+                                                            } else {
+                                                                "Open Verification URL ↗"
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                })
+                                .when_some(error, |el, err| {
+                                    el.child(
+                                        div()
+                                            .p(px(8.0))
+                                            .rounded(px(5.0))
+                                            .bg(palette.card.gpui())
+                                            .border_1()
+                                            .border_color(palette.danger.gpui())
                                             .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(palette.primary_text.gpui())
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    if busy {
-                                                        return;
+                                            .text_color(palette.danger.gpui())
+                                            .child(err),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .pt(px(4.0))
+                                        .flex()
+                                        .justify_end()
+                                        .gap(px(8.0))
+                                        .child(cancel_btn(cx))
+                                        .child(
+                                            div()
+                                                .id("auth-modal-submit")
+                                                .px(px(12.0))
+                                                .py(px(6.0))
+                                                .rounded(px(6.0))
+                                                .bg(palette.primary.gpui())
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(palette.primary_text.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.submit_active_github_auth_dialog(cx);
+                                                    }),
+                                                )
+                                                .child(if busy {
+                                                    if locale == Locale::Tr {
+                                                        "Doğrulanıyor..."
+                                                    } else {
+                                                        "Signing in..."
                                                     }
+                                                } else {
                                                     match tab {
-                                                        GitHubAuthTab::DeviceFlow => {
-                                                            this.start_device_flow_login(cx);
+                                                        GitHubAuthTab::QuickSignIn => {
+                                                            if locale == Locale::Tr {
+                                                                "Git / GitHub CLI ile Giriş Yap"
+                                                            } else {
+                                                                "Sign In with Git / gh CLI"
+                                                            }
                                                         }
                                                         GitHubAuthTab::PersonalAccessToken => {
-                                                            this.submit_pat_login(cx);
+                                                            if locale == Locale::Tr {
+                                                                "PAT Doğrula ve Kaydet"
+                                                            } else {
+                                                                "Verify & Save PAT"
+                                                            }
+                                                        }
+                                                        GitHubAuthTab::DeviceFlow => {
+                                                            if locale == Locale::Tr {
+                                                                "Tarayıcıda Yetkilendir"
+                                                            } else {
+                                                                "Authorize in Browser"
+                                                            }
                                                         }
                                                     }
                                                 }),
-                                            )
-                                            .child(if busy {
-                                                "..."
-                                            } else if tab == GitHubAuthTab::DeviceFlow {
-                                                if locale == Locale::Tr {
-                                                    "Tarayıcıda Yetkilendir"
-                                                } else {
-                                                    "Authorize in Browser"
-                                                }
-                                            } else if locale == Locale::Tr {
-                                                "PAT Doğrula ve Kaydet"
-                                            } else {
-                                                "Verify & Save PAT"
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .into_any_element(),
-            ),
+                                        ),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
             ActiveOverlay::CloneFromGitHubDialog { category, use_ssh } => {
                 let query = self.github_repo_search_input.read(cx).text().to_string();
                 let matching: Vec<GitHubRepoInfo> = self
