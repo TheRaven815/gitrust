@@ -2,6 +2,7 @@
 //! 8-color commit graph palette, deterministic author avatars, and UI scale/typography settings.
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 use gitrust_core::{AppPreferences, PreferencesStore, ThemeMode};
 
@@ -145,159 +146,159 @@ pub struct ThemePalette {
     pub avatar_colors: [ColorToken; 10],
 }
 
-/// Dark theme: cool slate/charcoal 5-level depth + emerald/teal accents.
+/// Dark theme: precision neutral carbon/graphite 5-level depth + forged rust-copper brand accents.
 pub const DARK_PALETTE: ThemePalette = ThemePalette {
     resolved: ResolvedTheme::Dark,
 
-    chrome: ColorToken::rgb(0x0D_11_17),
-    rail_bg: ColorToken::rgb(0x0A_0E_14),
-    sidebar_bg: ColorToken::rgb(0x11_16_1F),
-    panel: ColorToken::rgb(0x15_1B_26),
-    card: ColorToken::rgb(0x1B_23_31),
-    popup: ColorToken::rgb(0x20_29_3A),
-    border: ColorToken::rgb(0x26_31_44),
-    border_strong: ColorToken::rgb(0x37_46_5F),
+    rail_bg: ColorToken::rgb(0x0B_0B_0D),
+    chrome: ColorToken::rgb(0x0F_10_12),
+    sidebar_bg: ColorToken::rgb(0x13_14_17),
+    panel: ColorToken::rgb(0x17_18_1C),
+    card: ColorToken::rgb(0x1D_1E_23),
+    popup: ColorToken::rgb(0x23_25_2B),
+    border: ColorToken::rgb(0x2A_2C_33),
+    border_strong: ColorToken::rgb(0x3D_40_49),
 
-    text: ColorToken::rgb(0xE6_ED_F3),
-    muted: ColorToken::rgb(0x94_A3_B8),
-    subtle: ColorToken::rgb(0x64_74_8B),
-    hover: ColorToken::rgba(0x94_A3_B8, 0x1A),
-    select_soft: ColorToken::rgba(0x10_B9_81, 0x22),
-    active: ColorToken::rgba(0x10_B9_81, 0x33),
-    active_border: ColorToken::rgb(0x10_B9_81),
-    focus_ring: ColorToken::rgb(0x38_BD_F8),
+    text: ColorToken::rgb(0xEC_EE_F2),
+    muted: ColorToken::rgb(0x9A_9E_A8),
+    subtle: ColorToken::rgb(0x6B_6F_7A),
+    hover: ColorToken::rgba(0xFF_FF_FF, 0x10),
+    select_soft: ColorToken::rgba(0xE0_78_43, 0x1E),
+    active: ColorToken::rgba(0xE0_78_43, 0x2E),
+    active_border: ColorToken::rgb(0xE0_78_43),
+    focus_ring: ColorToken::rgb(0xE8_90_5E),
 
-    primary: ColorToken::rgb(0x10_B9_81),
-    primary_text: ColorToken::rgb(0x04_1E_15),
-    success: ColorToken::rgb(0x34_D3_99),
-    warning: ColorToken::rgb(0xFB_BF_24),
-    danger: ColorToken::rgb(0xFB_71_85),
-    remote: ColorToken::rgb(0x38_BD_F8),
+    primary: ColorToken::rgb(0xE0_78_43),
+    primary_text: ColorToken::rgb(0x14_0B_06),
+    success: ColorToken::rgb(0x3F_B9_6B),
+    warning: ColorToken::rgb(0xE5_A9_3B),
+    danger: ColorToken::rgb(0xE5_53_65),
+    remote: ColorToken::rgb(0x6B_A6_E5),
 
     diff: DiffPalette {
-        mod_line_bg: ColorToken::rgba(0x38_BD_F8, 0x1C),
-        mod_word_bg: ColorToken::rgba(0x38_BD_F8, 0x42),
-        mod_gutter: ColorToken::rgb(0x38_BD_F8),
-        mod_ruler: ColorToken::rgb(0x38_BD_F8),
+        mod_line_bg: ColorToken::rgba(0x6B_A6_E5, 0x1A),
+        mod_word_bg: ColorToken::rgba(0x6B_A6_E5, 0x42),
+        mod_gutter: ColorToken::rgb(0x6B_A6_E5),
+        mod_ruler: ColorToken::rgba(0x6B_A6_E5, 0xB8),
 
-        add_line_bg: ColorToken::rgba(0x10_B9_81, 0x1F),
-        add_word_bg: ColorToken::rgba(0x10_B9_81, 0x4A),
-        add_gutter: ColorToken::rgb(0x34_D3_99),
-        add_ruler: ColorToken::rgb(0x10_B9_81),
+        add_line_bg: ColorToken::rgba(0x2E_A0_43, 0x20),
+        add_word_bg: ColorToken::rgba(0x2E_A0_43, 0x52),
+        add_gutter: ColorToken::rgb(0x3F_B9_6B),
+        add_ruler: ColorToken::rgba(0x3F_B9_6B, 0xB8),
 
-        del_line_bg: ColorToken::rgba(0xF4_3F_5E, 0x22),
-        del_word_bg: ColorToken::rgba(0xF4_3F_5E, 0x4E),
-        del_gutter: ColorToken::rgb(0xFB_71_85),
-        del_ruler: ColorToken::rgb(0xF4_3F_5E),
+        del_line_bg: ColorToken::rgba(0xE5_53_65, 0x22),
+        del_word_bg: ColorToken::rgba(0xE5_53_65, 0x54),
+        del_gutter: ColorToken::rgb(0xF0_6A_7A),
+        del_ruler: ColorToken::rgba(0xF0_6A_7A, 0xB8),
 
-        gutter_bg: ColorToken::rgb(0x11_16_1F),
-        gutter_text: ColorToken::rgb(0x64_74_8B),
-        hunk_bg: ColorToken::rgb(0x19_23_34),
-        hunk_text: ColorToken::rgb(0x7D_D3_FC),
-        ruler_bg: ColorToken::rgb(0x0E_13_1B),
+        gutter_bg: ColorToken::rgb(0x13_14_17),
+        gutter_text: ColorToken::rgb(0x63_67_73),
+        hunk_bg: ColorToken::rgb(0x1C_1E_24),
+        hunk_text: ColorToken::rgb(0xA4_AA_B8),
+        ruler_bg: ColorToken::rgb(0x10_11_14),
     },
 
-    // 8 high-contrast commit graph lane colors
+    // 8 balanced commit graph lane colors
     graph_lanes: [
-        ColorToken::rgb(0x10_B9_81), // Emerald (primary / main)
-        ColorToken::rgb(0x38_BD_F8), // Sky cyan
-        ColorToken::rgb(0xF5_9E_0B), // Amber
-        ColorToken::rgb(0xC0_84_FC), // Violet
-        ColorToken::rgb(0xFB_71_85), // Rose
-        ColorToken::rgb(0x2D_D4_BF), // Teal
-        ColorToken::rgb(0x81_8C_F8), // Indigo
-        ColorToken::rgb(0xFB_92_3C), // Orange
+        ColorToken::rgb(0xE0_78_43), // Forged rust (primary / main)
+        ColorToken::rgb(0x5B_A4_E6), // Steel blue
+        ColorToken::rgb(0x3F_B9_6B), // Forest emerald
+        ColorToken::rgb(0xA7_8B_FA), // Soft lavender
+        ColorToken::rgb(0xE5_A9_3B), // Warm amber
+        ColorToken::rgb(0xE5_6B_7F), // Dusty rose
+        ColorToken::rgb(0x38_B2_AC), // Muted teal
+        ColorToken::rgb(0x9C_A3_AF), // Warm silver
     ],
 
     // 10 deterministic author avatar hues
     avatar_colors: [
-        ColorToken::rgb(0x05_96_69),
-        ColorToken::rgb(0x02_84_C7),
-        ColorToken::rgb(0x7C_3A_ED),
-        ColorToken::rgb(0xD9_77_06),
-        ColorToken::rgb(0xE1_1D_48),
-        ColorToken::rgb(0x0D_94_88),
-        ColorToken::rgb(0x4F_46_E5),
-        ColorToken::rgb(0xC0_26_D3),
-        ColorToken::rgb(0xEA_58_0C),
-        ColorToken::rgb(0x25_63_EB),
+        ColorToken::rgb(0xC8_5A_25),
+        ColorToken::rgb(0x2B_6C_B0),
+        ColorToken::rgb(0x2F_85_5A),
+        ColorToken::rgb(0x6B_46_C1),
+        ColorToken::rgb(0xB7_79_1F),
+        ColorToken::rgb(0xC5_30_30),
+        ColorToken::rgb(0x28_5E_61),
+        ColorToken::rgb(0x4C_51_BF),
+        ColorToken::rgb(0x97_26_6D),
+        ColorToken::rgb(0x52_52_5B),
     ],
 };
 
-/// Light theme: crisp cool white/slate 5-level hierarchy + deep emerald accents.
+/// Light theme: clean neutral alabaster/paper 5-level hierarchy + deep rust-terracotta accents.
 pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     resolved: ResolvedTheme::Light,
 
-    chrome: ColorToken::rgb(0xE8_EE_F5),
-    rail_bg: ColorToken::rgb(0xE2_E8_F0),
-    sidebar_bg: ColorToken::rgb(0xF3_F6_FA),
+    chrome: ColorToken::rgb(0xEC_EC_EF),
+    rail_bg: ColorToken::rgb(0xE5_E6_EA),
+    sidebar_bg: ColorToken::rgb(0xF4_F4_F6),
     panel: ColorToken::rgb(0xFF_FF_FF),
-    card: ColorToken::rgb(0xF8_FA_FC),
+    card: ColorToken::rgb(0xFA_FA_FB),
     popup: ColorToken::rgb(0xFF_FF_FF),
-    border: ColorToken::rgb(0xD7_E0_EA),
-    border_strong: ColorToken::rgb(0xB6_C4_D6),
+    border: ColorToken::rgb(0xDF_DF_E4),
+    border_strong: ColorToken::rgb(0xC4_C5_CE),
 
-    text: ColorToken::rgb(0x0F_17_2A),
-    muted: ColorToken::rgb(0x47_55_69),
-    subtle: ColorToken::rgb(0x64_74_8B),
-    hover: ColorToken::rgba(0x0F_17_2A, 0x0F),
-    select_soft: ColorToken::rgba(0x05_96_69, 0x1A),
-    active: ColorToken::rgba(0x05_96_69, 0x26),
-    active_border: ColorToken::rgb(0x05_96_69),
-    focus_ring: ColorToken::rgb(0x02_84_C7),
+    text: ColorToken::rgb(0x16_17_1A),
+    muted: ColorToken::rgb(0x55_58_63),
+    subtle: ColorToken::rgb(0x76_7A_86),
+    hover: ColorToken::rgba(0x16_17_1A, 0x0C),
+    select_soft: ColorToken::rgba(0xC8_5A_25, 0x16),
+    active: ColorToken::rgba(0xC8_5A_25, 0x24),
+    active_border: ColorToken::rgb(0xC8_5A_25),
+    focus_ring: ColorToken::rgb(0xC8_5A_25),
 
-    primary: ColorToken::rgb(0x05_96_69),
+    primary: ColorToken::rgb(0xC8_5A_25),
     primary_text: ColorToken::rgb(0xFF_FF_FF),
-    success: ColorToken::rgb(0x04_78_57),
-    warning: ColorToken::rgb(0xB4_53_09),
-    danger: ColorToken::rgb(0xBE_12_3C),
-    remote: ColorToken::rgb(0x02_84_C7),
+    success: ColorToken::rgb(0x1E_82_4C),
+    warning: ColorToken::rgb(0xB0_72_19),
+    danger: ColorToken::rgb(0xC9_32_46),
+    remote: ColorToken::rgb(0x2B_6C_B0),
 
     diff: DiffPalette {
-        mod_line_bg: ColorToken::rgba(0x02_84_C7, 0x16),
-        mod_word_bg: ColorToken::rgba(0x02_84_C7, 0x33),
-        mod_gutter: ColorToken::rgb(0x02_84_C7),
-        mod_ruler: ColorToken::rgb(0x02_84_C7),
+        mod_line_bg: ColorToken::rgba(0x2B_6C_B0, 0x14),
+        mod_word_bg: ColorToken::rgba(0x2B_6C_B0, 0x32),
+        mod_gutter: ColorToken::rgb(0x2B_6C_B0),
+        mod_ruler: ColorToken::rgba(0x2B_6C_B0, 0xB8),
 
-        add_line_bg: ColorToken::rgba(0x05_96_69, 0x18),
-        add_word_bg: ColorToken::rgba(0x05_96_69, 0x38),
-        add_gutter: ColorToken::rgb(0x05_96_69),
-        add_ruler: ColorToken::rgb(0x05_96_69),
+        add_line_bg: ColorToken::rgba(0x1E_82_4C, 0x18),
+        add_word_bg: ColorToken::rgba(0x1E_82_4C, 0x3A),
+        add_gutter: ColorToken::rgb(0x1E_82_4C),
+        add_ruler: ColorToken::rgba(0x1E_82_4C, 0xB8),
 
-        del_line_bg: ColorToken::rgba(0xE1_1D_48, 0x16),
-        del_word_bg: ColorToken::rgba(0xE1_1D_48, 0x36),
-        del_gutter: ColorToken::rgb(0xE1_1D_48),
-        del_ruler: ColorToken::rgb(0xE1_1D_48),
+        del_line_bg: ColorToken::rgba(0xC9_32_46, 0x16),
+        del_word_bg: ColorToken::rgba(0xC9_32_46, 0x38),
+        del_gutter: ColorToken::rgb(0xC9_32_46),
+        del_ruler: ColorToken::rgba(0xC9_32_46, 0xB8),
 
-        gutter_bg: ColorToken::rgb(0xF8_FA_FC),
-        gutter_text: ColorToken::rgb(0x64_74_8B),
-        hunk_bg: ColorToken::rgb(0xEC_F4_FC),
-        hunk_text: ColorToken::rgb(0x03_69_A1),
-        ruler_bg: ColorToken::rgb(0xF1_F5_F9),
+        gutter_bg: ColorToken::rgb(0xF7_F7_F9),
+        gutter_text: ColorToken::rgb(0x76_7A_86),
+        hunk_bg: ColorToken::rgb(0xF1_F2_F5),
+        hunk_text: ColorToken::rgb(0x4B_55_63),
+        ruler_bg: ColorToken::rgb(0xEF_EF_F2),
     },
 
     graph_lanes: [
-        ColorToken::rgb(0x05_96_69), // Deep emerald
-        ColorToken::rgb(0x02_84_C7), // Ocean blue
-        ColorToken::rgb(0xD9_77_06), // Deep amber
-        ColorToken::rgb(0x7C_3A_ED), // Royal violet
-        ColorToken::rgb(0xE1_1D_48), // Crimson rose
-        ColorToken::rgb(0x0D_94_88), // Deep teal
-        ColorToken::rgb(0x4F_46_E5), // Indigo
-        ColorToken::rgb(0xEA_58_0C), // Burnt orange
+        ColorToken::rgb(0xC8_5A_25), // Deep terracotta
+        ColorToken::rgb(0x2B_6C_B0), // Steel blue
+        ColorToken::rgb(0x1E_82_4C), // Forest green
+        ColorToken::rgb(0x6B_46_C1), // Royal violet
+        ColorToken::rgb(0xB0_72_19), // Deep amber
+        ColorToken::rgb(0xC9_32_46), // Crimson rose
+        ColorToken::rgb(0x1F_7A_7A), // Deep teal
+        ColorToken::rgb(0x52_52_5B), // Slate charcoal
     ],
 
     avatar_colors: [
-        ColorToken::rgb(0x04_78_57),
-        ColorToken::rgb(0x03_69_A1),
-        ColorToken::rgb(0x6D_28_D9),
-        ColorToken::rgb(0xB4_53_09),
+        ColorToken::rgb(0xB8_4D_1C),
+        ColorToken::rgb(0x2B_6C_B0),
+        ColorToken::rgb(0x1E_82_4C),
+        ColorToken::rgb(0x6B_46_C1),
+        ColorToken::rgb(0xA1_62_07),
         ColorToken::rgb(0xBE_12_3C),
-        ColorToken::rgb(0x0F_76_6E),
+        ColorToken::rgb(0x1F_7A_7A),
         ColorToken::rgb(0x43_38_CA),
-        ColorToken::rgb(0xA2_1C_AF),
-        ColorToken::rgb(0xC2_41_0C),
-        ColorToken::rgb(0x1D_4E_D8),
+        ColorToken::rgb(0x9D_17_4D),
+        ColorToken::rgb(0x3F_3F_46),
     ],
 };
 
@@ -307,28 +308,28 @@ pub const HIGH_CONTRAST_DARK_PALETTE: ThemePalette = ThemePalette {
 
     chrome: ColorToken::rgb(0x00_00_00),
     rail_bg: ColorToken::rgb(0x00_00_00),
-    sidebar_bg: ColorToken::rgb(0x05_07_0A),
+    sidebar_bg: ColorToken::rgb(0x08_08_0A),
     panel: ColorToken::rgb(0x00_00_00),
-    card: ColorToken::rgb(0x000B_0F16),
-    popup: ColorToken::rgb(0x000B_0F16),
-    border: ColorToken::rgb(0x7A_8A_A3),
-    border_strong: ColorToken::rgb(0xC8_D4_E6),
+    card: ColorToken::rgb(0x10_10_13),
+    popup: ColorToken::rgb(0x14_14_18),
+    border: ColorToken::rgb(0x88_8B_94),
+    border_strong: ColorToken::rgb(0xD4_D6_DC),
 
     text: ColorToken::rgb(0xFF_FF_FF),
-    muted: ColorToken::rgb(0xD8_E2_F0),
-    subtle: ColorToken::rgb(0xB8_C7_DC),
-    hover: ColorToken::rgba(0xFF_FF_FF, 0x24),
-    select_soft: ColorToken::rgba(0x22_E5_9C, 0x2B),
-    active: ColorToken::rgba(0x22_E5_9C, 0x42),
-    active_border: ColorToken::rgb(0x34_F5_B2),
+    muted: ColorToken::rgb(0xDC_DE_E4),
+    subtle: ColorToken::rgb(0xB8_BC_C6),
+    hover: ColorToken::rgba(0xFF_FF_FF, 0x22),
+    select_soft: ColorToken::rgba(0xF5_91_56, 0x2B),
+    active: ColorToken::rgba(0xF5_91_56, 0x42),
+    active_border: ColorToken::rgb(0xF5_91_56),
     focus_ring: ColorToken::rgb(0xFF_E6_00),
 
-    primary: ColorToken::rgb(0x34_F5_B2),
+    primary: ColorToken::rgb(0xF5_91_56),
     primary_text: ColorToken::rgb(0x00_00_00),
     success: ColorToken::rgb(0x4A_DE_80),
     warning: ColorToken::rgb(0xFD_E0_47),
     danger: ColorToken::rgb(0xFF_7A_93),
-    remote: ColorToken::rgb(0x67_E8_F9),
+    remote: ColorToken::rgb(0x7D_C4_FF),
 
     diff: DARK_PALETTE.diff,
     graph_lanes: DARK_PALETTE.graph_lanes,
@@ -339,30 +340,30 @@ pub const HIGH_CONTRAST_DARK_PALETTE: ThemePalette = ThemePalette {
 pub const HIGH_CONTRAST_LIGHT_PALETTE: ThemePalette = ThemePalette {
     resolved: ResolvedTheme::Light,
 
-    chrome: ColorToken::rgb(0xF0_F4_F8),
-    rail_bg: ColorToken::rgb(0xE8_EE_F5),
-    sidebar_bg: ColorToken::rgb(0xF8_FA_FC),
+    chrome: ColorToken::rgb(0xF2_F2_F4),
+    rail_bg: ColorToken::rgb(0xEA_EA_EE),
+    sidebar_bg: ColorToken::rgb(0xF8_F8_FA),
     panel: ColorToken::rgb(0xFF_FF_FF),
     card: ColorToken::rgb(0xFF_FF_FF),
     popup: ColorToken::rgb(0xFF_FF_FF),
-    border: ColorToken::rgb(0x33_41_55),
-    border_strong: ColorToken::rgb(0x0F_17_2A),
+    border: ColorToken::rgb(0x3F_41_4A),
+    border_strong: ColorToken::rgb(0x11_12_15),
 
     text: ColorToken::rgb(0x00_00_00),
-    muted: ColorToken::rgb(0x1E_29_3B),
-    subtle: ColorToken::rgb(0x33_41_55),
-    hover: ColorToken::rgba(0x00_00_00, 0x14),
-    select_soft: ColorToken::rgba(0x04_78_57, 0x1E),
-    active: ColorToken::rgba(0x04_78_57, 0x30),
-    active_border: ColorToken::rgb(0x04_78_57),
+    muted: ColorToken::rgb(0x22_24_2A),
+    subtle: ColorToken::rgb(0x3F_41_4A),
+    hover: ColorToken::rgba(0x00_00_00, 0x12),
+    select_soft: ColorToken::rgba(0xA8_43_14, 0x1C),
+    active: ColorToken::rgba(0xA8_43_14, 0x2E),
+    active_border: ColorToken::rgb(0xA8_43_14),
     focus_ring: ColorToken::rgb(0x00_44_CC),
 
-    primary: ColorToken::rgb(0x04_6C_4E),
+    primary: ColorToken::rgb(0xA8_43_14),
     primary_text: ColorToken::rgb(0xFF_FF_FF),
     success: ColorToken::rgb(0x06_5F_46),
     warning: ColorToken::rgb(0x92_40_0E),
     danger: ColorToken::rgb(0x9F_12_39),
-    remote: ColorToken::rgb(0x03_69_A1),
+    remote: ColorToken::rgb(0x1D_4E_D8),
 
     diff: LIGHT_PALETTE.diff,
     graph_lanes: LIGHT_PALETTE.graph_lanes,
@@ -502,6 +503,108 @@ pub const UI_SCALE_MIN: f32 = 0.9;
 pub const UI_SCALE_MAX: f32 = 1.3;
 /// Step increment for `Ctrl+=` / `Ctrl+-` zoom shortcuts (`5%`).
 pub const UI_SCALE_STEP: f32 = 0.05;
+/// Ordered list of crisp monospace fonts probed against the OS font catalog so code & diff
+/// surfaces never silently fall back to a proportional UI font such as Segoe UI.
+pub const CODE_FONT_FALLBACK_CHAIN: &[&str] = &[
+    "JetBrains Mono",
+    "Cascadia Mono",
+    "Cascadia Code",
+    "Consolas",
+    "Fira Code",
+    "SF Mono",
+    "Menlo",
+    "Ubuntu Mono",
+    "DejaVu Sans Mono",
+    "Courier New",
+];
+
+#[cfg(target_os = "windows")]
+const DEFAULT_SAFE_CODE_FONT: &str = "Consolas";
+#[cfg(not(target_os = "windows"))]
+const DEFAULT_SAFE_CODE_FONT: &str = "monospace";
+
+#[cfg(feature = "gui")]
+static ACTIVE_CODE_FONT: OnceLock<RwLock<gpui::SharedString>> = OnceLock::new();
+#[cfg(not(feature = "gui"))]
+static ACTIVE_CODE_FONT_NAME: OnceLock<RwLock<String>> = OnceLock::new();
+
+/// Selects the best installed monospace font from `available_fonts`, honoring `preferred` first.
+pub fn resolve_available_code_font(preferred: &str, available_fonts: &[String]) -> String {
+    let find_match = |candidate: &str| -> Option<String> {
+        let needle = candidate.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        available_fonts
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(needle))
+            .cloned()
+    };
+
+    if let Some(found) = find_match(preferred) {
+        return found;
+    }
+    for candidate in CODE_FONT_FALLBACK_CHAIN {
+        if let Some(found) = find_match(candidate) {
+            return found;
+        }
+    }
+    DEFAULT_SAFE_CODE_FONT.to_string()
+}
+
+/// Updates the process-global monospace font used by code, diff, SHA, and badge views.
+pub fn set_active_code_font(family: impl Into<String>) {
+    let resolved = family.into();
+    let final_name = if resolved.trim().is_empty() {
+        DEFAULT_SAFE_CODE_FONT.to_string()
+    } else {
+        resolved
+    };
+
+    #[cfg(feature = "gui")]
+    {
+        let lock = ACTIVE_CODE_FONT
+            .get_or_init(|| RwLock::new(gpui::SharedString::from(DEFAULT_SAFE_CODE_FONT)));
+        if let Ok(mut guard) = lock.write() {
+            *guard = gpui::SharedString::from(final_name);
+        }
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        let lock =
+            ACTIVE_CODE_FONT_NAME.get_or_init(|| RwLock::new(DEFAULT_SAFE_CODE_FONT.to_string()));
+        if let Ok(mut guard) = lock.write() {
+            *guard = final_name;
+        }
+    }
+}
+
+/// Returns the active resolved monospace font family as a cheap refcounted GPUI `SharedString`.
+#[cfg(feature = "gui")]
+pub fn active_code_font() -> gpui::SharedString {
+    let lock = ACTIVE_CODE_FONT
+        .get_or_init(|| RwLock::new(gpui::SharedString::from(DEFAULT_SAFE_CODE_FONT)));
+    lock.read().map_or_else(
+        |_| gpui::SharedString::from(DEFAULT_SAFE_CODE_FONT),
+        |g| g.clone(),
+    )
+}
+
+/// Returns the active resolved monospace font family name.
+pub fn active_code_font_name() -> String {
+    #[cfg(feature = "gui")]
+    {
+        active_code_font().to_string()
+    }
+    #[cfg(not(feature = "gui"))]
+    {
+        let lock =
+            ACTIVE_CODE_FONT_NAME.get_or_init(|| RwLock::new(DEFAULT_SAFE_CODE_FONT.to_string()));
+        lock.read()
+            .map_or_else(|_| DEFAULT_SAFE_CODE_FONT.to_string(), |g| g.clone())
+    }
+}
+
 /// Base root rem size in logical pixels at `100%` scale.
 pub const BASE_REM_PX: f32 = 16.0;
 
@@ -686,5 +789,34 @@ mod tests {
         assert_eq!(metrics.zoom_percent(), 115);
         assert_eq!(metrics.expand_tabs("a\tb"), "a   b");
         assert_eq!(metrics.expand_tabs("\tx"), "    x");
+    }
+
+    #[test]
+    fn resolves_installed_monospace_font_from_fallback_chain() {
+        let win_fonts = vec![
+            "Segoe UI".to_string(),
+            "Cascadia Mono".to_string(),
+            "Consolas".to_string(),
+        ];
+        assert_eq!(
+            resolve_available_code_font("JetBrains Mono", &win_fonts),
+            "Cascadia Mono"
+        );
+        assert_eq!(
+            resolve_available_code_font("consolas", &win_fonts),
+            "Consolas"
+        );
+
+        let basic_win = vec!["Segoe UI".to_string(), "Consolas".to_string()];
+        assert_eq!(
+            resolve_available_code_font("JetBrains Mono", &basic_win),
+            "Consolas"
+        );
+
+        let with_jb = vec!["JetBrains Mono".to_string(), "Cascadia Mono".to_string()];
+        assert_eq!(
+            resolve_available_code_font("JetBrains Mono", &with_jb),
+            "JetBrains Mono"
+        );
     }
 }

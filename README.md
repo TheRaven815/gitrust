@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/logo.png" alt="GitRust Logo" width="84" />
+
 # GitRust
 
 **A GPU-accelerated, pure-Rust native desktop Git & GitHub client built with [GPUI](https://www.gpui.rs/).**

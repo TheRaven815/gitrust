@@ -51,6 +51,7 @@ try {
     Write-Sha256Sidecar $ZipPath
 
     # 2. MSI via WiX Toolset v4 (if installed)
+    $IconPath = Join-Path $RootDir "crates\gitrust-app\assets\gitrust.ico"
     $WixCmd = Get-Command wix -ErrorAction SilentlyContinue
     if ($WixCmd) {
         $MsiPath = Join-Path $ResolvedOut "gitrust-$CleanVersion-windows-$Arch.msi"
@@ -59,6 +60,7 @@ try {
             -arch $WixArch `
             -d "ProductVersion=$CleanVersion" `
             -d "BinaryPath=$(Join-Path $StageDir 'gitrust.exe')" `
+            -d "IconPath=$IconPath" `
             -o $MsiPath
         if ($LASTEXITCODE -eq 0 -and (Test-Path $MsiPath)) {
             Write-Sha256Sidecar $MsiPath
@@ -75,6 +77,7 @@ try {
             "/DVERSION=$CleanVersion" `
             "/DARCH=$Arch" `
             "/DBINARY_PATH=$(Join-Path $StageDir 'gitrust.exe')" `
+            "/DICON_PATH=$IconPath" `
             "/DOUT_FILE=$NsisOut" `
             (Join-Path $PSScriptRoot "windows\installer.nsi")
         if ($LASTEXITCODE -eq 0 -and (Test-Path $NsisOut)) {

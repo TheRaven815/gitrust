@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/logo.png" alt="GitRust Logosu" width="84" />
+
 # GitRust
 
 **[GPUI](https://www.gpui.rs/) ile geliştirilmiş, GPU hızlandırmalı, saf Rust yerel masaüstü Git ve GitHub istemcisi.**

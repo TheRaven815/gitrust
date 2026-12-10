@@ -146,7 +146,7 @@ impl CockpitWorkspace {
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_family("JetBrains Mono")
+                                    .font_family(crate::theme::active_code_font())
                                     .text_color(palette.text.gpui())
                                     .truncate()
                                     .child(f.path.clone()),
@@ -155,7 +155,7 @@ impl CockpitWorkspace {
                                 div()
                                     .flex_shrink_0()
                                     .text_size(px(10.5))
-                                    .font_family("JetBrains Mono")
+                                    .font_family(crate::theme::active_code_font())
                                     .text_color(palette.subtle.gpui())
                                     .child(format!("+{} -{}", f.additions, f.deletions)),
                             ),
@@ -196,7 +196,7 @@ impl CockpitWorkspace {
                 .child(
                     div()
                         .text_xs()
-                        .font_family("JetBrains Mono")
+                        .font_family(crate::theme::active_code_font())
                         .text_color(palette.muted.gpui())
                         .child(format!("{file_cnt} files · +{adds} -{dels}")),
                 )
@@ -268,7 +268,7 @@ impl CockpitWorkspace {
                         .border_1()
                         .border_color(palette.border.gpui())
                         .text_size(px(10.5))
-                        .font_family("JetBrains Mono")
+                        .font_family(crate::theme::active_code_font())
                         .text_color(fg)
                         .child(ref_name.clone()),
                 );
@@ -359,7 +359,7 @@ impl CockpitWorkspace {
                                                 .items_center()
                                                 .justify_center()
                                                 .text_size(px(10.0))
-                                                .font_family("JetBrains Mono")
+                                                .font_family(crate::theme::active_code_font())
                                                 .text_color(icon_color)
                                                 .child(icon.badge),
                                         )
@@ -385,7 +385,7 @@ impl CockpitWorkspace {
                                         .gap(px(4.0))
                                         .flex_shrink_0()
                                         .text_size(px(11.0))
-                                        .font_family("JetBrains Mono")
+                                        .font_family(crate::theme::active_code_font())
                                         .child(
                                             div()
                                                 .text_color(palette.success.gpui())
@@ -520,7 +520,7 @@ impl CockpitWorkspace {
                                 .border_1()
                                 .border_color(palette.border.gpui())
                                 .hover(|s| s.bg(palette.hover.gpui()))
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::theme::active_code_font())
                                 .text_size(px(11.0))
                                 .text_color(palette.primary.gpui())
                                 .cursor_pointer()
@@ -564,7 +564,7 @@ impl CockpitWorkspace {
                                 )
                                 .child(
                                     div()
-                                        .font_family("JetBrains Mono")
+                                        .font_family(crate::theme::active_code_font())
                                         .text_color(palette.muted.gpui())
                                         .child(parents_text),
                                 ),

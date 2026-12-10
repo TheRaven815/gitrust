@@ -1,16 +1,18 @@
-//! High-performance Split & Unified Diff Viewer with centered dual line numbers, GPUI `canvas`
-//! vector cubic-bezier bridge bands, interactive overview diff ruler, inline word-level diff
-//! emphasis, async `syntect` syntax highlighting tokens, per-hunk & per-block staging/discard
-//! controls, binary/large-file guard, and image diff preview.
+//! High-performance Split & Unified Diff Viewer with clean side-by-side gutters (`+` / `-` sign
+//! columns, tinted line numbers, crisp edge bars), proportional interactive overview diff ruler,
+//! combined inline word-level diff emphasis + async `syntect` syntax highlighting, per-hunk &
+//! per-block staging/discard controls, binary/large-file guard, and image diff preview.
 
 #[cfg(feature = "gui")]
 use gpui::{
-    ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    PathBuilder, Styled, canvas, div, point, prelude::FluentBuilder, px,
+    ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Styled, StyledText, div, prelude::FluentBuilder, px, relative,
 };
 
 #[cfg(feature = "gui")]
-use gitrust_core::{DiffTone, DiffViewMode, InlineSpan, Locale, SyntaxTokenSpan, active_locale};
+use gitrust_core::{DiffTone, DiffViewMode, Locale, active_locale};
+#[cfg(any(feature = "gui", test))]
+use gitrust_core::{InlineSpan, SyntaxTokenSpan};
 
 #[cfg(feature = "gui")]
 use crate::components::status_bar::NoticeLevel;
@@ -92,14 +94,14 @@ impl CockpitWorkspace {
                             .px(px(4.0))
                             .rounded(px(3.0))
                             .bg(palette.chrome.gpui())
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::theme::active_code_font())
                             .text_size(px(10.5))
                             .text_color(icon_color)
                             .child(icon.badge),
                     )
                     .child(
                         div()
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::theme::active_code_font())
                             .text_xs()
                             .text_color(palette.text.gpui())
                             .truncate()
@@ -107,17 +109,27 @@ impl CockpitWorkspace {
                     )
                     .child(
                         div()
-                            .font_family("JetBrains Mono")
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(palette.diff.add_line_bg.gpui())
+                            .font_family(crate::theme::active_code_font())
                             .text_size(px(11.0))
-                            .text_color(palette.success.gpui())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(palette.diff.add_gutter.gpui())
                             .flex_shrink_0()
                             .child(format!("+{}", diff.additions)),
                     )
                     .child(
                         div()
-                            .font_family("JetBrains Mono")
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(palette.diff.del_line_bg.gpui())
+                            .font_family(crate::theme::active_code_font())
                             .text_size(px(11.0))
-                            .text_color(palette.danger.gpui())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(palette.diff.del_gutter.gpui())
                             .flex_shrink_0()
                             .child(format!("-{}", diff.deletions)),
                     ),
@@ -540,7 +552,7 @@ impl CockpitWorkspace {
                                 )
                                 .child(
                                     div()
-                                        .font_family("JetBrains Mono")
+                                        .font_family(crate::theme::active_code_font())
                                         .text_xs()
                                         .text_color(palette.muted.gpui())
                                         .child(if img.old_bytes.is_some() {
@@ -576,7 +588,7 @@ impl CockpitWorkspace {
                                 )
                                 .child(
                                     div()
-                                        .font_family("JetBrains Mono")
+                                        .font_family(crate::theme::active_code_font())
                                         .text_xs()
                                         .text_color(palette.muted.gpui())
                                         .child(if img.new_bytes.is_some() {
@@ -705,12 +717,16 @@ impl CockpitWorkspace {
                             let Some(row) = d.unified_rows.get(row_idx) else {
                                 continue;
                             };
+                            let uni_hl = hl
+                                .and_then(|h| h.unified_lines.get(row_idx))
+                                .map(Vec::as_slice);
                             items.push(render_unified_row(
                                 row_idx,
                                 row,
                                 row_selected,
                                 line_h,
                                 &this.typography,
+                                uni_hl,
                                 allow_stage_controls,
                                 staged_view,
                                 cx,
@@ -722,7 +738,7 @@ impl CockpitWorkspace {
             }),
         );
 
-        // Interactive clickable overview diff ruler on right edge
+        // Interactive clickable proportional overview diff ruler on right edge
         let markers = diff.overview_markers.clone();
         let mut ruler = div()
             .w(px(10.0))
@@ -731,6 +747,7 @@ impl CockpitWorkspace {
             .border_l_1()
             .border_color(palette.border.gpui())
             .relative()
+            .overflow_hidden()
             .flex_shrink_0();
         for (idx, m) in markers.into_iter().take(120).enumerate() {
             let color = match m.tone {
@@ -740,14 +757,18 @@ impl CockpitWorkspace {
                 DiffTone::Context => palette.subtle.gpui(),
             };
             let target = m.target_row;
+            let top_frac = m.ratio_start.clamp(0.0, 0.98);
+            let span_frac = (m.ratio_end - m.ratio_start).clamp(0.008, 1.0 - top_frac);
             ruler = ruler.child(
                 div()
                     .id(("diff-ruler-mark", idx))
-                    .w(px(6.0))
-                    .h(px(((m.ratio_end - m.ratio_start) * 420.0).clamp(4.0, 24.0)))
-                    .mt(px(2.0))
-                    .ml(px(2.0))
-                    .rounded(px(2.0))
+                    .absolute()
+                    .left(px(2.0))
+                    .right(px(2.0))
+                    .top(relative(top_frac))
+                    .h(relative(span_frac))
+                    .min_h(px(3.0))
+                    .rounded(px(1.5))
                     .bg(color)
                     .cursor_pointer()
                     .on_mouse_down(
@@ -866,7 +887,7 @@ fn render_split_row(
             .justify_between()
             .child(
                 div()
-                    .font_family("JetBrains Mono")
+                    .font_family(crate::theme::active_code_font())
                     .text_xs()
                     .text_color(palette.diff.hunk_text.gpui())
                     .truncate()
@@ -940,50 +961,13 @@ fn render_split_row(
             .into_any_element();
     }
 
-    let (left_bg, left_word_bg) = tone_colors(palette, row.left_tone);
-    let (right_bg, right_word_bg) = tone_colors(palette, row.right_tone);
-    let bridge_tone = if row.left_tone == DiffTone::Context {
-        row.right_tone
-    } else {
-        row.left_tone
-    };
-    let bridge_color = match bridge_tone {
-        DiffTone::Modified => Some(palette.diff.mod_gutter.gpui()),
-        DiffTone::Added => Some(palette.diff.add_gutter.gpui()),
-        DiffTone::Deleted => Some(palette.diff.del_gutter.gpui()),
-        DiffTone::Context => None,
-    };
+    let left_style = split_side_style(palette, row.left_tone, false, row.left_line_no.is_some());
+    let right_style = split_side_style(palette, row.right_tone, true, row.right_line_no.is_some());
 
     let left_num = row.left_line_no.map_or_else(String::new, |n| n.to_string());
     let right_num = row
         .right_line_no
         .map_or_else(String::new, |n| n.to_string());
-
-    // Vector cubic-bezier bridge band drawn in the center gutter between left & right panels
-    let bridge_canvas = canvas(
-        |_, _, _| (),
-        move |bounds, (), window, _| {
-            if let Some(color) = bridge_color {
-                let x0 = bounds.origin.x;
-                let x1 = bounds.origin.x + bounds.size.width;
-                let y0 = bounds.origin.y + px(2.0);
-                let y1 = bounds.origin.y + bounds.size.height - px(2.0);
-                let mid_x = (x0 + x1) * 0.5;
-                let mut builder = PathBuilder::fill();
-                builder.move_to(point(x0, y0));
-                builder.cubic_bezier_to(point(x1, y0), point(mid_x, y0), point(mid_x, y0));
-                builder.line_to(point(x1, y1));
-                builder.cubic_bezier_to(point(x0, y1), point(mid_x, y1), point(mid_x, y1));
-                builder.close();
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, color);
-                }
-            }
-        },
-    )
-    .w(px(12.0))
-    .h_full()
-    .flex_shrink_0();
 
     let hunk_idx = row.hunk_index;
     let block_idx_opt = row.block_index;
@@ -992,14 +976,13 @@ fn render_split_row(
         .id(("split-row", row_idx))
         .w_full()
         .h(px(line_h))
-        .bg(if selected {
-            palette.select_soft.gpui()
-        } else {
-            palette.panel.gpui()
+        .bg(palette.panel.gpui())
+        .when(selected, |el| {
+            el.border_y_1().border_color(palette.active_border.gpui())
         })
         .flex()
         .items_center()
-        .font_family("JetBrains Mono")
+        .font_family(crate::theme::active_code_font())
         .text_xs()
         .on_mouse_down(
             MouseButton::Left,
@@ -1008,103 +991,167 @@ fn render_split_row(
                 cx.notify();
             }),
         )
-        // Left code column
+        // Left side (Before / Removed): [3px accent][line#][−][code]
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .px(px(6.0))
-                .bg(left_bg)
-                .flex()
-                .items_center()
-                .overflow_hidden()
-                .child(render_code_line_spans(
-                    &typography.expand_tabs(&row.left_text),
-                    &row.left_spans,
-                    left_hl,
-                    left_word_bg,
-                )),
-        )
-        // Centered dual line numbers + cubic-bezier bridge gutter
-        .child(
-            div()
-                .w(px(32.0))
-                .h_full()
-                .px(px(3.0))
-                .bg(palette.diff.gutter_bg.gpui())
-                .border_l_1()
-                .border_color(palette.border.gpui())
-                .flex()
-                .items_center()
-                .justify_end()
-                .text_color(palette.diff.gutter_text.gpui())
-                .flex_shrink_0()
-                .child(left_num),
-        )
-        .child(bridge_canvas)
-        .child(
-            div()
-                .w(px(32.0))
-                .h_full()
-                .px(px(3.0))
-                .bg(palette.diff.gutter_bg.gpui())
                 .border_r_1()
                 .border_color(palette.border.gpui())
                 .flex()
                 .items_center()
-                .justify_end()
-                .text_color(palette.diff.gutter_text.gpui())
-                .flex_shrink_0()
-                .child(right_num),
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w(px(3.0))
+                        .h_full()
+                        .bg(left_style.accent_bar)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .w(px(38.0))
+                        .h_full()
+                        .pr(px(5.0))
+                        .bg(left_style.gutter_bg)
+                        .border_r_1()
+                        .border_color(palette.border.gpui())
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .text_size(px(11.0))
+                        .text_color(left_style.gutter_text)
+                        .flex_shrink_0()
+                        .child(left_num),
+                )
+                .child(
+                    div()
+                        .w(px(18.0))
+                        .h_full()
+                        .bg(left_style.line_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(left_style.sign_color)
+                        .flex_shrink_0()
+                        .child(left_style.sign),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .pr(px(6.0))
+                        .bg(left_style.line_bg)
+                        .flex()
+                        .items_center()
+                        .overflow_hidden()
+                        .child(render_code_line_spans(
+                            &row.left_text,
+                            typography.tab_width,
+                            &row.left_spans,
+                            left_hl,
+                            left_style.word_bg,
+                        )),
+                ),
         )
-        // Right code column (+ subtle block stage button when row is selected on a change block)
+        // Right side (After / Added): [3px accent][line#][+][code]
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .px(px(6.0))
-                .bg(right_bg)
                 .flex()
                 .items_center()
-                .justify_between()
                 .overflow_hidden()
-                .child(render_code_line_spans(
-                    &typography.expand_tabs(&row.right_text),
-                    &row.right_spans,
-                    right_hl,
-                    right_word_bg,
-                ))
-                .when_some(
-                    (allow_stage_controls && selected).then_some(block_idx_opt).flatten(),
-                    |el, b_idx| {
-                        el.child(
-                            div()
-                                .id(("block-stage-pill", row_idx))
-                                .px(px(5.0))
-                                .rounded(px(3.0))
-                                .bg(palette.card.gpui())
-                                .border_1()
-                                .border_color(palette.active_border.gpui())
-                                .text_color(palette.primary.gpui())
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.apply_block_action(
-                                            hunk_idx,
-                                            b_idx,
-                                            staged_view,
-                                            false,
-                                            cx,
-                                        );
-                                    }),
+                .child(
+                    div()
+                        .w(px(3.0))
+                        .h_full()
+                        .bg(right_style.accent_bar)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .w(px(38.0))
+                        .h_full()
+                        .pr(px(5.0))
+                        .bg(right_style.gutter_bg)
+                        .border_r_1()
+                        .border_color(palette.border.gpui())
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .text_size(px(11.0))
+                        .text_color(right_style.gutter_text)
+                        .flex_shrink_0()
+                        .child(right_num),
+                )
+                .child(
+                    div()
+                        .w(px(18.0))
+                        .h_full()
+                        .bg(right_style.line_bg)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .text_color(right_style.sign_color)
+                        .flex_shrink_0()
+                        .child(right_style.sign),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .pr(px(6.0))
+                        .bg(right_style.line_bg)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .overflow_hidden()
+                        .child(render_code_line_spans(
+                            &row.right_text,
+                            typography.tab_width,
+                            &row.right_spans,
+                            right_hl,
+                            right_style.word_bg,
+                        ))
+                        .when_some(
+                            (allow_stage_controls && selected)
+                                .then_some(block_idx_opt)
+                                .flatten(),
+                            |el, b_idx| {
+                                el.child(
+                                    div()
+                                        .id(("block-stage-pill", row_idx))
+                                        .px(px(5.0))
+                                        .rounded(px(3.0))
+                                        .bg(palette.card.gpui())
+                                        .border_1()
+                                        .border_color(palette.active_border.gpui())
+                                        .text_color(palette.primary.gpui())
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.apply_block_action(
+                                                    hunk_idx,
+                                                    b_idx,
+                                                    staged_view,
+                                                    false,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(if staged_view { "−Block" } else { "+Block" }),
                                 )
-                                .child(if staged_view { "−Block" } else { "+Block" }),
-                        )
-                    },
+                            },
+                        ),
                 ),
         )
         .into_any_element()
@@ -1118,6 +1165,7 @@ fn render_unified_row(
     selected: bool,
     line_h: f32,
     typography: &crate::theme::TypographyMetrics,
+    syntax_hl: Option<&[SyntaxTokenSpan]>,
     allow_stage_controls: bool,
     staged_view: bool,
     cx: &mut Context<CockpitWorkspace>,
@@ -1139,7 +1187,7 @@ fn render_unified_row(
             .justify_between()
             .child(
                 div()
-                    .font_family("JetBrains Mono")
+                    .font_family(crate::theme::active_code_font())
                     .text_xs()
                     .text_color(palette.diff.hunk_text.gpui())
                     .child(row.text.clone()),
@@ -1171,13 +1219,7 @@ fn render_unified_row(
             .into_any_element();
     }
 
-    let (row_bg, word_bg) = tone_colors(palette, row.tone);
-    let gutter_bar = match row.tone {
-        DiffTone::Added => palette.diff.add_gutter.gpui(),
-        DiffTone::Deleted => palette.diff.del_gutter.gpui(),
-        DiffTone::Modified => palette.diff.mod_gutter.gpui(),
-        DiffTone::Context => gpui::rgba(0x0000_0000),
-    };
+    let style = unified_row_style(palette, row.tone);
     let old_s = row.old_line_no.map_or_else(String::new, |n| n.to_string());
     let new_s = row.new_line_no.map_or_else(String::new, |n| n.to_string());
 
@@ -1185,14 +1227,13 @@ fn render_unified_row(
         .id(("uni-row", row_idx))
         .w_full()
         .h(px(line_h))
-        .bg(if selected {
-            palette.select_soft.gpui()
-        } else {
-            row_bg
+        .bg(style.line_bg)
+        .when(selected, |el| {
+            el.border_y_1().border_color(palette.active_border.gpui())
         })
         .flex()
         .items_center()
-        .font_family("JetBrains Mono")
+        .font_family(crate::theme::active_code_font())
         .text_xs()
         .on_mouse_down(
             MouseButton::Left,
@@ -1201,121 +1242,464 @@ fn render_unified_row(
                 cx.notify();
             }),
         )
-        .child(div().w(px(3.0)).h_full().bg(gutter_bar).flex_shrink_0())
         .child(
             div()
-                .w(px(32.0))
+                .w(px(3.0))
                 .h_full()
-                .px(px(3.0))
-                .bg(palette.diff.gutter_bg.gpui())
+                .bg(style.accent_bar)
+                .flex_shrink_0(),
+        )
+        .child(
+            div()
+                .w(px(36.0))
+                .h_full()
+                .pr(px(4.0))
+                .bg(style.gutter_bg)
                 .flex()
                 .items_center()
                 .justify_end()
-                .text_color(palette.diff.gutter_text.gpui())
+                .text_size(px(11.0))
+                .text_color(style.gutter_text)
                 .flex_shrink_0()
                 .child(old_s),
         )
         .child(
             div()
-                .w(px(32.0))
+                .w(px(36.0))
                 .h_full()
-                .px(px(3.0))
-                .bg(palette.diff.gutter_bg.gpui())
+                .pr(px(5.0))
+                .bg(style.gutter_bg)
                 .border_r_1()
                 .border_color(palette.border.gpui())
                 .flex()
                 .items_center()
                 .justify_end()
-                .text_color(palette.diff.gutter_text.gpui())
+                .text_size(px(11.0))
+                .text_color(style.gutter_text)
                 .flex_shrink_0()
                 .child(new_s),
         )
         .child(
             div()
+                .w(px(20.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_weight(gpui::FontWeight::BOLD)
+                .text_color(style.sign_color)
+                .flex_shrink_0()
+                .child(style.sign),
+        )
+        .child(
+            div()
                 .flex_1()
                 .min_w_0()
-                .px(px(6.0))
+                .pr(px(6.0))
                 .overflow_hidden()
                 .child(render_code_line_spans(
-                    &typography.expand_tabs(&row.text),
+                    &row.text,
+                    typography.tab_width,
                     &row.inline_spans,
-                    None,
-                    word_bg,
+                    syntax_hl,
+                    style.word_bg,
                 )),
         )
         .into_any_element()
 }
 
 #[cfg(feature = "gui")]
-fn tone_colors(palette: &crate::theme::ThemePalette, tone: DiffTone) -> (gpui::Rgba, gpui::Rgba) {
-    match tone {
-        DiffTone::Added => (
-            palette.diff.add_line_bg.gpui(),
-            palette.diff.add_word_bg.gpui(),
-        ),
-        DiffTone::Deleted => (
-            palette.diff.del_line_bg.gpui(),
-            palette.diff.del_word_bg.gpui(),
-        ),
-        DiffTone::Modified => (
-            palette.diff.mod_line_bg.gpui(),
-            palette.diff.mod_word_bg.gpui(),
-        ),
-        DiffTone::Context => (palette.panel.gpui(), gpui::rgba(0x0000_0000)),
+#[derive(Clone, Copy)]
+struct DiffLineStyle {
+    accent_bar: gpui::Rgba,
+    gutter_bg: gpui::Rgba,
+    gutter_text: gpui::Rgba,
+    sign: &'static str,
+    sign_color: gpui::Rgba,
+    line_bg: gpui::Rgba,
+    word_bg: gpui::Rgba,
+}
+
+#[cfg(feature = "gui")]
+fn tint_token(token: ColorToken, alpha: u8) -> gpui::Rgba {
+    ColorToken::rgba(token.0 >> 8, alpha).gpui()
+}
+
+#[cfg(feature = "gui")]
+fn split_side_style(
+    palette: &crate::theme::ThemePalette,
+    tone: DiffTone,
+    is_right: bool,
+    has_line: bool,
+) -> DiffLineStyle {
+    let transparent = gpui::rgba(0x0000_0000);
+    if !has_line {
+        return DiffLineStyle {
+            accent_bar: transparent,
+            gutter_bg: palette.diff.ruler_bg.gpui(),
+            gutter_text: transparent,
+            sign: "",
+            sign_color: transparent,
+            line_bg: palette.diff.ruler_bg.gpui(),
+            word_bg: transparent,
+        };
+    }
+
+    let gutter_alpha = if palette.resolved.is_dark() {
+        0x20
+    } else {
+        0x1A
+    };
+    let num_alpha = if palette.resolved.is_dark() {
+        0xCC
+    } else {
+        0xDD
+    };
+
+    match (tone, is_right) {
+        (DiffTone::Added, _) | (DiffTone::Modified, true) => DiffLineStyle {
+            accent_bar: palette.diff.add_gutter.gpui(),
+            gutter_bg: tint_token(palette.diff.add_gutter, gutter_alpha),
+            gutter_text: tint_token(palette.diff.add_gutter, num_alpha),
+            sign: "+",
+            sign_color: palette.diff.add_gutter.gpui(),
+            line_bg: palette.diff.add_line_bg.gpui(),
+            word_bg: palette.diff.add_word_bg.gpui(),
+        },
+        (DiffTone::Deleted, _) | (DiffTone::Modified, false) => DiffLineStyle {
+            accent_bar: palette.diff.del_gutter.gpui(),
+            gutter_bg: tint_token(palette.diff.del_gutter, gutter_alpha),
+            gutter_text: tint_token(palette.diff.del_gutter, num_alpha),
+            sign: "-",
+            sign_color: palette.diff.del_gutter.gpui(),
+            line_bg: palette.diff.del_line_bg.gpui(),
+            word_bg: palette.diff.del_word_bg.gpui(),
+        },
+        (DiffTone::Context, _) => DiffLineStyle {
+            accent_bar: transparent,
+            gutter_bg: palette.diff.gutter_bg.gpui(),
+            gutter_text: palette.diff.gutter_text.gpui(),
+            sign: "",
+            sign_color: transparent,
+            line_bg: palette.panel.gpui(),
+            word_bg: transparent,
+        },
     }
 }
 
 #[cfg(feature = "gui")]
+fn unified_row_style(palette: &crate::theme::ThemePalette, tone: DiffTone) -> DiffLineStyle {
+    let transparent = gpui::rgba(0x0000_0000);
+    let gutter_alpha = if palette.resolved.is_dark() {
+        0x20
+    } else {
+        0x1A
+    };
+    let num_alpha = if palette.resolved.is_dark() {
+        0xCC
+    } else {
+        0xDD
+    };
+    match tone {
+        DiffTone::Added => DiffLineStyle {
+            accent_bar: palette.diff.add_gutter.gpui(),
+            gutter_bg: tint_token(palette.diff.add_gutter, gutter_alpha),
+            gutter_text: tint_token(palette.diff.add_gutter, num_alpha),
+            sign: "+",
+            sign_color: palette.diff.add_gutter.gpui(),
+            line_bg: palette.diff.add_line_bg.gpui(),
+            word_bg: palette.diff.add_word_bg.gpui(),
+        },
+        DiffTone::Deleted => DiffLineStyle {
+            accent_bar: palette.diff.del_gutter.gpui(),
+            gutter_bg: tint_token(palette.diff.del_gutter, gutter_alpha),
+            gutter_text: tint_token(palette.diff.del_gutter, num_alpha),
+            sign: "-",
+            sign_color: palette.diff.del_gutter.gpui(),
+            line_bg: palette.diff.del_line_bg.gpui(),
+            word_bg: palette.diff.del_word_bg.gpui(),
+        },
+        DiffTone::Modified => DiffLineStyle {
+            accent_bar: palette.diff.mod_gutter.gpui(),
+            gutter_bg: tint_token(palette.diff.mod_gutter, gutter_alpha),
+            gutter_text: tint_token(palette.diff.mod_gutter, num_alpha),
+            sign: "~",
+            sign_color: palette.diff.mod_gutter.gpui(),
+            line_bg: palette.diff.mod_line_bg.gpui(),
+            word_bg: palette.diff.mod_word_bg.gpui(),
+        },
+        DiffTone::Context => DiffLineStyle {
+            accent_bar: transparent,
+            gutter_bg: palette.diff.gutter_bg.gpui(),
+            gutter_text: palette.diff.gutter_text.gpui(),
+            sign: "",
+            sign_color: transparent,
+            line_bg: palette.panel.gpui(),
+            word_bg: transparent,
+        },
+    }
+}
+
+#[cfg(any(feature = "gui", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LineStyleRun {
+    start: usize,
+    end: usize,
+    fg_rgb: Option<u32>,
+    bg_word: bool,
+    bold: bool,
+    italic: bool,
+}
+
+/// Expands `\t` characters to spaces while optionally returning a `raw_byte -> expanded_byte`
+/// mapping table (`len == raw.len() + 1`) so inline word-diff and syntax spans stay aligned.
+#[cfg(any(feature = "gui", test))]
+fn expand_tabs_with_map(raw: &str, tab_width: u8) -> (String, Option<Vec<usize>>) {
+    if !raw.contains('\t') {
+        return (raw.to_string(), None);
+    }
+    let tab = usize::from(tab_width.max(1));
+    let mut expanded = String::with_capacity(raw.len() + 16);
+    let mut map = vec![0usize; raw.len() + 1];
+    let mut col = 0usize;
+
+    for (raw_byte_idx, ch) in raw.char_indices() {
+        map[raw_byte_idx] = expanded.len();
+        if ch == '\t' {
+            let spaces = tab - (col % tab);
+            for _ in 0..spaces {
+                expanded.push(' ');
+            }
+            col += spaces;
+        } else {
+            expanded.push(ch);
+            col += 1;
+        }
+    }
+    map[raw.len()] = expanded.len();
+    (expanded, Some(map))
+}
+
+/// Intersects inline word-diff spans and syntax highlight spans into sorted, non-overlapping,
+/// char-boundary-safe style runs over the tab-expanded line text.
+#[cfg(any(feature = "gui", test))]
+fn build_line_style_runs(
+    raw_text: &str,
+    tab_width: u8,
+    inline_spans: &[InlineSpan],
+    syntax_spans: Option<&[SyntaxTokenSpan]>,
+) -> (String, Vec<LineStyleRun>) {
+    let (expanded, byte_map) = expand_tabs_with_map(raw_text, tab_width);
+    let map_offset = |raw_off: usize| -> usize {
+        byte_map.as_ref().map_or(raw_off, |m| {
+            m.get(raw_off).copied().unwrap_or(expanded.len())
+        })
+    };
+
+    let mut word_ranges: Vec<(usize, usize)> = Vec::new();
+    for s in inline_spans {
+        if s.emphasized
+            && s.start_byte < s.end_byte
+            && s.end_byte <= raw_text.len()
+            && raw_text.is_char_boundary(s.start_byte)
+            && raw_text.is_char_boundary(s.end_byte)
+        {
+            let a = map_offset(s.start_byte);
+            let b = map_offset(s.end_byte);
+            if a < b && b <= expanded.len() {
+                word_ranges.push((a, b));
+            }
+        }
+    }
+
+    let mut syn_ranges: Vec<(usize, usize, u32, bool, bool)> = Vec::new();
+    if let Some(tokens) = syntax_spans {
+        for t in tokens {
+            if t.start_byte < t.end_byte
+                && t.end_byte <= raw_text.len()
+                && raw_text.is_char_boundary(t.start_byte)
+                && raw_text.is_char_boundary(t.end_byte)
+            {
+                let a = map_offset(t.start_byte);
+                let b = map_offset(t.end_byte);
+                if a < b && b <= expanded.len() {
+                    syn_ranges.push((a, b, t.rgb, t.bold, t.italic));
+                }
+            }
+        }
+    }
+
+    if word_ranges.is_empty() && syn_ranges.is_empty() {
+        return (expanded, Vec::new());
+    }
+
+    let mut cuts = Vec::with_capacity(word_ranges.len() * 2 + syn_ranges.len() * 2 + 2);
+    cuts.push(0usize);
+    cuts.push(expanded.len());
+    for &(a, b) in &word_ranges {
+        cuts.push(a);
+        cuts.push(b);
+    }
+    for &(a, b, _, _, _) in &syn_ranges {
+        cuts.push(a);
+        cuts.push(b);
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let mut runs: Vec<LineStyleRun> = Vec::with_capacity(cuts.len());
+    for win in cuts.windows(2) {
+        let (a, b) = (win[0], win[1]);
+        if a >= b
+            || b > expanded.len()
+            || !expanded.is_char_boundary(a)
+            || !expanded.is_char_boundary(b)
+        {
+            continue;
+        }
+        let bg_word = word_ranges.iter().any(|&(wa, wb)| wa <= a && b <= wb);
+        let syn = syn_ranges
+            .iter()
+            .find(|&&(sa, sb, _, _, _)| sa <= a && b <= sb);
+        let fg_rgb = syn.map(|s| s.2);
+        let bold = syn.is_some_and(|s| s.3);
+        let italic = syn.is_some_and(|s| s.4);
+
+        if fg_rgb.is_none() && !bg_word && !bold && !italic {
+            continue;
+        }
+
+        if let Some(prev) = runs.last_mut()
+            && prev.end == a
+            && prev.fg_rgb == fg_rgb
+            && prev.bg_word == bg_word
+            && prev.bold == bold
+            && prev.italic == italic
+        {
+            prev.end = b;
+        } else {
+            runs.push(LineStyleRun {
+                start: a,
+                end: b,
+                fg_rgb,
+                bg_word,
+                bold,
+                italic,
+            });
+        }
+    }
+
+    (expanded, runs)
+}
+
+/// Renders an entire code line inside a single GPUI [`StyledText`] layout so character spacing,
+/// indentation columns, and kerning remain 100% stable before and after syntax highlighting.
+#[cfg(feature = "gui")]
 fn render_code_line_spans(
-    text: &str,
+    raw_text: &str,
+    tab_width: u8,
     inline_spans: &[InlineSpan],
     syntax_spans: Option<&[SyntaxTokenSpan]>,
     word_bg: gpui::Rgba,
 ) -> impl IntoElement + use<> {
     let palette = active_palette();
-    let mut row = div().flex().items_center().whitespace_nowrap();
+    let (expanded, runs) = build_line_style_runs(raw_text, tab_width, inline_spans, syntax_spans);
+    let word_bg_hsla: gpui::Hsla = word_bg.into();
 
-    // If inline word-diff spans are present and valid for this expanded string, render emphasized spans.
-    if !inline_spans.is_empty()
-        && inline_spans
-            .last()
-            .is_some_and(|s| s.end_byte <= text.len())
-    {
-        for span in inline_spans {
-            if let Some(seg) = text.get(span.start_byte..span.end_byte) {
-                row = row.child(
-                    div()
-                        .rounded(px(2.0))
-                        .when(span.emphasized, |el| el.bg(word_bg))
-                        .text_color(palette.text.gpui())
-                        .child(seg.to_string()),
-                );
-            }
-        }
-        return row;
+    let styled = if runs.is_empty() {
+        StyledText::new(expanded)
+    } else {
+        let highlights = runs.into_iter().map(|run| {
+            let style = HighlightStyle {
+                color: run.fg_rgb.map(|rgb| ColorToken::rgb(rgb).hsla()),
+                background_color: run.bg_word.then_some(word_bg_hsla),
+                font_weight: run.bold.then_some(FontWeight::SEMIBOLD),
+                font_style: run.italic.then_some(FontStyle::Italic),
+                ..HighlightStyle::default()
+            };
+            (run.start..run.end, style)
+        });
+        StyledText::new(expanded).with_highlights(highlights)
+    };
+
+    div()
+        .whitespace_nowrap()
+        .text_color(palette.text.gpui())
+        .child(styled)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_tabs_and_remaps_inline_and_syntax_offsets_cleanly() {
+        let raw = "\tlet ışık = 42;";
+        let raw_let_start = 1; // right after '\t'
+        let raw_let_end = 4; // "let"
+        let raw_val_start = raw.find("42").expect("value present");
+        let raw_val_end = raw_val_start + 2;
+
+        let inline = vec![InlineSpan {
+            start_byte: raw_val_start,
+            end_byte: raw_val_end,
+            emphasized: true,
+        }];
+        let syntax = vec![
+            SyntaxTokenSpan {
+                start_byte: raw_let_start,
+                end_byte: raw_let_end,
+                rgb: 0xAA_BB_CC,
+                bold: true,
+                italic: false,
+            },
+            SyntaxTokenSpan {
+                start_byte: raw_val_start,
+                end_byte: raw_val_end,
+                rgb: 0x11_22_33,
+                bold: false,
+                italic: false,
+            },
+        ];
+
+        let (expanded, runs) = build_line_style_runs(raw, 4, &inline, Some(&syntax));
+        assert_eq!(expanded, "    let ışık = 42;");
+        assert_eq!(runs.len(), 2);
+        assert_eq!(&expanded[runs[0].start..runs[0].end], "let");
+        assert_eq!(runs[0].fg_rgb, Some(0xAA_BB_CC));
+        assert!(runs[0].bold);
+        assert!(!runs[0].bg_word);
+
+        assert_eq!(&expanded[runs[1].start..runs[1].end], "42");
+        assert_eq!(runs[1].fg_rgb, Some(0x11_22_33));
+        assert!(runs[1].bg_word);
     }
 
-    // Otherwise, if async `syntect` syntax highlighting spans arrived, render colored syntax tokens!
-    if let Some(tokens) = syntax_spans
-        && !tokens.is_empty()
-        && tokens.last().is_some_and(|t| t.end_byte <= text.len())
-    {
-        for tok in tokens {
-            if let Some(seg) = text.get(tok.start_byte..tok.end_byte) {
-                row = row.child(
-                    div()
-                        .text_color(ColorToken::rgb(tok.rgb).gpui())
-                        .when(tok.bold, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
-                        .child(seg.to_string()),
-                );
-            }
-        }
-        return row;
-    }
+    #[test]
+    fn intersects_overlapping_syntax_and_word_diff_without_overlaps() {
+        let raw = "let alpha = beta;";
+        let inline = vec![InlineSpan {
+            start_byte: 4,
+            end_byte: 9, // "alpha"
+            emphasized: true,
+        }];
+        let syntax = vec![SyntaxTokenSpan {
+            start_byte: 0,
+            end_byte: 17,
+            rgb: 0xDD_EE_FF,
+            bold: false,
+            italic: false,
+        }];
 
-    row.child(
-        div()
-            .text_color(palette.text.gpui())
-            .child(text.to_string()),
-    )
+        let (expanded, runs) = build_line_style_runs(raw, 4, &inline, Some(&syntax));
+        assert_eq!(expanded, raw);
+        assert_eq!(runs.len(), 3);
+        assert_eq!(&expanded[runs[0].start..runs[0].end], "let ");
+        assert!(!runs[0].bg_word);
+        assert_eq!(&expanded[runs[1].start..runs[1].end], "alpha");
+        assert!(runs[1].bg_word);
+        assert_eq!(runs[1].fg_rgb, Some(0xDD_EE_FF));
+        assert_eq!(&expanded[runs[2].start..runs[2].end], " = beta;");
+        assert!(!runs[2].bg_word);
+    }
 }

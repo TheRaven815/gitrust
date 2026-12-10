@@ -23,7 +23,7 @@ use crate::a11y::FocusZone;
 #[cfg(feature = "gui")]
 use crate::components::overlays::{CommandId, ContextMenuItem};
 #[cfg(feature = "gui")]
-use crate::components::ui_icons::{UiIcon, render_ui_icon};
+use crate::components::ui_icons::{UiIcon, render_app_logo, render_ui_icon};
 #[cfg(feature = "gui")]
 use crate::strings::UiStrings;
 #[cfg(feature = "gui")]
@@ -551,21 +551,8 @@ impl CockpitWorkspace {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .w(px(28.0))
-                                    .h(px(28.0))
-                                    .rounded(px(7.0))
-                                    .bg(palette.primary.gpui())
-                                    .text_color(palette.primary_text.gpui())
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child("GR"),
-                            )
+                            .gap(px(10.0))
+                            .child(render_app_logo(32.0))
                             .child(
                                 div()
                                     .flex()

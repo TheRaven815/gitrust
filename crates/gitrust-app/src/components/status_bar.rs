@@ -281,7 +281,7 @@ impl Render for HoveredHintBar {
                     .flex_shrink_0()
                     .child(
                         div()
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::theme::active_code_font())
                             .text_color(palette.subtle.gpui())
                             .max_w(px(320.0))
                             .truncate()

@@ -7,6 +7,8 @@
       Scope="perUser">
     <MajorUpgrade DowngradeErrorMessage="A newer version of GitRust is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="GitRustIcon" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="GitRustIcon" />
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="INSTALLFOLDER" Name="GitRust" />
@@ -28,6 +30,7 @@
           Name="GitRust"
           Description="GPU-accelerated native Rust desktop Git client"
           Target="[INSTALLFOLDER]gitrust.exe"
+          Icon="GitRustIcon"
           WorkingDirectory="INSTALLFOLDER" />
       <RemoveFolder Id="CleanUpShortCut" Directory="ApplicationProgramsFolder" On="uninstall" />
       <RegistryValue Root="HKCU" Key="Software\GitRust" Name="installed" Type="integer" Value="1" KeyPath="yes" />

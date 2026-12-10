@@ -257,7 +257,7 @@ impl CockpitWorkspace {
                         palette.border.gpui()
                     })
                     .text_xs()
-                    .font_family("JetBrains Mono")
+                    .font_family(crate::theme::active_code_font())
                     .text_color(palette.text.gpui())
                     .truncate()
                     .cursor_pointer()
@@ -314,7 +314,7 @@ impl CockpitWorkspace {
                         .child(
                             div()
                                 .text_xs()
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::theme::active_code_font())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(palette.text.gpui())
                                 .child(conflict.path.clone()),
@@ -498,7 +498,7 @@ impl CockpitWorkspace {
                                 .flex_1()
                                 .p(px(6.0))
                                 .overflow_y_scroll()
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::theme::active_code_font())
                                 .text_size(px(11.0))
                                 .text_color(palette.text.gpui())
                                 .child(body),
@@ -700,7 +700,7 @@ impl CockpitWorkspace {
                         .gap(px(8.0))
                         .child(
                             div()
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::theme::active_code_font())
                                 .text_xs()
                                 .font_weight(gpui::FontWeight::BOLD)
                                 .text_color(palette.primary.gpui())
@@ -800,7 +800,7 @@ impl CockpitWorkspace {
                         })
                         .hover(|s| s.bg(palette.hover.gpui()))
                         .text_xs()
-                        .font_family("JetBrains Mono")
+                        .font_family(crate::theme::active_code_font())
                         .text_color(palette.text.gpui())
                         .truncate()
                         .cursor_pointer()
@@ -982,7 +982,7 @@ impl CockpitWorkspace {
                         })
                         .hover(|s| s.bg(palette.hover.gpui()))
                         .text_xs()
-                        .font_family("JetBrains Mono")
+                        .font_family(crate::theme::active_code_font())
                         .text_color(palette.text.gpui())
                         .truncate()
                         .cursor_pointer()
@@ -1111,7 +1111,7 @@ impl CockpitWorkspace {
             .child(
                 div()
                     .text_xs()
-                    .font_family("JetBrains Mono")
+                    .font_family(crate::theme::active_code_font())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(palette.text.gpui())
                     .truncate()
@@ -1201,7 +1201,7 @@ impl CockpitWorkspace {
                                 .child(
                                     div()
                                         .w(px(50.0))
-                                        .font_family("JetBrains Mono")
+                                        .font_family(crate::theme::active_code_font())
                                         .text_size(px(10.5))
                                         .text_color(if line.is_group_start {
                                             palette.primary.gpui()
@@ -1243,7 +1243,7 @@ impl CockpitWorkspace {
                             div()
                                 .w(px(36.0))
                                 .flex_shrink_0()
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::theme::active_code_font())
                                 .text_size(px(10.5))
                                 .text_color(palette.subtle.gpui())
                                 .child(format!("{}", line.line_no)),
@@ -1252,7 +1252,7 @@ impl CockpitWorkspace {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::theme::active_code_font())
                                 .text_size(px(11.5))
                                 .text_color(palette.text.gpui())
                                 .truncate()
@@ -1322,7 +1322,7 @@ impl CockpitWorkspace {
                                 .flex_1()
                                 .child(
                                     div()
-                                        .font_family("JetBrains Mono")
+                                        .font_family(crate::theme::active_code_font())
                                         .text_xs()
                                         .text_color(palette.primary.gpui())
                                         .child(commit.short_sha.clone()),
@@ -1397,7 +1397,7 @@ impl CockpitWorkspace {
             .child(
                 div()
                     .text_xs()
-                    .font_family("JetBrains Mono")
+                    .font_family(crate::theme::active_code_font())
                     .text_color(palette.subtle.gpui())
                     .child("↔"),
             )
@@ -1497,7 +1497,7 @@ impl CockpitWorkspace {
                         .child(
                             div()
                                 .text_xs()
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::theme::active_code_font())
                                 .text_color(palette.text.gpui())
                                 .truncate()
                                 .child(f.path.clone()),
@@ -1506,7 +1506,7 @@ impl CockpitWorkspace {
                             div()
                                 .flex_shrink_0()
                                 .text_size(px(10.5))
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::theme::active_code_font())
                                 .text_color(palette.subtle.gpui())
                                 .child(format!("+{} -{}", f.additions, f.deletions)),
                         ),
@@ -1618,7 +1618,7 @@ impl CockpitWorkspace {
                     })
                     .hover(|s| s.bg(palette.hover.gpui()))
                     .text_xs()
-                    .font_family("JetBrains Mono")
+                    .font_family(crate::theme::active_code_font())
                     .text_color(if is_dir {
                         palette.muted.gpui()
                     } else {
@@ -1672,7 +1672,7 @@ impl CockpitWorkspace {
             .child(
                 div()
                     .text_xs()
-                    .font_family("JetBrains Mono")
+                    .font_family(crate::theme::active_code_font())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(palette.text.gpui())
                     .truncate()
@@ -1828,7 +1828,7 @@ impl CockpitWorkspace {
                             })
                             .child(
                                 div()
-                                    .font_family("JetBrains Mono")
+                                    .font_family(crate::theme::active_code_font())
                                     .text_size(px(11.0))
                                     .text_color(palette.text.gpui())
                                     .child(code),
@@ -1920,7 +1920,7 @@ impl CockpitWorkspace {
                             div()
                                 .w(px(38.0))
                                 .flex_shrink_0()
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::theme::active_code_font())
                                 .text_size(px(10.5))
                                 .text_color(palette.subtle.gpui())
                                 .child(format!("{line_no}")),
@@ -1929,7 +1929,7 @@ impl CockpitWorkspace {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::theme::active_code_font())
                                 .text_size(px(11.5))
                                 .text_color(palette.text.gpui())
                                 .truncate()
@@ -2063,7 +2063,7 @@ impl CockpitWorkspace {
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_family("JetBrains Mono")
+                                    .font_family(crate::theme::active_code_font())
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(palette.primary.gpui())
                                     .child(rem.name.clone()),
@@ -2071,7 +2071,7 @@ impl CockpitWorkspace {
                             .child(
                                 div()
                                     .text_size(px(10.5))
-                                    .font_family("JetBrains Mono")
+                                    .font_family(crate::theme::active_code_font())
                                     .text_color(palette.muted.gpui())
                                     .truncate()
                                     .child(format!("fetch: {}", rem.fetch_url)),
@@ -2080,7 +2080,7 @@ impl CockpitWorkspace {
                                 el.child(
                                     div()
                                         .text_size(px(10.5))
-                                        .font_family("JetBrains Mono")
+                                        .font_family(crate::theme::active_code_font())
                                         .text_color(palette.remote.gpui())
                                         .truncate()
                                         .child(format!("push:  {}", rem.push_url)),
@@ -2185,7 +2185,7 @@ impl CockpitWorkspace {
             .child(
                 div()
                     .text_xs()
-                    .font_family("JetBrains Mono")
+                    .font_family(crate::theme::active_code_font())
                     .text_color(palette.muted.gpui())
                     .child(if lfs.installed {
                         format!(
@@ -2289,14 +2289,14 @@ impl CockpitWorkspace {
                                 .gap(px(6.0))
                                 .child(
                                     div()
-                                        .font_family("JetBrains Mono")
+                                        .font_family(crate::theme::active_code_font())
                                         .text_xs()
                                         .text_color(palette.text.gpui())
                                         .child(sub.path.clone()),
                                 )
                                 .child(
                                     div()
-                                        .font_family("JetBrains Mono")
+                                        .font_family(crate::theme::active_code_font())
                                         .text_size(px(10.5))
                                         .text_color(palette.subtle.gpui())
                                         .child(sub.short_sha.clone()),
@@ -2391,7 +2391,7 @@ impl CockpitWorkspace {
                     .flex()
                     .items_center()
                     .gap(px(6.0))
-                    .font_family("JetBrains Mono")
+                    .font_family(crate::theme::active_code_font())
                     .text_size(px(11.0))
                     .child(
                         div()

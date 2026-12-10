@@ -121,7 +121,7 @@ pub fn list_branches_and_tags(repo_root: &Path) -> CoreResult<RefsSnapshot> {
         .args([
             "for-each-ref",
             "--sort=-committerdate",
-            "--format=%(refname)%00%(refname:short)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(objectname:short)",
+            "--format=%(refname)%00%(symref)%00%(HEAD)%00%(upstream:short)%00%(upstream:track)%00%(objectname:short)",
             "refs/heads",
             "refs/remotes",
         ])
@@ -129,8 +129,8 @@ pub fn list_branches_and_tags(repo_root: &Path) -> CoreResult<RefsSnapshot> {
 
     for line in branch_out.lines() {
         let mut cols = line.split('\0');
-        let full_ref = cols.next().unwrap_or("");
-        let short_name = cols.next().unwrap_or("").trim();
+        let full_ref = cols.next().unwrap_or("").trim();
+        let symref = cols.next().unwrap_or("").trim();
         let head_mark = cols.next().unwrap_or("").trim();
         let upstream = cols
             .next()
@@ -140,14 +140,31 @@ pub fn list_branches_and_tags(repo_root: &Path) -> CoreResult<RefsSnapshot> {
         let track = cols.next().unwrap_or("");
         let tip_oid = cols.next().unwrap_or("").trim().to_string();
 
-        if short_name.is_empty() || short_name.ends_with("/HEAD") {
+        // Skip symbolic refs (such as `refs/remotes/origin/HEAD`, whose `%(refname:short)`
+        // collapses to bare `"origin"`) and any explicit `/HEAD` pointers.
+        if full_ref.is_empty() || !symref.is_empty() || full_ref.ends_with("/HEAD") {
             continue;
         }
+
+        let (name, is_remote) = if let Some(local) = full_ref.strip_prefix("refs/heads/") {
+            if local.is_empty() {
+                continue;
+            }
+            (local, false)
+        } else if let Some(remote) = full_ref.strip_prefix("refs/remotes/") {
+            // A valid remote tracking branch always has `<remote>/<branch>` form.
+            if remote.is_empty() || !remote.contains('/') || remote.ends_with("/HEAD") {
+                continue;
+            }
+            (remote, true)
+        } else {
+            continue;
+        };
+
         let (ahead, behind) = parse_track_counts(track);
-        let is_remote = full_ref.starts_with("refs/remotes/");
         let entry = BranchRef {
-            name: short_name.to_string(),
-            is_head: head_mark == "*",
+            name: name.to_string(),
+            is_head: !is_remote && head_mark == "*",
             is_remote,
             upstream,
             ahead,
@@ -162,6 +179,7 @@ pub fn list_branches_and_tags(repo_root: &Path) -> CoreResult<RefsSnapshot> {
     }
 
     let tag_out = GitCommand::in_repo(&dirs.worktree_root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args([
             "for-each-ref",
             "--sort=-creatordate",
@@ -218,7 +236,8 @@ pub fn create_branch(
     Ok(())
 }
 
-/// Switches to `branch_name` with explicit dirty-worktree handling (Fail, Carry, or Stash & Switch).
+/// Switches to an **existing** local `branch_name` with explicit dirty-worktree handling
+/// (Fail, Carry, or Stash & Switch). Never auto-creates missing branches (`--no-guess`).
 pub fn checkout_branch(
     repo_root: &Path,
     branch_name: &str,
@@ -233,6 +252,20 @@ pub fn checkout_branch(
     let _guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    // Ensure the target is an existing local branch so Git never silently creates a new
+    // branch via DWIM guessing or detaches HEAD on a remote ref/tag.
+    let local_ref = format!("refs/heads/{target}");
+    let exists = GitCommand::in_repo(&dirs.worktree_root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["show-ref", "--verify", "--quiet", &local_ref])
+        .run_checked()
+        .is_ok();
+    if !exists {
+        return Err(CoreError::invalid_input(format!(
+            "local branch `{target}` does not exist; create it explicitly before switching"
+        )));
+    }
 
     let status = read_working_tree_status(&dirs.worktree_root)?;
     let is_dirty = !status.entries.is_empty();
@@ -263,7 +296,7 @@ pub fn checkout_branch(
     }
 
     GitCommand::in_repo(&dirs.worktree_root)
-        .args(["checkout", target])
+        .args(["checkout", "--no-guess", target])
         .run_checked()?;
 
     Ok(CheckoutOutcome {
@@ -278,6 +311,12 @@ pub fn checkout_remote_branch(
     remote_ref: &str,
     local_name: Option<&str>,
 ) -> CoreResult<String> {
+    let remote_ref = remote_ref.trim();
+    if remote_ref.is_empty() || !remote_ref.contains('/') || remote_ref.ends_with("/HEAD") {
+        return Err(CoreError::invalid_input(format!(
+            "invalid remote branch reference `{remote_ref}`"
+        )));
+    }
     let dirs = resolve_git_dirs(repo_root)?;
     let lock = repo_write_lock(&dirs.common_dir);
     let _guard = lock
@@ -876,6 +915,76 @@ mod tests {
         let pull = pull_with_strategy(&work, PullStrategy::FastForwardOnly, None, |_| {})
             .expect("pull ff-only");
         assert_eq!(pull, PullOutcome::UpToDate);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filters_remote_head_symref_and_never_auto_creates_branches_on_checkout() {
+        let (root, _bare, work) = setup_repo_with_bare_remote("symref_guard");
+
+        // Create `refs/remotes/origin/HEAD -> refs/remotes/origin/main` (standard after `git clone`)
+        GitCommand::in_repo(&work)
+            .args(["remote", "set-head", "origin", "main"])
+            .run_checked()
+            .expect("set remote head");
+
+        // Also create a remote-only branch `origin/remote-only`
+        GitCommand::in_repo(&work)
+            .args(["push", "origin", "HEAD:refs/heads/remote-only"])
+            .run_checked()
+            .expect("push remote-only");
+        let _ = fetch_remote(&work, Some("origin"), None, |_| {}).expect("fetch");
+
+        let refs = list_branches_and_tags(&work).expect("list refs");
+        assert_eq!(
+            refs.local_branches
+                .iter()
+                .map(|b| b.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["main"]
+        );
+        assert!(
+            refs.remote_branches
+                .iter()
+                .all(|b| b.name != "origin" && !b.name.ends_with("/HEAD")),
+            "symref origin/HEAD must never leak as a remote branch: {:?}",
+            refs.remote_branches
+        );
+        assert!(refs.remote_branches.iter().any(|b| b.name == "origin/main"));
+        assert!(
+            refs.remote_branches
+                .iter()
+                .any(|b| b.name == "origin/remote-only")
+        );
+
+        // Attempting to checkout a remote-only branch name must NEVER auto-create a local branch
+        assert!(
+            checkout_branch(&work, "remote-only", CheckoutDirtyStrategy::FailIfDirty).is_err(),
+            "checkout_branch must reject non-existent local branches even when origin/<name> exists"
+        );
+        assert!(
+            checkout_branch(
+                &work,
+                "origin/remote-only",
+                CheckoutDirtyStrategy::FailIfDirty
+            )
+            .is_err(),
+            "checkout_branch must reject remote refs instead of detaching HEAD"
+        );
+        assert!(checkout_remote_branch(&work, "origin", None).is_err());
+        assert!(checkout_remote_branch(&work, "origin/HEAD", None).is_err());
+
+        // Confirm local branches remained untouched (only `main`)
+        let refs_after = list_branches_and_tags(&work).expect("list refs after");
+        assert_eq!(
+            refs_after
+                .local_branches
+                .iter()
+                .map(|b| b.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["main"]
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }

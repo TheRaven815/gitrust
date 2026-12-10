@@ -25,11 +25,11 @@ use gitrust_core::{
     CommitDraft, CommitRequest, DEFAULT_HISTORY_PAGE_SIZE, FocusRefreshDecision, GitCommand,
     GitProgress, HistoryQuery, Locale, PullOutcome, PullStrategy, PushPlan, RepoFileWatcher,
     StagingMode, SyntaxHighlightConfig, UnifiedSelection, active_locale, add_local_repo,
-    add_to_gitignore, audit_registered_repos, checkout_branch, checkout_remote_branch,
-    clone_repository, create_branch, create_commit, create_tag, delete_branch, delete_tag,
-    discard_block, discard_hunk, discard_paths, execute_push, fetch_remote,
-    highlight_computed_diff, import_dropped_paths, init_repository, list_branches_and_tags,
-    load_commit_detail, load_commit_file_diff, load_commit_history, load_working_diff,
+    add_to_gitignore, audit_registered_repos, checkout_branch, clone_repository, create_branch,
+    create_commit, create_tag, delete_branch, delete_tag, discard_block, discard_hunk,
+    discard_paths, execute_push, fetch_remote, highlight_computed_diff, import_dropped_paths,
+    init_repository, list_branches_and_tags, load_commit_detail, load_commit_file_diff,
+    load_commit_history, load_working_diff,
     platform::{open_in_external_editor, open_in_terminal, reveal_in_file_manager},
     prepare_push_plan, pull_with_strategy, push_tag, read_working_tree_status,
     recent_commit_messages, remove_registered_repo, rename_branch, repair_missing_repo,
@@ -600,9 +600,9 @@ impl CockpitWorkspace {
         self.reload_active_diff(false, cx);
     }
 
-    /// Loads diff asynchronously on the background executor (never blocking the UI message loop),
-    /// delivers Frame-1 raw + inline word diff immediately, then streams `syntect` syntax
-    /// highlighting tokens.
+    /// Loads diff asynchronously on the background executor (never blocking the UI message loop).
+    /// Standard diffs (`<= 1,500` rows) arrive with `syntect` syntax highlighting in a single UI
+    /// update (zero pop-in), while huge diffs render immediately and stream colors afterward.
     pub(crate) fn reload_active_diff(&mut self, is_commit_diff: bool, cx: &mut Context<Self>) {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
@@ -623,46 +623,71 @@ impl CockpitWorkspace {
         } else {
             let Some(file) = self.working_files.get(self.selected_change_idx).cloned() else {
                 self.active_working_diff = None;
+                self.active_diff_highlight = None;
                 cx.notify();
                 return;
             };
             Err((file.path, file.status.to_core(), self.viewing_staged_diff))
         };
 
+        self.diff_load_seq = self.diff_load_seq.wrapping_add(1);
+        let load_seq = self.diff_load_seq;
+
         cx.spawn(async move |this, cx| {
+            const INLINE_HIGHLIGHT_ROW_LIMIT: usize = 1_500;
             let computed = cx
                 .background_executor()
                 .spawn(async move {
-                    match job {
+                    let diff = match job {
                         Ok((sha, path)) => {
                             load_commit_file_diff(&repo_path, &sha, &path, diff_options).ok()
                         }
                         Err((path, status, staged)) => {
                             load_working_diff(&repo_path, &path, status, staged, diff_options).ok()
                         }
-                    }
+                    }?;
+
+                    let inline_hl = (!diff.is_binary
+                        && diff.split_rows.len() <= INLINE_HIGHLIGHT_ROW_LIMIT)
+                        .then(|| {
+                            highlight_computed_diff(
+                                &diff,
+                                dark_mode,
+                                SyntaxHighlightConfig::default(),
+                            )
+                        });
+                    Some((diff, inline_hl))
                 })
                 .await;
 
-            let Some(diff) = computed else {
+            let Some((diff, inline_hl)) = computed else {
                 return;
             };
 
-            let diff_for_hl = diff.clone();
+            let need_deferred_hl = inline_hl.is_none() && !diff.is_binary;
+            let diff_for_hl = need_deferred_hl.then(|| diff.clone());
+            let mut applied = false;
             let updated = this.update(cx, |ws, cx| {
+                if ws.diff_load_seq != load_seq {
+                    return;
+                }
+                applied = true;
                 if is_commit_diff {
                     ws.active_commit_diff = Some(diff);
                 } else {
                     ws.active_working_diff = Some(diff);
                 }
-                ws.active_diff_highlight = None;
+                ws.active_diff_highlight = inline_hl;
                 ws.diff_list_state.selected_index = Some(0);
                 cx.notify();
             });
-            if updated.is_err() {
+            if updated.is_err() || !applied {
                 return;
             }
 
+            let Some(diff_for_hl) = diff_for_hl else {
+                return;
+            };
             let hl = cx
                 .background_executor()
                 .spawn(async move {
@@ -674,6 +699,9 @@ impl CockpitWorkspace {
                 })
                 .await;
             let _ = this.update(cx, |ws, cx| {
+                if ws.diff_load_seq != load_seq {
+                    return;
+                }
                 ws.active_diff_highlight = Some(hl);
                 cx.notify();
             });
@@ -1211,41 +1239,144 @@ impl CockpitWorkspace {
         .detach();
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn perform_branch_checkout(
         &mut self,
         branch_name: &str,
         strategy: CheckoutDirtyStrategy,
         cx: &mut Context<Self>,
     ) {
+        let locale = active_locale();
+        let entry_kind = self
+            .branches
+            .iter()
+            .find(|b| b.name == branch_name && matches!(b.kind, RefKind::Head | RefKind::Local))
+            .or_else(|| self.branches.iter().find(|b| b.name == branch_name))
+            .map(|b| b.kind);
+
+        // Clicking the already checked-out HEAD branch is a harmless no-op.
+        if entry_kind == Some(RefKind::Head) {
+            self.center_tab = CenterTab::Log;
+            cx.notify();
+            return;
+        }
+
+        // Clicking a tag never detaches HEAD; jump to the tagged commit in History if visible.
+        if entry_kind == Some(RefKind::Tag) {
+            if let Some((idx, sha)) = self.commits.iter().enumerate().find_map(|(i, c)| {
+                let has_tag = c
+                    .refs
+                    .iter()
+                    .any(|(k, name)| *k == RefKind::Tag && name == branch_name)
+                    || c.containing_tags.iter().any(|t| t == branch_name);
+                has_tag.then(|| (i, c.sha.clone()))
+            }) {
+                self.center_tab = CenterTab::Log;
+                self.select_commit_row(idx, &sha, cx);
+            } else {
+                let msg = if locale == Locale::Tr {
+                    format!(
+                        "'{branch_name}' bir etikettir; doğrudan checkout yapılmaz (sağ tıklayarak yönetin)."
+                    )
+                } else {
+                    format!(
+                        "'{branch_name}' is a tag and is not checked out on click (right-click to manage)."
+                    )
+                };
+                self.status_bar.update(cx, |bar, cx| {
+                    bar.push_notice(NoticeLevel::Info, msg, cx);
+                });
+            }
+            cx.notify();
+            return;
+        }
+
+        // Clicking a remote branch (e.g. `origin/main` or `origin/feature`) must NEVER
+        // automatically create a new local branch unless the user explicitly creates one.
+        let target_local_branch = if entry_kind == Some(RefKind::Remote) {
+            let suffix = branch_name.split_once('/').map_or("", |(_, rest)| rest);
+            if suffix.is_empty() {
+                return;
+            }
+            if self
+                .branches
+                .iter()
+                .any(|b| b.name == suffix && b.kind == RefKind::Head)
+            {
+                let msg = if locale == Locale::Tr {
+                    format!("Zaten '{suffix}' ({branch_name}) yerel dalındasınız.")
+                } else {
+                    format!("Already on local branch '{suffix}' ({branch_name}).")
+                };
+                self.center_tab = CenterTab::Log;
+                self.status_bar.update(cx, |bar, cx| {
+                    bar.push_notice(NoticeLevel::Info, msg, cx);
+                });
+                cx.notify();
+                return;
+            }
+            if self
+                .branches
+                .iter()
+                .any(|b| b.name == suffix && b.kind == RefKind::Local)
+            {
+                suffix.to_string()
+            } else {
+                let msg = if locale == Locale::Tr {
+                    format!(
+                        "'{branch_name}' yalnızca uzak sunucuda var; otomatik yerel dal oluşturulmadı. Açmak için sağ tıklayın veya '+ Dal' kullanın."
+                    )
+                } else {
+                    format!(
+                        "'{branch_name}' exists only on remote; no local branch was auto-created. Right-click or use '+ Branch' to create one."
+                    )
+                };
+                self.status_bar.update(cx, |bar, cx| {
+                    bar.push_notice(NoticeLevel::Info, msg, cx);
+                });
+                cx.notify();
+                return;
+            }
+        } else if entry_kind == Some(RefKind::Local) {
+            branch_name.to_string()
+        } else {
+            let msg = if locale == Locale::Tr {
+                format!(
+                    "'{branch_name}' adlı yerel dal bulunamadı. Yeni dal açmak için '+ Dal' butonunu kullanın."
+                )
+            } else {
+                format!(
+                    "Local branch '{branch_name}' does not exist. Use '+ Branch' to create a new branch."
+                )
+            };
+            self.status_bar.update(cx, |bar, cx| {
+                bar.push_notice(NoticeLevel::Warning, msg, cx);
+            });
+            cx.notify();
+            return;
+        };
+
         let Some(repo_path) = self.active_real_repo_path() else {
             // Preview mode fallback
             for b in &mut self.branches {
                 if b.kind == RefKind::Head {
                     b.kind = RefKind::Local;
                 }
-                if b.name == branch_name {
+                if b.name == target_local_branch && b.kind == RefKind::Local {
                     b.kind = RefKind::Head;
                 }
             }
             if let Some(repo) = self.repos.get_mut(self.active_repo_idx) {
-                repo.active_branch = branch_name.to_string();
+                repo.active_branch = target_local_branch;
             }
             cx.notify();
             return;
         };
 
-        let is_remote = self
-            .branches
-            .iter()
-            .any(|b| b.name == branch_name && b.kind == RefKind::Remote);
-
-        if !is_remote
-            && strategy == CheckoutDirtyStrategy::FailIfDirty
-            && !self.working_files.is_empty()
-        {
+        if strategy == CheckoutDirtyStrategy::FailIfDirty && !self.working_files.is_empty() {
             self.overlay = Some(ActiveOverlay::BranchDialog {
                 mode: BranchDialogMode::DirtyCheckout {
-                    target_branch: branch_name.to_string(),
+                    target_branch: target_local_branch,
                     dirty_count: self.working_files.len(),
                 },
             });
@@ -1253,13 +1384,8 @@ impl CockpitWorkspace {
             return;
         }
 
-        let res = if is_remote {
-            checkout_remote_branch(&repo_path, branch_name, None).map(|_| ())
-        } else {
-            checkout_branch(&repo_path, branch_name, strategy).map(|_| ())
-        };
-
-        self.report_core_result(res, Some(format!("HEAD → {branch_name}")), cx);
+        let res = checkout_branch(&repo_path, &target_local_branch, strategy).map(|_| ());
+        self.report_core_result(res, Some(format!("HEAD → {target_local_branch}")), cx);
         self.refresh_active_repo(cx);
     }
 
@@ -1472,8 +1598,11 @@ impl CockpitWorkspace {
         cx: &mut Context<Self>,
     ) {
         let locale = active_locale();
-        let (p1, p2) = match &mode {
-            BranchDialogMode::CreateBranch => (
+        let (p1, p2, prefill_1, prefill_2) = match &mode {
+            BranchDialogMode::CreateBranch {
+                initial_name,
+                start_point,
+            } => (
                 if locale == Locale::Tr {
                     "Yeni branch adı (örn. feature/yeni-ozellik)..."
                 } else {
@@ -1484,6 +1613,8 @@ impl CockpitWorkspace {
                 } else {
                     "Start point (blank = HEAD)"
                 },
+                initial_name.clone().unwrap_or_default(),
+                start_point.clone().unwrap_or_default(),
             ),
             BranchDialogMode::RenameBranch { .. } => (
                 if locale == Locale::Tr {
@@ -1492,6 +1623,8 @@ impl CockpitWorkspace {
                     "New branch name..."
                 },
                 "",
+                String::new(),
+                String::new(),
             ),
             BranchDialogMode::CreateTag { .. } => (
                 if locale == Locale::Tr {
@@ -1504,19 +1637,21 @@ impl CockpitWorkspace {
                 } else {
                     "Annotation message (blank = lightweight, filled = annotated)"
                 },
+                String::new(),
+                String::new(),
             ),
-            BranchDialogMode::DirtyCheckout { .. } => ("", ""),
+            BranchDialogMode::DirtyCheckout { .. } => ("", "", String::new(), String::new()),
         };
         self.dialog_primary_input.update(cx, |f, cx| {
             f.set_placeholder(p1, cx);
-            f.clear(cx);
+            f.set_text(prefill_1, cx);
             if !p1.is_empty() {
                 f.focus(window);
             }
         });
         self.dialog_secondary_input.update(cx, |f, cx| {
             f.set_placeholder(p2, cx);
-            f.clear(cx);
+            f.set_text(prefill_2, cx);
         });
         self.overlay = Some(ActiveOverlay::BranchDialog { mode });
         cx.notify();
@@ -1537,7 +1672,7 @@ impl CockpitWorkspace {
         self.overlay = None;
 
         match mode {
-            BranchDialogMode::CreateBranch => {
+            BranchDialogMode::CreateBranch { .. } => {
                 let start = (!secondary.is_empty()).then_some(secondary.as_str());
                 let res = create_branch(&repo_path, &primary, start, true);
                 self.report_core_result(res, Some(format!("Created & switched → {primary}")), cx);
@@ -1728,7 +1863,28 @@ impl CockpitWorkspace {
                 self.execute_undo_last_commit(cx);
             }
             CommandId::OpenCreateBranchDialog => {
-                self.open_branch_dialog(BranchDialogMode::CreateBranch, window, cx);
+                self.open_branch_dialog(
+                    BranchDialogMode::CreateBranch {
+                        initial_name: None,
+                        start_point: None,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            CommandId::OpenCreateBranchFromRemote(remote_ref) => {
+                let suggested = remote_ref
+                    .split_once('/')
+                    .map(|(_, rest)| rest.to_string())
+                    .filter(|s| !s.is_empty());
+                self.open_branch_dialog(
+                    BranchDialogMode::CreateBranch {
+                        initial_name: suggested,
+                        start_point: Some(remote_ref),
+                    },
+                    window,
+                    cx,
+                );
             }
             CommandId::OpenCreateTagDialog => {
                 let target_sha = self.selected_commit().map(|c| c.sha.clone());
@@ -2163,7 +2319,7 @@ impl CockpitWorkspace {
                                 .text_xs()
                                 .child(
                                     div()
-                                        .font_family("JetBrains Mono")
+                                        .font_family(crate::theme::active_code_font())
                                         .text_color(palette.primary.gpui())
                                         .child(c.short_sha.clone()),
                                 )
@@ -2202,7 +2358,7 @@ impl CockpitWorkspace {
                                         .py(px(5.0))
                                         .rounded(px(6.0))
                                         .bg(palette.card.gpui())
-                                        .font_family("JetBrains Mono")
+                                        .font_family(crate::theme::active_code_font())
                                         .text_xs()
                                         .text_color(palette.primary.gpui())
                                         .child(target_line),
@@ -2411,7 +2567,7 @@ impl CockpitWorkspace {
                     )
                 } else {
                     let (title, show_second) = match &mode {
-                        BranchDialogMode::CreateBranch => (
+                        BranchDialogMode::CreateBranch { .. } => (
                             if locale == Locale::Tr {
                                 "Yeni Branch Oluştur"
                             } else {

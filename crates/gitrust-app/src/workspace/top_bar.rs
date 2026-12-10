@@ -17,7 +17,7 @@ use crate::a11y::FocusZone;
 #[cfg(feature = "gui")]
 use crate::components::overlays::{CommandId, ContextMenuItem, QuickPickerKind};
 #[cfg(feature = "gui")]
-use crate::components::ui_icons::{UiIcon, render_ui_icon};
+use crate::components::ui_icons::{UiIcon, render_app_logo, render_ui_icon};
 #[cfg(feature = "gui")]
 use crate::strings::UiStrings;
 #[cfg(feature = "gui")]
@@ -90,7 +90,7 @@ impl CockpitWorkspace {
             .min_w_0()
             .h_full()
             .overflow_hidden()
-            // Brand monogram (also acts as a native titlebar drag handle)
+            // Brand app logo (also acts as a native titlebar drag handle)
             .child(
                 div()
                     .id("top-brand-drag")
@@ -99,20 +99,7 @@ impl CockpitWorkspace {
                     .flex()
                     .items_center()
                     .window_control_area(WindowControlArea::Drag)
-                    .child(
-                        div()
-                            .w(px(20.0))
-                            .h(px(20.0))
-                            .rounded(px(5.0))
-                            .bg(palette.primary.gpui())
-                            .text_color(palette.primary_text.gpui())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(10.0))
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child("GR"),
-                    ),
+                    .child(render_app_logo(22.0)),
             )
             // Repo Picker button
             .child(
@@ -246,7 +233,7 @@ impl CockpitWorkspace {
                             .max_w(px(140.0))
                             .truncate()
                             .text_xs()
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::theme::active_code_font())
                             .text_color(palette.text.gpui())
                             .child(branch_name),
                     )
@@ -357,7 +344,7 @@ impl CockpitWorkspace {
                                 .bg(palette.remote.gpui())
                                 .text_size(px(10.5))
                                 .text_color(palette.primary_text.gpui())
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::theme::active_code_font())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .child(format!("{behind}")),
                         )
@@ -419,7 +406,7 @@ impl CockpitWorkspace {
                                 .bg(palette.primary.gpui())
                                 .text_size(px(10.5))
                                 .text_color(palette.primary_text.gpui())
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::theme::active_code_font())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .child(format!("{ahead}")),
                         )

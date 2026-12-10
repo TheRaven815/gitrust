@@ -72,8 +72,8 @@ use crate::text_field::{TextField, TextFieldEvent};
 #[cfg(feature = "gui")]
 use crate::theme::{
     TypographyMetrics, UI_SCALE_STEP, active_palette, adjust_ui_scale, high_contrast_enabled,
-    set_high_contrast, set_theme_mode, sync_gpui_appearance, theme_mode,
-    update_high_contrast_preference, update_theme_preference,
+    resolve_available_code_font, set_active_code_font, set_high_contrast, set_theme_mode,
+    sync_gpui_appearance, theme_mode, update_high_contrast_preference, update_theme_preference,
 };
 #[cfg(feature = "gui")]
 use crate::workspace::model::{
@@ -141,6 +141,7 @@ pub struct CockpitWorkspace {
 
     // Diff engine & async syntect highlight state
     pub(crate) diff_options: DiffOptions,
+    pub(crate) diff_load_seq: u64,
     pub(crate) active_working_diff: Option<ComputedDiff>,
     pub(crate) active_commit_diff: Option<ComputedDiff>,
     pub(crate) active_diff_highlight: Option<HighlightedDiff>,
@@ -273,7 +274,12 @@ impl CockpitWorkspace {
         set_high_contrast(prefs.high_contrast);
         let _ = sync_gpui_appearance(window.appearance());
 
-        let typography = TypographyMetrics::from_preferences(&prefs);
+        let mut typography = TypographyMetrics::from_preferences(&prefs);
+        let available_fonts = cx.text_system().all_font_names();
+        let resolved_code_font =
+            resolve_available_code_font(&typography.code_font_family, &available_fonts);
+        typography.code_font_family.clone_from(&resolved_code_font);
+        set_active_code_font(resolved_code_font);
         window.set_rem_size(px(typography.rem_size_px));
 
         let has_real_repos = !initial_repos.is_empty();
@@ -514,6 +520,7 @@ impl CockpitWorkspace {
             selected_change_idx: 0,
             selected_commit_file_idx: 0,
             diff_options: DiffOptions::default(),
+            diff_load_seq: 0,
             active_working_diff: None,
             active_commit_diff: None,
             active_diff_highlight: None,
@@ -1168,12 +1175,18 @@ impl CockpitWorkspace {
             QuickPickerKind::BranchPicker => self
                 .branches
                 .iter()
+                .filter(|b| matches!(b.kind, RefKind::Head | RefKind::Local))
                 .map(|b| {
                     let badge = match b.kind {
                         RefKind::Head => "HEAD",
-                        RefKind::Local => "local",
-                        RefKind::Remote => "remote",
-                        RefKind::Tag => "tag",
+                        RefKind::Local => {
+                            if locale == Locale::Tr {
+                                "yerel"
+                            } else {
+                                "local"
+                            }
+                        }
+                        RefKind::Remote | RefKind::Tag => "",
                     };
                     PickerRow {
                         id: CommandId::CheckoutBranch(b.name.clone()),
@@ -1426,7 +1439,7 @@ impl CockpitWorkspace {
                                                     .py(px(1.0))
                                                     .rounded(px(4.0))
                                                     .bg(palette.card.gpui())
-                                                    .font_family("JetBrains Mono")
+                                                    .font_family(crate::theme::active_code_font())
                                                     .text_xs()
                                                     .text_color(palette.muted.gpui())
                                                     .child(badge),
@@ -1441,7 +1454,7 @@ impl CockpitWorkspace {
                                                     .bg(palette.chrome.gpui())
                                                     .border_1()
                                                     .border_color(palette.border.gpui())
-                                                    .font_family("JetBrains Mono")
+                                                    .font_family(crate::theme::active_code_font())
                                                     .text_xs()
                                                     .text_color(palette.muted.gpui())
                                                     .child(sc),
@@ -1649,7 +1662,7 @@ impl CockpitWorkspace {
                                                 .bg(palette.chrome.gpui())
                                                 .border_1()
                                                 .border_color(palette.border.gpui())
-                                                .font_family("JetBrains Mono")
+                                                .font_family(crate::theme::active_code_font())
                                                 .text_size(px(10.0))
                                                 .text_color(palette.muted.gpui())
                                                 .child(sc),
@@ -1745,7 +1758,7 @@ impl CockpitWorkspace {
                                             .bg(palette.chrome.gpui())
                                             .border_1()
                                             .border_color(palette.border.gpui())
-                                            .font_family("JetBrains Mono")
+                                            .font_family(crate::theme::active_code_font())
                                             .text_xs()
                                             .text_color(palette.muted.gpui())
                                             .child(target),

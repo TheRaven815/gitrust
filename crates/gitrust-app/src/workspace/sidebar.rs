@@ -269,7 +269,7 @@ impl CockpitWorkspace {
                     .child(
                         div()
                             .text_size(px(10.5))
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::theme::active_code_font())
                             .font_weight(if active {
                                 gpui::FontWeight::SEMIBOLD
                             } else {
@@ -391,7 +391,7 @@ impl CockpitWorkspace {
                     ))
                     .child(
                         div()
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::theme::active_code_font())
                             .text_color(palette.muted.gpui())
                             .truncate()
                             .child(up),
@@ -794,7 +794,7 @@ impl CockpitWorkspace {
                                     .items_center()
                                     .gap(px(4.0))
                                     .flex_shrink_0()
-                                    .font_family("JetBrains Mono")
+                                    .font_family(crate::theme::active_code_font())
                                     .text_size(px(10.0))
                                     .when(sum_ahead > 0 || sum_behind > 0, |el| {
                                         el.child(
@@ -1134,7 +1134,7 @@ impl CockpitWorkspace {
                                             div()
                                                 .flex_shrink_0()
                                                 .text_size(px(10.5))
-                                                .font_family("JetBrains Mono")
+                                                .font_family(crate::theme::active_code_font())
                                                 .text_color(palette.muted.gpui())
                                                 .child(format!("↑{} ↓{}", repo.ahead, repo.behind)),
                                         )
@@ -1161,7 +1161,7 @@ impl CockpitWorkspace {
                                             ))
                                             .child(
                                                 div()
-                                                    .font_family("JetBrains Mono")
+                                                    .font_family(crate::theme::active_code_font())
                                                     .truncate()
                                                     .child(repo.active_branch.clone()),
                                             ),
@@ -1280,7 +1280,7 @@ impl CockpitWorkspace {
                                         .child(
                                             div()
                                                 .text_size(px(11.0))
-                                                .font_family("JetBrains Mono")
+                                                .font_family(crate::theme::active_code_font())
                                                 .text_color(palette.muted.gpui())
                                                 .truncate()
                                                 .child(format!(
@@ -1425,7 +1425,9 @@ impl CockpitWorkspace {
                                                 .child(
                                                     div()
                                                         .text_xs()
-                                                        .font_family("JetBrains Mono")
+                                                        .font_family(
+                                                            crate::theme::active_code_font(),
+                                                        )
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                                         .text_color(palette.text.gpui())
                                                         .truncate()
@@ -1473,7 +1475,7 @@ impl CockpitWorkspace {
                                         .justify_between()
                                         .gap(px(4.0))
                                         .text_size(px(10.5))
-                                        .font_family("JetBrains Mono")
+                                        .font_family(crate::theme::active_code_font())
                                         .child(
                                             div()
                                                 .text_color(palette.subtle.gpui())
@@ -1686,7 +1688,7 @@ impl CockpitWorkspace {
                                 .child(
                                     div()
                                         .text_xs()
-                                        .font_family("JetBrains Mono")
+                                        .font_family(crate::theme::active_code_font())
                                         .text_color(palette.primary.gpui())
                                         .child(format!("{} · {}", st.reference, st.short_oid)),
                                 )
@@ -1774,7 +1776,7 @@ impl CockpitWorkspace {
                                 .child(
                                     div()
                                         .text_size(px(10.5))
-                                        .font_family("JetBrains Mono")
+                                        .font_family(crate::theme::active_code_font())
                                         .text_color(palette.subtle.gpui())
                                         .child(format!(
                                             "{} · {} file(s)",
@@ -2194,6 +2196,102 @@ impl CockpitWorkspace {
                 let (_, leaf) = branch.split_folder();
                 let indent = if group.folder.is_some() { 12.0 } else { 5.0 };
                 let is_head = branch.kind == RefKind::Head;
+                let is_remote = branch.kind == RefKind::Remote;
+                let is_tag = branch.kind == RefKind::Tag;
+                let matching_local = if is_remote {
+                    branch.name.split_once('/').and_then(|(_, suffix)| {
+                        self.branches
+                            .iter()
+                            .find(|b| {
+                                b.name == suffix && matches!(b.kind, RefKind::Head | RefKind::Local)
+                            })
+                            .map(|b| (b.name.clone(), b.kind == RefKind::Head))
+                    })
+                } else {
+                    None
+                };
+                let hover_hint = {
+                    let loc = active_locale();
+                    match branch.kind {
+                        RefKind::Head => {
+                            if loc == Locale::Tr {
+                                format!("Aktif yerel dal: {}", branch.name)
+                            } else {
+                                format!("Active local branch: {}", branch.name)
+                            }
+                        }
+                        RefKind::Local => {
+                            if loc == Locale::Tr {
+                                format!("'{}' yerel dalına geçmek için tıklayın", branch.name)
+                            } else {
+                                format!("Click to switch to local branch '{}'", branch.name)
+                            }
+                        }
+                        RefKind::Remote => match &matching_local {
+                            Some((local, true)) => {
+                                if loc == Locale::Tr {
+                                    format!(
+                                        "Uzak dal {} — zaten yerel '{}' dalındasınız",
+                                        branch.name, local
+                                    )
+                                } else {
+                                    format!(
+                                        "Remote {} — already on local branch '{}'",
+                                        branch.name, local
+                                    )
+                                }
+                            }
+                            Some((local, false)) => {
+                                if loc == Locale::Tr {
+                                    format!(
+                                        "Uzak dal {} — yerel '{}' dalına geçmek için tıklayın",
+                                        branch.name, local
+                                    )
+                                } else {
+                                    format!(
+                                        "Remote {} — click to switch to local '{}'",
+                                        branch.name, local
+                                    )
+                                }
+                            }
+                            None => {
+                                if loc == Locale::Tr {
+                                    format!(
+                                        "Uzak dal {} — yerel dal oluşturmak için sağ tıklayın",
+                                        branch.name
+                                    )
+                                } else {
+                                    format!(
+                                        "Remote {} — right-click to create a local branch",
+                                        branch.name
+                                    )
+                                }
+                            }
+                        },
+                        RefKind::Tag => {
+                            if loc == Locale::Tr {
+                                format!("Etiket {} — commit'e gitmek için tıklayın", branch.name)
+                            } else {
+                                format!("Tag {} — click to jump to commit", branch.name)
+                            }
+                        }
+                    }
+                };
+                let status_bar_hover = self.status_bar.clone();
+                let sync_badge = if !is_remote && !is_tag && (branch.ahead > 0 || branch.behind > 0)
+                {
+                    let mut parts = Vec::new();
+                    if branch.ahead > 0 {
+                        parts.push(format!("↑{}", branch.ahead));
+                    }
+                    if branch.behind > 0 {
+                        parts.push(format!("↓{}", branch.behind));
+                    }
+                    Some(parts.join(" "))
+                } else {
+                    None
+                };
+                let matching_local_menu = matching_local.clone();
                 section = section.child(
                     div()
                         .id((key_prefix, g_idx * 1000 + i_idx + 1))
@@ -2212,6 +2310,10 @@ impl CockpitWorkspace {
                         .justify_between()
                         .gap(px(4.0))
                         .cursor_pointer()
+                        .on_hover(move |hovered, _, cx| {
+                            let hint = hovered.then(|| hover_hint.clone());
+                            status_bar_hover.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
+                        })
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
@@ -2248,16 +2350,50 @@ impl CockpitWorkspace {
                                         danger: true,
                                     });
                                 } else {
-                                    items.push(ContextMenuItem::Action {
-                                        id: CommandId::CheckoutBranch(bname.clone()),
-                                        label: if loc == Locale::Tr {
-                                            "Branch'e Geç (Checkout)".to_string()
-                                        } else {
-                                            "Checkout Branch".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: false,
-                                    });
+                                    if bkind == RefKind::Local {
+                                        items.push(ContextMenuItem::Action {
+                                            id: CommandId::CheckoutBranch(bname.clone()),
+                                            label: if loc == Locale::Tr {
+                                                "Branch'e Geç (Checkout)".to_string()
+                                            } else {
+                                                "Checkout Branch".to_string()
+                                            },
+                                            shortcut: None,
+                                            danger: false,
+                                        });
+                                    } else if bkind == RefKind::Remote {
+                                        match &matching_local_menu {
+                                            Some((local, false)) => {
+                                                items.push(ContextMenuItem::Action {
+                                                    id: CommandId::CheckoutBranch(local.clone()),
+                                                    label: if loc == Locale::Tr {
+                                                        format!("Yerel '{local}' Dalına Geç")
+                                                    } else {
+                                                        format!("Switch to Local '{local}'")
+                                                    },
+                                                    shortcut: None,
+                                                    danger: false,
+                                                });
+                                            }
+                                            Some((_, true)) => {}
+                                            None => {
+                                                items.push(ContextMenuItem::Action {
+                                                    id: CommandId::OpenCreateBranchFromRemote(
+                                                        bname.clone(),
+                                                    ),
+                                                    label: if loc == Locale::Tr {
+                                                        "Bu Uzak Daldan Yerel Dal Oluştur..."
+                                                            .to_string()
+                                                    } else {
+                                                        "Create Local Branch from Remote..."
+                                                            .to_string()
+                                                    },
+                                                    shortcut: None,
+                                                    danger: false,
+                                                });
+                                            }
+                                        }
+                                    }
                                     if bkind != RefKind::Head {
                                         items.push(ContextMenuItem::Action {
                                             id: CommandId::OpenMergeDialog(Some(bname.clone())),
@@ -2326,19 +2462,34 @@ impl CockpitWorkspace {
                         })
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .text_xs()
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::theme::active_code_font())
                                 .text_color(if is_head {
                                     palette.primary.gpui()
+                                } else if is_remote {
+                                    palette.muted.gpui()
                                 } else {
                                     palette.text.gpui()
                                 })
                                 .truncate()
                                 .child(leaf.to_string()),
                         )
+                        .when_some(sync_badge, |el, badge| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.0))
+                                    .font_family(crate::theme::active_code_font())
+                                    .text_color(palette.subtle.gpui())
+                                    .child(badge),
+                            )
+                        })
                         .child(
                             div()
                                 .id((key_prefix, g_idx * 1000 + i_idx + 500))
+                                .flex_shrink_0()
                                 .text_xs()
                                 .text_color(if branch.favorite {
                                     palette.warning.gpui()
@@ -2584,7 +2735,7 @@ impl CockpitWorkspace {
                     .border_1()
                     .border_color(palette.border.gpui())
                     .hover(|s| s.bg(palette.hover.gpui()))
-                    .font_family("JetBrains Mono")
+                    .font_family(crate::theme::active_code_font())
                     .text_size(px(10.5))
                     .text_color(palette.muted.gpui())
                     .cursor_pointer()
@@ -2698,7 +2849,7 @@ impl CockpitWorkspace {
                             .px(px(4.0))
                             .rounded(px(3.0))
                             .bg(palette.card.gpui())
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::theme::active_code_font())
                             .text_size(px(10.5))
                             .text_color(guide_color)
                             .flex_shrink_0()
@@ -3162,7 +3313,7 @@ impl CockpitWorkspace {
                     .child(
                         div()
                             .text_xs()
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::theme::active_code_font())
                             .text_color(icon_color)
                             .child(icon.badge),
                     )
@@ -3177,7 +3328,7 @@ impl CockpitWorkspace {
             .child(
                 div()
                     .text_xs()
-                    .font_family("JetBrains Mono")
+                    .font_family(crate::theme::active_code_font())
                     .font_weight(gpui::FontWeight::BOLD)
                     .text_color(status_color)
                     .child(file.status.badge()),

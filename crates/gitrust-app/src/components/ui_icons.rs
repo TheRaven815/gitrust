@@ -9,7 +9,13 @@
 use std::borrow::Cow;
 
 #[cfg(feature = "gui")]
-use gpui::{AssetSource, Hsla, IntoElement, Result, SharedString, Styled, px, svg};
+use gpui::{AssetSource, Hsla, IntoElement, Result, SharedString, Styled, img, px, svg};
+
+/// Virtual asset path for the embedded full-color `GitRust` application logo PNG.
+pub const APP_LOGO_ASSET_PATH: &str = "brand/gitrust-logo.png";
+
+#[cfg(feature = "gui")]
+const APP_LOGO_PNG_BYTES: &[u8] = include_bytes!("../../assets/gitrust-logo.png");
 
 /// Semantic vector SVG icon set for `GitRust`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -99,12 +105,24 @@ pub struct EmbeddedSvgAssets;
 #[cfg(feature = "gui")]
 impl AssetSource for EmbeddedSvgAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == APP_LOGO_ASSET_PATH {
+            return Ok(Some(Cow::Borrowed(APP_LOGO_PNG_BYTES)));
+        }
         Ok(svg_bytes_for_path(path).map(Cow::Borrowed))
     }
 
     fn list(&self, _path: &str) -> Result<Vec<SharedString>> {
         Ok(Vec::new())
     }
+}
+
+/// Renders the embedded full-color `GitRust` application logo at `size_px × size_px`.
+#[cfg(feature = "gui")]
+pub fn render_app_logo(size_px: f32) -> impl IntoElement {
+    img(APP_LOGO_ASSET_PATH)
+        .size(px(size_px))
+        .rounded(px((size_px * 0.22).round()))
+        .flex_shrink_0()
 }
 
 /// Renders a crisp GPU-atlas-cached `size_px × size_px` SVG icon tinted with `color`.

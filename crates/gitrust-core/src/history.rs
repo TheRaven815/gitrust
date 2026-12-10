@@ -270,6 +270,8 @@ fn parse_ref_decorations(raw: &str) -> (Vec<(CommitRefKind, String)>, bool) {
         } else if part == "HEAD" {
             is_head = true;
             refs.push((CommitRefKind::Head, "HEAD".to_string()));
+        } else if part.ends_with("/HEAD") || part.contains(" -> ") {
+            // Skip symbolic remote HEAD pointers such as `origin/HEAD` or `origin/HEAD -> origin/main`.
         } else if let Some(tag) = part.strip_prefix("tag: ") {
             refs.push((CommitRefKind::Tag, tag.trim().to_string()));
         } else if part.contains('/') && !part.starts_with("refs/") {
@@ -555,19 +557,30 @@ pub fn load_commit_detail(repo_root: &Path, commit_sha: &str) -> CoreResult<Comm
     }
 
     let containing_branches = GitCommand::in_repo(&dirs.worktree_root)
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args([
             "branch",
             "--all",
             "--contains",
             commit_sha,
-            "--format=%(refname:short)",
+            "--format=%(refname)%00%(symref)",
         ])
         .run_stdout_string()
         .unwrap_or_default()
         .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with('('))
-        .map(str::to_string)
+        .filter_map(|line| {
+            let mut cols = line.split('\0');
+            let full_ref = cols.next().unwrap_or("").trim();
+            let symref = cols.next().unwrap_or("").trim();
+            if full_ref.is_empty() || !symref.is_empty() || full_ref.ends_with("/HEAD") {
+                return None;
+            }
+            full_ref
+                .strip_prefix("refs/heads/")
+                .or_else(|| full_ref.strip_prefix("refs/remotes/"))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
         .collect();
 
     let containing_tags = GitCommand::in_repo(&dirs.worktree_root)

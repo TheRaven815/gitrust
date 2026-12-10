@@ -429,7 +429,7 @@ impl Render for TextField {
         }
 
         if self.monospace {
-            container = container.font_family("JetBrains Mono");
+            container = container.font_family(crate::theme::active_code_font());
         }
 
         if text.is_empty() {

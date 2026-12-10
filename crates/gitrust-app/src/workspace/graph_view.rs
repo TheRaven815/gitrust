@@ -103,7 +103,7 @@ impl CockpitWorkspace {
                                 .border_1()
                                 .border_color(palette.active_border.gpui())
                                 .text_size(px(10.5))
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::theme::active_code_font())
                                 .text_color(palette.primary.gpui())
                                 .child(format!("{} sel", self.selected_commit_indices.len())),
                         )
@@ -136,7 +136,7 @@ impl CockpitWorkspace {
                     .child(
                         div()
                             .text_xs()
-                            .font_family("JetBrains Mono")
+                            .font_family(crate::theme::active_code_font())
                             .text_color(palette.subtle.gpui())
                             .child(format!("{count}{}", if has_more { "+" } else { "" })),
                     ),
@@ -299,7 +299,7 @@ impl CockpitWorkspace {
                                 .border_1()
                                 .border_color(palette.border.gpui())
                                 .text_size(px(10.5))
-                                .font_family("JetBrains Mono")
+                                .font_family(crate::theme::active_code_font())
                                 .text_color(fg)
                                 .child(name.clone()),
                         );
@@ -317,7 +317,7 @@ impl CockpitWorkspace {
                         .when_some(conv_prefix, |el, pfx| {
                             el.child(
                                 div()
-                                    .font_family("JetBrains Mono")
+                                    .font_family(crate::theme::active_code_font())
                                     .text_xs()
                                     .text_color(palette.subtle.gpui())
                                     .flex_shrink_0()
@@ -503,7 +503,7 @@ impl CockpitWorkspace {
                                     .child(
                                         div()
                                             .w(px(52.0))
-                                            .font_family("JetBrains Mono")
+                                            .font_family(crate::theme::active_code_font())
                                             .text_size(px(11.0))
                                             .text_color(palette.muted.gpui())
                                             .child(commit.short_sha.clone()),

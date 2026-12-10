@@ -2,6 +2,7 @@
 //! independent left/right parse streams, per-hunk parse-state resets, and 5 circuit breakers
 //! preventing UI or worker stalls on huge or minified files.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -67,6 +68,7 @@ pub struct HighlightedDiff {
     pub diff_fingerprint: u64,
     pub left_lines: Vec<Vec<SyntaxTokenSpan>>,
     pub right_lines: Vec<Vec<SyntaxTokenSpan>>,
+    pub unified_lines: Vec<Vec<SyntaxTokenSpan>>,
     pub tripped_breakers: Vec<CircuitBreakerReason>,
     pub elapsed_ms: u64,
 }
@@ -134,6 +136,7 @@ pub fn highlight_computed_diff(
             diff_fingerprint: diff.raw_diff_fingerprint,
             left_lines,
             right_lines,
+            unified_lines: vec![Vec::new(); diff.unified_rows.len()],
             tripped_breakers,
             elapsed_ms: 0,
         };
@@ -190,10 +193,46 @@ pub fn highlight_computed_diff(
         );
     }
 
+    let mut left_by_lineno: HashMap<usize, usize> = HashMap::with_capacity(row_count);
+    let mut right_by_lineno: HashMap<usize, usize> = HashMap::with_capacity(row_count);
+    for (row_idx, row) in diff.split_rows.iter().enumerate() {
+        if row.is_hunk_header {
+            continue;
+        }
+        if let Some(n) = row.left_line_no {
+            left_by_lineno.entry(n).or_insert(row_idx);
+        }
+        if let Some(n) = row.right_line_no {
+            right_by_lineno.entry(n).or_insert(row_idx);
+        }
+    }
+
+    let unified_lines = diff
+        .unified_rows
+        .iter()
+        .map(|row| {
+            if row.is_hunk_header {
+                return Vec::new();
+            }
+            if let Some(n) = row.new_line_no
+                && let Some(&split_idx) = right_by_lineno.get(&n)
+            {
+                return right_lines[split_idx].clone();
+            }
+            if let Some(n) = row.old_line_no
+                && let Some(&split_idx) = left_by_lineno.get(&n)
+            {
+                return left_lines[split_idx].clone();
+            }
+            Vec::new()
+        })
+        .collect();
+
     HighlightedDiff {
         diff_fingerprint: diff.raw_diff_fingerprint,
         left_lines,
         right_lines,
+        unified_lines,
         tripped_breakers,
         elapsed_ms: started.elapsed().as_millis() as u64,
     }

@@ -72,6 +72,7 @@ pub enum CommandId {
     UndoLastCommit,
     // Branch, Tag & Sync Dialogs
     OpenCreateBranchDialog,
+    OpenCreateBranchFromRemote(String),
     OpenCreateTagDialog,
     DeleteBranchConfirm(String),
     ExecuteDeleteBranch(String),
@@ -284,7 +285,10 @@ pub enum RepoDialogMode {
 /// Mode of the Branch / Tag modal dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchDialogMode {
-    CreateBranch,
+    CreateBranch {
+        initial_name: Option<String>,
+        start_point: Option<String>,
+    },
     RenameBranch {
         old_name: String,
     },
