@@ -4,15 +4,20 @@
 //! Includes a zero-`unsafe`, dependency-free FIPS 180-4 SHA-256 implementation verified against
 //! NIST test vectors so release binaries are never accepted without a valid cryptographic digest.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
 use crate::error::{CoreError, CoreResult};
+use crate::git_cli::CancellationToken;
+use crate::platform::{
+    configure_background_command, open_with_default_app, validate_safe_single_segment,
+};
 use crate::security::redact_sensitive_text;
 
 /// Default GitHub repository slug (`owner/repo`) for official `GitRust` releases.
@@ -20,6 +25,72 @@ pub const DEFAULT_UPDATE_REPO_SLUG: &str = "TheRaven815/gitrust";
 
 /// Current crate version embedded at compile time.
 pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Default cooldown interval between automatic background update checks (1 hour).
+pub const AUTO_CHECK_INTERVAL_SECS: u64 = 60 * 60;
+
+/// Returns the GitHub Releases web page URL for `repo_slug`.
+pub fn releases_page_url(repo_slug: &str) -> String {
+    format!("https://github.com/{repo_slug}/releases")
+}
+
+/// Returns `true` when enough time has elapsed since `last_check_epoch` for an automatic check.
+pub const fn should_auto_check(last_check_epoch: Option<u64>, now_epoch: u64) -> bool {
+    match last_check_epoch {
+        None | Some(0) => true,
+        Some(last) => now_epoch.saturating_sub(last) >= AUTO_CHECK_INTERVAL_SECS,
+    }
+}
+
+/// Formats a byte count into a concise human-readable string (`B`, `KB`, `MB`, `GB`).
+pub fn format_update_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Resolves the OS-appropriate local cache directory for verified update packages.
+pub fn default_updates_cache_dir() -> CoreResult<PathBuf> {
+    #[cfg(windows)]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(local).join("GitRust").join("updates"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(home)
+                .join("Library")
+                .join("Caches")
+                .join("GitRust")
+                .join("updates"));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(xdg).join("gitrust").join("updates"));
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return Ok(PathBuf::from(home)
+                .join(".cache")
+                .join("gitrust")
+                .join("updates"));
+        }
+    }
+    Ok(std::env::temp_dir().join("gitrust-updates"))
+}
 
 /// Target platform/architecture used to pick the recommended installer/archive asset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -73,12 +144,14 @@ impl ReleasePlatform {
     pub const fn preferred_patterns(self) -> &'static [&'static str] {
         match self {
             Self::WindowsX64 => &[
+                "windows-x64-setup.exe",
                 "windows-x64.msi",
                 "win64.msi",
                 "windows-x64.zip",
                 "x86_64-pc-windows",
             ],
             Self::WindowsArm64 => &[
+                "windows-arm64-setup.exe",
                 "windows-arm64.msi",
                 "windows-arm64.zip",
                 "aarch64-pc-windows",
@@ -121,13 +194,41 @@ pub struct SemVer {
 }
 
 impl SemVer {
-    /// Parses a version string such as `"0.2.0"`, `"v1.4.3"`, or `"1.0.0-rc.1"`.
+    /// Parses a `SemVer` 2.0.0 version string such as `"0.2.0"`, `"v1.4.3"`, or `"1.0.0-rc.1"`.
+    ///
+    /// Rejects malformed tags such as `"vv1.0.0"`, `"1.2.3.4"`, `"1.0.0-"`, or `"1.0.0-beta..1"`.
     pub fn parse(raw: &str) -> CoreResult<Self> {
-        let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-        let (core, pre) = match trimmed.split_once('-') {
-            Some((c, p)) => (c, Some(p.split('+').next().unwrap_or(p).to_string())),
-            None => (trimmed.split('+').next().unwrap_or(trimmed), None),
+        let trimmed = raw.trim();
+        // Strip at most ONE leading `v` / `V` so `"vv1.0.0"` is rejected.
+        let trimmed = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
+        if trimmed.is_empty() {
+            return Err(CoreError::invalid_input(format!("invalid semver: {raw}")));
+        }
+
+        // Discard build metadata (`+...`) per SemVer 2.0.0 §10.
+        let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+        let (core, pre) = match without_build.split_once('-') {
+            Some((_, "")) => {
+                return Err(CoreError::invalid_input(format!(
+                    "empty prerelease in semver: {raw}"
+                )));
+            }
+            Some((c, p)) => {
+                if p.split('.').any(|seg| {
+                    seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }) {
+                    return Err(CoreError::invalid_input(format!(
+                        "invalid prerelease identifier in semver: {raw}"
+                    )));
+                }
+                (c, Some(p.to_string()))
+            }
+            None => (without_build, None),
         };
+
         let mut parts = core.split('.');
         let major = parts
             .next()
@@ -137,16 +238,49 @@ impl SemVer {
             .next()
             .and_then(|s| s.parse::<u64>().ok())
             .ok_or_else(|| CoreError::invalid_input(format!("invalid semver: {raw}")))?;
-        let patch = parts
-            .next()
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
+        let patch = match parts.next() {
+            Some(s) => s
+                .parse::<u64>()
+                .map_err(|_| CoreError::invalid_input(format!("invalid semver: {raw}")))?,
+            None => 0,
+        };
+        if parts.next().is_some() {
+            return Err(CoreError::invalid_input(format!(
+                "too many version segments in semver: {raw}"
+            )));
+        }
         Ok(Self {
             major,
             minor,
             patch,
-            pre: pre.filter(|p| !p.is_empty()),
+            pre,
         })
+    }
+}
+
+/// Compares dot-separated prerelease identifiers per `SemVer` 2.0.0 §11.4:
+/// numeric segments compare numerically (`beta.2 < beta.10`), numeric segments have lower
+/// precedence than non-numeric segments, and shorter prefixes sort lower than longer ones.
+fn cmp_prerelease(a: &str, b: &str) -> Ordering {
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(sa), Some(sb)) => {
+                let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => sa.cmp(sb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
     }
 }
 
@@ -160,21 +294,21 @@ impl std::fmt::Display for SemVer {
 }
 
 impl Ord for SemVer {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> Ordering {
         (self.major, self.minor, self.patch)
             .cmp(&(other.major, other.minor, other.patch))
             .then_with(|| match (&self.pre, &other.pre) {
-                (None, None) => std::cmp::Ordering::Equal,
+                (None, None) => Ordering::Equal,
                 // Stable release is newer than prerelease of same tuple.
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (Some(a), Some(b)) => a.cmp(b),
+                (None, Some(_)) => Ordering::Greater,
+                (Some(_), None) => Ordering::Less,
+                (Some(a), Some(b)) => cmp_prerelease(a, b),
             })
     }
 }
 
 impl PartialOrd for SemVer {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
@@ -192,10 +326,12 @@ pub struct ReleaseAsset {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseManifest {
     pub tag_name: String,
+    pub name: String,
     pub version: SemVer,
     pub release_url: String,
     pub notes: String,
     pub published_at: Option<String>,
+    pub prerelease: bool,
     pub assets: Vec<ReleaseAsset>,
 }
 
@@ -206,18 +342,77 @@ pub enum UpdateCheckResult {
         current_version: SemVer,
         latest_version: SemVer,
     },
+    /// GitHub Releases API returned HTTP 404 (no published releases yet).
+    NoPublishedReleases { current_version: SemVer },
     UpdateAvailable {
         current_version: SemVer,
         latest_version: SemVer,
+        tag_name: String,
+        release_name: String,
         release_url: String,
         notes: String,
+        published_at: Option<String>,
         recommended_asset: Option<ReleaseAsset>,
     },
+}
+
+/// Sub-stage reported during release asset download & verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateDownloadStage {
+    Downloading,
+    VerifyingChecksum,
+    Extracting,
+    VerifyingSignature,
+}
+
+/// Live progress telemetry emitted while downloading and preparing an update package.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateDownloadProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub percent: Option<u8>,
+    pub stage: UpdateDownloadStage,
+}
+
+/// Verified, ready-to-install update package staged in the local cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedUpdate {
+    pub version: SemVer,
+    pub tag_name: String,
+    pub release_url: String,
+    pub asset_name: String,
+    pub package_path: PathBuf,
+    /// Extracted replacement binary/bundle path when atomic in-place relaunch is supported.
+    pub staged_replace_path: Option<PathBuf>,
+    /// Writable running executable or `.app` bundle target for in-place replacement.
+    pub install_target: Option<PathBuf>,
+}
+
+impl PreparedUpdate {
+    /// Returns `true` when applying this update can replace the running app and relaunch automatically.
+    pub const fn can_in_place_restart(&self) -> bool {
+        self.staged_replace_path.is_some() && self.install_target.is_some()
+    }
+}
+
+/// Action the host UI should take after [`apply_downloaded_update`] succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateInstallAction {
+    /// Detached updater helper launched; the app should quit now to finish replacing & relaunching.
+    RestartNow,
+    /// Native OS installer or verified package was opened directly for the user.
+    OpenedInstaller,
 }
 
 #[derive(Debug, Deserialize)]
 struct GhReleasePayload {
     tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     #[serde(default)]
     html_url: String,
     #[serde(default)]
@@ -265,7 +460,9 @@ pub fn parse_sha256_manifest(text: &str) -> BTreeMap<String, String> {
 /// Extracts a standalone 64-character SHA-256 hex digest from a single-artifact `.sha256` file.
 pub fn parse_single_sha256_file(text: &str) -> Option<String> {
     for line in text.lines() {
-        let first = line.split_whitespace().next()?;
+        let Some(first) = line.split_whitespace().next() else {
+            continue;
+        };
         let hex = first.trim().to_ascii_lowercase();
         if is_valid_sha256_hex(&hex) {
             return Some(hex);
@@ -275,7 +472,7 @@ pub fn parse_single_sha256_file(text: &str) -> Option<String> {
 }
 
 /// Parses a GitHub Releases API JSON response and attaches checksums from an optional `SHA256SUMS`
-/// manifest string.
+/// manifest string. Rejects unpublished `draft: true` releases.
 pub fn parse_github_release_manifest(
     json_body: &str,
     checksums_text: Option<&str>,
@@ -285,6 +482,11 @@ pub fn parse_github_release_manifest(
             context: "parsing GitHub release manifest".to_string(),
             detail: e.to_string(),
         })?;
+    if payload.draft {
+        return Err(CoreError::invalid_input(
+            "ignoring unpublished draft GitHub release",
+        ));
+    }
     let version = SemVer::parse(&payload.tag_name)?;
     let checksum_map = checksums_text
         .map(parse_sha256_manifest)
@@ -304,12 +506,21 @@ pub fn parse_github_release_manifest(
         })
         .collect();
 
+    let release_name = payload
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| payload.tag_name.clone(), ToOwned::to_owned);
+
     Ok(ReleaseManifest {
         tag_name: payload.tag_name,
+        name: release_name,
         version,
         release_url: payload.html_url,
         notes: payload.body.unwrap_or_default(),
         published_at: payload.published_at,
+        prerelease: payload.prerelease,
         assets,
     })
 }
@@ -355,8 +566,11 @@ pub fn evaluate_update(
         Ok(UpdateCheckResult::UpdateAvailable {
             current_version: current,
             latest_version: manifest.version.clone(),
+            tag_name: manifest.tag_name.clone(),
+            release_name: manifest.name.clone(),
             release_url: manifest.release_url.clone(),
             notes: manifest.notes.clone(),
+            published_at: manifest.published_at.clone(),
             recommended_asset,
         })
     } else {
@@ -375,52 +589,97 @@ pub fn check_for_updates(current_version: &str, repo_slug: &str) -> CoreResult<U
 }
 
 /// Checks a specific GitHub Releases API endpoint URL (used directly by offline integration tests).
+///
+/// Only downloads the checksum file needed for the single recommended platform asset (preferring
+/// `<asset>.sha256` sidecar, falling back to `SHA256SUMS.txt` / `SHA256SUMS`), propagating
+/// checksum fetch/parse failures instead of silently swallowing them.
 pub fn check_for_updates_from_url(
     current_version: &str,
     release_api_url: &str,
     platform: ReleasePlatform,
 ) -> CoreResult<UpdateCheckResult> {
-    let agent = build_update_http_agent();
-    let json_body = http_get_string(&agent, release_api_url)?;
-    let mut manifest = parse_github_release_manifest(&json_body, None)?;
-
-    // Fetch `SHA256SUMS.txt` / `SHA256SUMS` if attached to the release.
-    if let Some(sums_asset) = manifest.assets.iter().find(|a| {
-        let lower = a.name.to_ascii_lowercase();
-        lower == "sha256sums.txt" || lower == "sha256sums"
-    }) && let Ok(sums_body) = http_get_string(&agent, &sums_asset.download_url)
-    {
-        let map = parse_sha256_manifest(&sums_body);
-        for asset in &mut manifest.assets {
-            if let Some(hex) = map.get(&asset.name) {
-                asset.sha256 = Some(hex.clone());
-            }
+    let current = SemVer::parse(current_version)?;
+    let json_body = match http_get_string_with_retry(release_api_url, None) {
+        Ok(body) => body,
+        Err(CoreError::Network {
+            status: Some(404), ..
+        }) => {
+            return Ok(UpdateCheckResult::NoPublishedReleases {
+                current_version: current,
+            });
         }
+        Err(err) => return Err(err),
+    };
+    let manifest = parse_github_release_manifest(&json_body, None)?;
+
+    if manifest.version <= current {
+        return Ok(UpdateCheckResult::UpToDate {
+            current_version: current,
+            latest_version: manifest.version,
+        });
     }
 
-    // Also resolve per-asset `<name>.sha256` sidecars if still missing.
-    let sidecars: Vec<(String, String)> = manifest
+    let mut recommended_asset = select_platform_asset(&manifest, platform);
+    if let Some(asset) = recommended_asset.as_mut()
+        && asset.sha256.is_none()
+    {
+        asset.sha256 = resolve_asset_sha256(&manifest, &asset.name)?;
+    }
+
+    Ok(UpdateCheckResult::UpdateAvailable {
+        current_version: current,
+        latest_version: manifest.version,
+        tag_name: manifest.tag_name,
+        release_name: manifest.name,
+        release_url: manifest.release_url,
+        notes: manifest.notes,
+        published_at: manifest.published_at,
+        recommended_asset,
+    })
+}
+
+fn resolve_asset_sha256(
+    manifest: &ReleaseManifest,
+    target_asset_name: &str,
+) -> CoreResult<Option<String>> {
+    let sidecar_name = format!("{target_asset_name}.sha256");
+    let sidecar_asset = manifest
         .assets
         .iter()
-        .filter_map(|a| {
-            a.name
-                .strip_suffix(".sha256")
-                .map(|target| (target.to_string(), a.download_url.clone()))
-        })
-        .collect();
-    for (target_name, sidecar_url) in sidecars {
-        if let Some(asset) = manifest
-            .assets
-            .iter_mut()
-            .find(|a| a.name == target_name && a.sha256.is_none())
-            && let Ok(body) = http_get_string(&agent, &sidecar_url)
-            && let Some(hex) = parse_single_sha256_file(&body)
-        {
-            asset.sha256 = Some(hex);
+        .find(|a| a.name.eq_ignore_ascii_case(&sidecar_name));
+    let sums_asset = manifest.assets.iter().find(|a| {
+        let lower = a.name.to_ascii_lowercase();
+        lower == "sha256sums.txt" || lower == "sha256sums"
+    });
+
+    let mut sidecar_err: Option<CoreError> = None;
+    if let Some(sidecar) = sidecar_asset {
+        match http_get_string_with_retry(&sidecar.download_url, None) {
+            Ok(body) => {
+                if let Some(hex) = parse_single_sha256_file(&body) {
+                    return Ok(Some(hex));
+                }
+                sidecar_err = Some(CoreError::invalid_input(format!(
+                    "malformed SHA-256 sidecar `{}`",
+                    sidecar.name
+                )));
+            }
+            Err(err) => sidecar_err = Some(err),
         }
     }
 
-    evaluate_update(current_version, &manifest, platform)
+    if let Some(sums) = sums_asset {
+        let sums_body = http_get_string_with_retry(&sums.download_url, None)?;
+        let map = parse_sha256_manifest(&sums_body);
+        if let Some(hex) = map.get(target_asset_name) {
+            return Ok(Some(hex.clone()));
+        }
+    }
+
+    if let Some(err) = sidecar_err {
+        return Err(err);
+    }
+    Ok(None)
 }
 
 /// Downloads a release artifact into `dest_dir`, verifies its SHA-256 checksum strictly before
@@ -428,6 +687,18 @@ pub fn check_for_updates_from_url(
 pub fn download_and_verify_release_asset(
     asset: &ReleaseAsset,
     dest_dir: &Path,
+) -> CoreResult<PathBuf> {
+    download_and_verify_release_asset_with_progress(asset, dest_dir, None, &mut |_| {})
+}
+
+/// Downloads a release artifact with streaming progress callbacks, cancellation support, 3-attempt
+/// transient retry/backoff + macOS proxy fallback, and verified local cache reuse.
+#[allow(clippy::too_many_lines)]
+pub fn download_and_verify_release_asset_with_progress(
+    asset: &ReleaseAsset,
+    dest_dir: &Path,
+    cancel: Option<&CancellationToken>,
+    on_progress: &mut impl FnMut(UpdateDownloadProgress),
 ) -> CoreResult<PathBuf> {
     let expected_hex = asset.sha256.as_deref().ok_or_else(|| {
         CoreError::invalid_input(format!(
@@ -441,47 +712,185 @@ pub fn download_and_verify_release_asset(
             asset.name
         )));
     }
+    let safe_name = validate_safe_single_segment(&asset.name, "release asset filename")?;
+    if safe_name.starts_with('.') {
+        return Err(CoreError::invalid_input(format!(
+            "unsafe hidden asset filename `{safe_name}`"
+        )));
+    }
 
-    // Guard against path traversal in asset filenames.
-    let safe_name = Path::new(&asset.name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| !s.is_empty() && !s.contains(".."))
-        .ok_or_else(|| CoreError::invalid_input(format!("unsafe asset name: {}", asset.name)))?;
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(CoreError::Cancelled {
+            reason: "update download cancelled".to_string(),
+        });
+    }
 
     std::fs::create_dir_all(dest_dir)
         .map_err(|e| CoreError::io("creating update download directory", e))?;
     let final_path = dest_dir.join(safe_name);
     let part_path = dest_dir.join(format!("{safe_name}.part"));
+    let _ = std::fs::remove_file(&part_path);
 
-    let agent = build_update_http_agent();
+    let total_hint = (asset.size_bytes > 0).then_some(asset.size_bytes);
+    let expected_lower = expected_hex.to_ascii_lowercase();
+
+    // Reuse an existing verified cached package when its SHA-256 matches.
+    if final_path.is_file() {
+        on_progress(UpdateDownloadProgress {
+            downloaded_bytes: asset.size_bytes,
+            total_bytes: total_hint,
+            percent: Some(100),
+            stage: UpdateDownloadStage::VerifyingChecksum,
+        });
+        if sha256_file(&final_path)
+            .is_ok_and(|actual| constant_time_eq_ascii(&actual, &expected_lower))
+        {
+            return Ok(final_path);
+        }
+        let _ = std::fs::remove_file(&final_path);
+    }
+
+    let attempts = build_proxy_attempts(detect_system_proxy_for_url(&asset.download_url), 3);
+    let backoff = [Duration::from_millis(800), Duration::from_millis(1600)];
+    let mut last_err: Option<CoreError> = None;
+
+    for (idx, proxy) in attempts.iter().enumerate() {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            let _ = std::fs::remove_file(&part_path);
+            return Err(CoreError::Cancelled {
+                reason: "update download cancelled".to_string(),
+            });
+        }
+        let _ = std::fs::remove_file(&part_path);
+
+        match stream_download_once(
+            &asset.download_url,
+            &part_path,
+            total_hint,
+            proxy.as_deref(),
+            cancel,
+            on_progress,
+        ) {
+            Ok((actual_hex, downloaded_bytes)) => {
+                on_progress(UpdateDownloadProgress {
+                    downloaded_bytes,
+                    total_bytes: total_hint.or(Some(downloaded_bytes)),
+                    percent: Some(100),
+                    stage: UpdateDownloadStage::VerifyingChecksum,
+                });
+                if !constant_time_eq_ascii(&actual_hex, &expected_lower) {
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(CoreError::InvalidInput {
+                        detail: format!(
+                            "SHA-256 verification failed for `{safe_name}`: expected {expected_hex}, got {actual_hex}"
+                        ),
+                    });
+                }
+                if std::fs::rename(&part_path, &final_path).is_err() {
+                    std::fs::copy(&part_path, &final_path)
+                        .map_err(|e| CoreError::io("moving verified update file", e))?;
+                    let _ = std::fs::remove_file(&part_path);
+                }
+                return Ok(final_path);
+            }
+            Err(err @ CoreError::Cancelled { .. }) => {
+                let _ = std::fs::remove_file(&part_path);
+                return Err(err);
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&part_path);
+                let has_next = idx + 1 < attempts.len();
+                if has_next && is_retryable_core_error(&err) {
+                    if !sleep_with_cancel(backoff[idx], cancel) {
+                        return Err(CoreError::Cancelled {
+                            reason: "update download cancelled".to_string(),
+                        });
+                    }
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| CoreError::network(None, "update download failed")))
+}
+
+fn stream_download_once(
+    url: &str,
+    part_path: &Path,
+    total_hint: Option<u64>,
+    proxy: Option<&str>,
+    cancel: Option<&CancellationToken>,
+    on_progress: &mut impl FnMut(UpdateDownloadProgress),
+) -> CoreResult<(String, u64)> {
+    let agent = build_update_http_agent_with_proxy(proxy, Duration::from_secs(60));
     let resp = agent
-        .get(&asset.download_url)
+        .get(url)
         .set("User-Agent", concat!("GitRust/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(map_ureq_err)?;
 
+    let content_len = resp
+        .header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .or(total_hint);
+
+    on_progress(UpdateDownloadProgress {
+        downloaded_bytes: 0,
+        total_bytes: content_len,
+        percent: Some(0),
+        stage: UpdateDownloadStage::Downloading,
+    });
+
     let mut reader = resp.into_reader();
     let mut file =
-        File::create(&part_path).map_err(|e| CoreError::io("creating temporary update file", e))?;
+        File::create(part_path).map_err(|e| CoreError::io("creating temporary update file", e))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 32 * 1024];
+    let mut downloaded = 0u64;
+    let mut last_emit = Instant::now();
 
     loop {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            drop(file);
+            let _ = std::fs::remove_file(part_path);
+            return Err(CoreError::Cancelled {
+                reason: "update download cancelled".to_string(),
+            });
+        }
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 hasher.update(&buf[..n]);
                 if let Err(e) = file.write_all(&buf[..n]) {
                     drop(file);
-                    let _ = std::fs::remove_file(&part_path);
+                    let _ = std::fs::remove_file(part_path);
                     return Err(CoreError::io("writing downloaded update asset", e));
+                }
+                downloaded = downloaded.saturating_add(n as u64);
+                if last_emit.elapsed() >= Duration::from_millis(60) {
+                    last_emit = Instant::now();
+                    let percent = content_len
+                        .filter(|&t| t > 0)
+                        .map(|t| ((downloaded.saturating_mul(100)) / t).min(99) as u8);
+                    on_progress(UpdateDownloadProgress {
+                        downloaded_bytes: downloaded,
+                        total_bytes: content_len,
+                        percent,
+                        stage: UpdateDownloadStage::Downloading,
+                    });
                 }
             }
             Err(e) => {
                 drop(file);
-                let _ = std::fs::remove_file(&part_path);
-                return Err(CoreError::io("reading downloaded update stream", e));
+                let _ = std::fs::remove_file(part_path);
+                return Err(CoreError::network(
+                    None,
+                    redact_sensitive_text(&format!("reading downloaded update stream: {e}")),
+                ));
             }
         }
     }
@@ -489,23 +898,449 @@ pub fn download_and_verify_release_asset(
         .map_err(|e| CoreError::io("flushing downloaded update asset", e))?;
     drop(file);
 
-    let actual_hex = encode_hex_lower(&hasher.finalize());
-    if !constant_time_eq_ascii(&actual_hex, &expected_hex.to_ascii_lowercase()) {
-        let _ = std::fs::remove_file(&part_path);
-        return Err(CoreError::InvalidInput {
-            detail: format!(
-                "SHA-256 verification failed for `{safe_name}`: expected {expected_hex}, got {actual_hex}"
-            ),
+    on_progress(UpdateDownloadProgress {
+        downloaded_bytes: downloaded,
+        total_bytes: content_len.or(Some(downloaded)),
+        percent: Some(100),
+        stage: UpdateDownloadStage::Downloading,
+    });
+    Ok((encode_hex_lower(&hasher.finalize()), downloaded))
+}
+
+/// Downloads, verifies, and stages an update package inside `cache_root/<version>/`, cleaning up
+/// stale version directories and preparing in-place replacement when supported by the current OS.
+pub fn download_and_prepare_update(
+    version: &SemVer,
+    tag_name: &str,
+    release_url: &str,
+    asset: &ReleaseAsset,
+    cache_root: &Path,
+    cancel: Option<&CancellationToken>,
+    on_progress: &mut impl FnMut(UpdateDownloadProgress),
+) -> CoreResult<PreparedUpdate> {
+    let version_str = version.to_string();
+    validate_safe_single_segment(&version_str, "release version")?;
+
+    std::fs::create_dir_all(cache_root)
+        .map_err(|e| CoreError::io("creating update cache directory", e))?;
+    cleanup_old_update_dirs(cache_root, &version_str);
+
+    let version_dir = cache_root.join(&version_str);
+    let package_path =
+        download_and_verify_release_asset_with_progress(asset, &version_dir, cancel, on_progress)?;
+
+    let (staged_replace_path, install_target) = prepare_platform_staging(
+        &package_path,
+        &version_dir,
+        asset.size_bytes,
+        cancel,
+        on_progress,
+    )?;
+
+    Ok(PreparedUpdate {
+        version: version.clone(),
+        tag_name: tag_name.to_string(),
+        release_url: release_url.to_string(),
+        asset_name: asset.name.clone(),
+        package_path,
+        staged_replace_path,
+        install_target,
+    })
+}
+
+/// Applies a verified [`PreparedUpdate`]: spawns an atomic in-place replace & relaunch helper when
+/// running from a writable bundle/portable install, or launches the OS installer/package directly.
+pub fn apply_downloaded_update(prepared: &PreparedUpdate) -> CoreResult<UpdateInstallAction> {
+    #[cfg(target_os = "macos")]
+    if let (Some(staged_app), Some(target_app)) =
+        (&prepared.staged_replace_path, &prepared.install_target)
+    {
+        if !staged_app.is_dir() {
+            return Err(CoreError::PathNotFound {
+                path: staged_app.clone(),
+            });
+        }
+        verify_macos_app_signature(staged_app)?;
+        spawn_macos_replace_and_relaunch(staged_app, target_app, &prepared.package_path)?;
+        return Ok(UpdateInstallAction::RestartNow);
+    }
+
+    #[cfg(windows)]
+    if let (Some(staged_exe), Some(target_exe)) =
+        (&prepared.staged_replace_path, &prepared.install_target)
+    {
+        if !staged_exe.is_file() {
+            return Err(CoreError::PathNotFound {
+                path: staged_exe.clone(),
+            });
+        }
+        spawn_windows_portable_replace_and_relaunch(staged_exe, target_exe)?;
+        return Ok(UpdateInstallAction::RestartNow);
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if prepared
+            .package_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("appimage"))
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(
+                &prepared.package_path,
+                std::fs::Permissions::from_mode(0o755),
+            );
+        }
+    }
+
+    open_with_default_app(&prepared.package_path)?;
+    Ok(UpdateInstallAction::OpenedInstaller)
+}
+
+fn cleanup_old_update_dirs(root: &Path, keep_version: &str) {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy() != keep_version {
+            let path = entry.path();
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+#[allow(unused_variables, clippy::unnecessary_wraps)]
+fn prepare_platform_staging(
+    package_path: &Path,
+    version_dir: &Path,
+    asset_size: u64,
+    cancel: Option<&CancellationToken>,
+    on_progress: &mut impl FnMut(UpdateDownloadProgress),
+) -> CoreResult<(Option<PathBuf>, Option<PathBuf>)> {
+    #[cfg(windows)]
+    {
+        let is_zip = package_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+        if is_zip && let Some(target_exe) = detect_writable_windows_portable_exe() {
+            on_progress(UpdateDownloadProgress {
+                downloaded_bytes: asset_size,
+                total_bytes: (asset_size > 0).then_some(asset_size),
+                percent: Some(100),
+                stage: UpdateDownloadStage::Extracting,
+            });
+            if let Ok(staged_exe) = extract_windows_portable_zip(package_path, version_dir, cancel)
+            {
+                return Ok((Some(staged_exe), Some(target_exe)));
+            }
+        }
+        Ok((None, None))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let is_dmg = package_path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("dmg"));
+        if is_dmg {
+            on_progress(UpdateDownloadProgress {
+                downloaded_bytes: asset_size,
+                total_bytes: (asset_size > 0).then_some(asset_size),
+                percent: Some(100),
+                stage: UpdateDownloadStage::Extracting,
+            });
+            let staged = extract_macos_app_from_dmg(package_path, version_dir, cancel)?;
+            on_progress(UpdateDownloadProgress {
+                downloaded_bytes: asset_size,
+                total_bytes: (asset_size > 0).then_some(asset_size),
+                percent: Some(100),
+                stage: UpdateDownloadStage::VerifyingSignature,
+            });
+            verify_macos_app_signature(&staged)?;
+            let target = detect_writable_macos_app_bundle();
+            return Ok((Some(staged), target));
+        }
+        Ok((None, None))
+    }
+
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        Ok((None, None))
+    }
+}
+
+#[cfg(windows)]
+fn detect_writable_windows_portable_exe() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let lower = exe.to_string_lossy().to_ascii_lowercase();
+    // Never self-replace when running inside a Cargo development build tree.
+    if lower.contains(r"\target\debug\") || lower.contains(r"\target\release\") {
+        return None;
+    }
+    let dir = exe.parent()?;
+    let probe = dir.join(format!(".gitrust-upd-probe-{}", std::process::id()));
+    if std::fs::write(&probe, b"ok").is_ok() {
+        let _ = std::fs::remove_file(&probe);
+        Some(exe)
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn extract_windows_portable_zip(
+    zip_path: &Path,
+    version_dir: &Path,
+    cancel: Option<&CancellationToken>,
+) -> CoreResult<PathBuf> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(CoreError::Cancelled {
+            reason: "update extraction cancelled".to_string(),
+        });
+    }
+    let extract_dir = version_dir.join("extracted");
+    let _ = std::fs::remove_dir_all(&extract_dir);
+    std::fs::create_dir_all(&extract_dir)
+        .map_err(|e| CoreError::io("creating update extraction directory", e))?;
+
+    let mut cmd = std::process::Command::new("powershell.exe");
+    configure_background_command(&mut cmd);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Expand-Archive -LiteralPath $env:GITRUST_UPD_ZIP -DestinationPath $env:GITRUST_UPD_DEST -Force",
+    ])
+    .env("GITRUST_UPD_ZIP", zip_path)
+    .env("GITRUST_UPD_DEST", &extract_dir)
+    .stdin(std::process::Stdio::null());
+
+    let output = cmd
+        .output()
+        .map_err(|e| CoreError::io("extracting Windows portable update ZIP", e))?;
+    if !output.status.success() {
+        return Err(CoreError::invalid_input(format!(
+            "failed to extract update ZIP: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let candidate = extract_dir.join("gitrust.exe");
+    if candidate.is_file() {
+        Ok(candidate)
+    } else {
+        Err(CoreError::PathNotFound { path: candidate })
+    }
+}
+
+#[cfg(windows)]
+fn spawn_windows_portable_replace_and_relaunch(
+    staged_exe: &Path,
+    target_exe: &Path,
+) -> CoreResult<()> {
+    let script_path = staged_exe
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("apply_gitrust_update.ps1");
+    let script = r#"
+param([int]$ParentPid, [string]$SourceExe, [string]$TargetExe)
+for ($i = 0; $i -lt 120; $i++) {
+    if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 250
+}
+$Backup = "$TargetExe.old"
+try {
+    if (Test-Path -LiteralPath $Backup) { Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue }
+    if (Test-Path -LiteralPath $TargetExe) { Move-Item -LiteralPath $TargetExe -Destination $Backup -Force }
+    Copy-Item -LiteralPath $SourceExe -Destination $TargetExe -Force
+    Start-Process -FilePath $TargetExe
+    Start-Sleep -Seconds 2
+    if (Test-Path -LiteralPath $Backup) { Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue }
+} catch {
+    if (-not (Test-Path -LiteralPath $TargetExe) -and (Test-Path -LiteralPath $Backup)) {
+        Move-Item -LiteralPath $Backup -Destination $TargetExe -Force -ErrorAction SilentlyContinue
+    }
+}
+"#;
+    std::fs::write(&script_path, script)
+        .map_err(|e| CoreError::io("writing Windows update relaunch script", e))?;
+
+    let mut cmd = std::process::Command::new("powershell.exe");
+    configure_background_command(&mut cmd);
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+    ])
+    .arg(&script_path)
+    .arg(std::process::id().to_string())
+    .arg(staged_exe)
+    .arg(target_exe)
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::null())
+    .stderr(std::process::Stdio::null());
+
+    cmd.spawn()
+        .map_err(|e| CoreError::io("spawning Windows update relaunch helper", e))?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+struct MacMountGuard(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl Drop for MacMountGuard {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("hdiutil")
+            .args(["detach", "-quiet", "-force"])
+            .arg(&self.0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn extract_macos_app_from_dmg(
+    dmg_path: &Path,
+    version_dir: &Path,
+    cancel: Option<&CancellationToken>,
+) -> CoreResult<PathBuf> {
+    let mount_dir = version_dir.join(format!("mount-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&mount_dir);
+    std::fs::create_dir_all(&mount_dir)
+        .map_err(|e| CoreError::io("creating DMG mount directory", e))?;
+
+    let attach = std::process::Command::new("hdiutil")
+        .args([
+            "attach",
+            "-nobrowse",
+            "-readonly",
+            "-noverify",
+            "-noautoopen",
+            "-mountpoint",
+        ])
+        .arg(&mount_dir)
+        .arg(dmg_path)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| CoreError::io("mounting DMG update image", e))?;
+    if !attach.status.success() {
+        let _ = std::fs::remove_dir_all(&mount_dir);
+        return Err(CoreError::invalid_input(format!(
+            "failed to mount DMG: {}",
+            String::from_utf8_lossy(&attach.stderr).trim()
+        )));
+    }
+    let _guard = MacMountGuard(mount_dir.clone());
+
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(CoreError::Cancelled {
+            reason: "update extraction cancelled".to_string(),
         });
     }
 
-    if std::fs::rename(&part_path, &final_path).is_err() {
-        std::fs::copy(&part_path, &final_path)
-            .map_err(|e| CoreError::io("moving verified update file", e))?;
-        let _ = std::fs::remove_file(&part_path);
+    let source_app = mount_dir.join("GitRust.app");
+    if !source_app.is_dir() {
+        return Err(CoreError::PathNotFound { path: source_app });
     }
+    let staged_app = version_dir.join("GitRust.app");
+    let _ = std::fs::remove_dir_all(&staged_app);
 
-    Ok(final_path)
+    let ditto = std::process::Command::new("ditto")
+        .arg(&source_app)
+        .arg(&staged_app)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| CoreError::io("copying GitRust.app from DMG", e))?;
+    if !ditto.status.success() {
+        return Err(CoreError::invalid_input(format!(
+            "failed to copy GitRust.app: {}",
+            String::from_utf8_lossy(&ditto.stderr).trim()
+        )));
+    }
+    Ok(staged_app)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macos_app_signature(app_bundle: &Path) -> CoreResult<()> {
+    let output = std::process::Command::new("codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(app_bundle)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| CoreError::io("verifying macOS code signature", e))?;
+    if !output.status.success() {
+        return Err(CoreError::invalid_input(format!(
+            "macOS code signature verification failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn detect_writable_macos_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let mut cur = exe.parent();
+    while let Some(dir) = cur {
+        if dir.extension().is_some_and(|e| e == "app") {
+            let parent = dir.parent()?;
+            let probe = parent.join(format!(".gitrust-upd-probe-{}", std::process::id()));
+            if std::fs::write(&probe, b"ok").is_ok() {
+                let _ = std::fs::remove_file(&probe);
+                return Some(dir.to_path_buf());
+            }
+            return None;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_macos_replace_and_relaunch(
+    staged_app: &Path,
+    target_app: &Path,
+    dmg_path: &Path,
+) -> CoreResult<()> {
+    let script = r#"
+PID="$1"; STAGED="$2"; TARGET="$3"; DMG="$4"
+BACKUP="${TARGET}.old.$$"
+i=0
+while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 120 ]; do
+  sleep 0.25
+  i=$((i + 1))
+done
+if mv "$TARGET" "$BACKUP" && ditto "$STAGED" "$TARGET"; then
+  rm -rf "$BACKUP" "$STAGED" "$DMG"
+  open -n "$TARGET"
+else
+  [ ! -e "$TARGET" ] && [ -e "$BACKUP" ] && mv "$BACKUP" "$TARGET"
+  exit 1
+fi
+"#;
+    std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .arg("gitrust-updater")
+        .arg(std::process::id().to_string())
+        .arg(staged_app)
+        .arg(target_app)
+        .arg(dmg_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| CoreError::io("spawning macOS update helper", e))?;
+    Ok(())
 }
 
 /// Computes the lowercase hexadecimal SHA-256 digest of `bytes`.
@@ -595,17 +1430,84 @@ fn encode_hex_lower(bytes: &[u8; 32]) -> String {
     out
 }
 
-fn build_update_http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
+fn build_update_http_agent_with_proxy(proxy: Option<&str>, read_timeout: Duration) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(30))
-        .build()
+        .timeout_read(read_timeout);
+    if let Some(proxy_url) = proxy
+        && let Ok(parsed) = ureq::Proxy::new(proxy_url)
+    {
+        builder = builder.proxy(parsed);
+    }
+    builder.build()
+}
+
+fn is_retryable_core_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Network { status: None, .. } => true,
+        CoreError::Network {
+            status: Some(code), ..
+        } => matches!(*code, 408 | 500 | 502 | 503 | 504),
+        _ => false,
+    }
+}
+
+fn sleep_with_cancel(delay: Duration, cancel: Option<&CancellationToken>) -> bool {
+    let Some(token) = cancel else {
+        std::thread::sleep(delay);
+        return true;
+    };
+    let slice = Duration::from_millis(50);
+    let mut remaining = delay;
+    while !remaining.is_zero() {
+        if token.is_cancelled() {
+            return false;
+        }
+        let step = remaining.min(slice);
+        std::thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+    !token.is_cancelled()
+}
+
+fn http_get_string_with_retry(url: &str, cancel: Option<&CancellationToken>) -> CoreResult<String> {
+    let attempts = build_proxy_attempts(detect_system_proxy_for_url(url), 3);
+    let backoff = [Duration::from_millis(600), Duration::from_millis(1500)];
+    let mut last_err: Option<CoreError> = None;
+
+    for (idx, proxy) in attempts.iter().enumerate() {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CoreError::Cancelled {
+                reason: "update check cancelled".to_string(),
+            });
+        }
+        let agent = build_update_http_agent_with_proxy(proxy.as_deref(), Duration::from_secs(20));
+        match http_get_string(&agent, url) {
+            Ok(body) => return Ok(body),
+            Err(err) => {
+                let has_next = idx + 1 < attempts.len();
+                if has_next && is_retryable_core_error(&err) {
+                    if !sleep_with_cancel(backoff[idx], cancel) {
+                        return Err(CoreError::Cancelled {
+                            reason: "update check cancelled".to_string(),
+                        });
+                    }
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| CoreError::network(None, "update request failed")))
 }
 
 fn http_get_string(agent: &ureq::Agent, url: &str) -> CoreResult<String> {
     let resp = agent
         .get(url)
         .set("Accept", "application/vnd.github+json")
+        .set("X-GitHub-Api-Version", "2022-11-28")
         .set("User-Agent", concat!("GitRust/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(map_ureq_err)?;
@@ -617,7 +1519,10 @@ fn map_ureq_err(err: ureq::Error) -> CoreError {
     match err {
         ureq::Error::Status(code, resp) => {
             let body = resp.into_string().unwrap_or_default();
-            let detail = if body.trim().is_empty() {
+            let detail = if code == 403 || code == 429 {
+                "GitHub API rate limit reached; please try again later or open Releases manually"
+                    .to_string()
+            } else if body.trim().is_empty() {
                 format!("HTTP {code}")
             } else {
                 redact_sensitive_text(body.trim())
@@ -628,6 +1533,200 @@ fn map_ureq_err(err: ureq::Error) -> CoreError {
             CoreError::network(None, redact_sensitive_text(&t.to_string()))
         }
     }
+}
+
+fn has_explicit_env_proxy() -> bool {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|val| !val.is_empty()))
+}
+
+fn build_proxy_attempts(
+    detected_proxy: Option<String>,
+    max_attempts: usize,
+) -> Vec<Option<String>> {
+    if max_attempts == 0 {
+        return Vec::new();
+    }
+    let Some(proxy) = detected_proxy else {
+        return vec![None; max_attempts];
+    };
+    if max_attempts == 1 {
+        return vec![Some(proxy)];
+    }
+    let mut attempts = vec![Some(proxy); max_attempts - 1];
+    // Final attempt falls back to a direct connection if the system proxy is transiently unreachable.
+    attempts.push(None);
+    attempts
+}
+
+fn detect_system_proxy_for_url(url: &str) -> Option<String> {
+    if has_explicit_env_proxy() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let host = extract_url_host(url)?;
+        let output = std::process::Command::new("scutil")
+            .arg("--proxy")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        parse_macos_scutil_proxy(&text, host)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = url;
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map_or(url, |(_, after)| after);
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, right)| right);
+    if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let end = after_bracket.find(']')?;
+        let inner = after_bracket[..end].trim();
+        return (!inner.is_empty()).then_some(inner);
+    }
+    let host = host_port
+        .split_once(':')
+        .map_or(host_port, |(h, _)| h)
+        .trim();
+    (!host.is_empty()).then_some(host)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn host_matches_exception(host: &str, pattern: &str) -> bool {
+    let host = strip_ipv6_brackets(host.trim()).to_ascii_lowercase();
+    let pat = strip_ipv6_brackets(pattern.trim()).to_ascii_lowercase();
+    if host.is_empty() || pat.is_empty() {
+        return false;
+    }
+    if host == pat {
+        return true;
+    }
+    if let Some(suffix) = pat.strip_prefix('*') {
+        if suffix.is_empty() {
+            return true;
+        }
+        if let Some(bare_domain) = suffix.strip_prefix('.') {
+            return host.ends_with(suffix) || host == bare_domain;
+        }
+        return host.ends_with(suffix);
+    }
+    if let Some(prefix) = pat.strip_suffix('*') {
+        return host.starts_with(prefix);
+    }
+    if let Some(bare_domain) = pat.strip_prefix('.') {
+        return host.ends_with(&pat) || host == bare_domain;
+    }
+    false
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::similar_names)]
+fn parse_macos_scutil_proxy(output: &str, target_host: &str) -> Option<String> {
+    let mut in_exceptions = false;
+    let mut exceptions: Vec<&str> = Vec::new();
+    let mut https_enable = false;
+    let mut https_host: Option<&str> = None;
+    let mut https_port: Option<u16> = None;
+    let mut http_enable = false;
+    let mut http_host: Option<&str> = None;
+    let mut http_port: Option<u16> = None;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_exceptions {
+            if line == "}" {
+                in_exceptions = false;
+                continue;
+            }
+            if let Some((_, pat)) = line.split_once(':') {
+                let pat = pat.trim();
+                if !pat.is_empty() {
+                    exceptions.push(pat);
+                }
+            }
+            continue;
+        }
+        if line.starts_with("ExceptionsList") && line.contains('{') {
+            in_exceptions = true;
+            continue;
+        }
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if val.starts_with('<') {
+            continue;
+        }
+        let is_enabled = val == "1" || val.eq_ignore_ascii_case("true");
+        let parsed_port = val.parse::<u16>().ok().filter(|&p| p > 0);
+        match key {
+            "HTTPSEnable" => https_enable = is_enabled,
+            "HTTPSProxy" => https_host = Some(val),
+            "HTTPSPort" => https_port = parsed_port,
+            "HTTPEnable" => http_enable = is_enabled,
+            "HTTPProxy" => http_host = Some(val),
+            "HTTPPort" => http_port = parsed_port,
+            _ => {}
+        }
+    }
+
+    if !target_host.is_empty()
+        && exceptions
+            .iter()
+            .any(|pat| host_matches_exception(target_host, pat))
+    {
+        return None;
+    }
+
+    for (enabled, host, port) in [
+        (https_enable, https_host, https_port),
+        (http_enable, http_host, http_port),
+    ] {
+        if enabled && let (Some(h), Some(p)) = (host, port) {
+            let bare = strip_ipv6_brackets(h.trim());
+            if !bare.is_empty()
+                && bare.bytes().all(|b| {
+                    !b.is_ascii_control()
+                        && !b.is_ascii_whitespace()
+                        && !matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#')
+                })
+            {
+                return Some(if bare.contains(':') {
+                    format!("http://[{bare}]:{p}")
+                } else {
+                    format!("http://{bare}:{p}")
+                });
+            }
+        }
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -895,7 +1994,9 @@ mod tests {
                 assert_eq!(asset.name, "gitrust-0.2.0-windows-x64.msi");
                 assert_eq!(asset.sha256.as_deref(), Some(sha_win.as_str()));
             }
-            UpdateCheckResult::UpToDate { .. } => panic!("expected update available"),
+            UpdateCheckResult::UpToDate { .. } | UpdateCheckResult::NoPublishedReleases { .. } => {
+                panic!("expected update available");
+            }
         }
 
         let up_to_date =
@@ -976,7 +2077,9 @@ mod tests {
             UpdateCheckResult::UpdateAvailable {
                 recommended_asset, ..
             } => recommended_asset.expect("asset"),
-            UpdateCheckResult::UpToDate { .. } => panic!("expected update"),
+            UpdateCheckResult::UpToDate { .. } | UpdateCheckResult::NoPublishedReleases { .. } => {
+                panic!("expected update");
+            }
         };
         assert_eq!(asset.sha256.as_deref(), Some(valid_sha.as_str()));
 
@@ -997,6 +2100,167 @@ mod tests {
         assert!(!tmp.join("tampered.zip.part").exists());
 
         let _ = server.join();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn semver_2_0_0_strict_parsing_and_prerelease_precedence() {
+        // Strict rejections
+        assert!(SemVer::parse("vv1.0.0").is_err());
+        assert!(SemVer::parse("1.2.3.4").is_err());
+        assert!(SemVer::parse("1.0.0-").is_err());
+        assert!(SemVer::parse("1.0.0-beta..1").is_err());
+        assert!(SemVer::parse("1.0.0-beta/1").is_err());
+
+        // Numeric prerelease ordering: beta.2 < beta.10
+        let beta2 = SemVer::parse("v1.0.0-beta.2").expect("beta2");
+        let beta10 = SemVer::parse("v1.0.0-beta.10").expect("beta10");
+        assert!(beta2 < beta10);
+
+        // Numeric < alphanumeric, shorter < longer, prerelease < stable
+        let num = SemVer::parse("1.0.0-1").expect("num");
+        let alpha = SemVer::parse("1.0.0-alpha").expect("alpha");
+        let alpha1 = SemVer::parse("1.0.0-alpha.1").expect("alpha1");
+        let stable = SemVer::parse("1.0.0+build.42").expect("stable");
+        assert!(num < alpha);
+        assert!(alpha < alpha1);
+        assert!(alpha1 < beta2);
+        assert!(beta10 < stable);
+    }
+
+    #[test]
+    fn draft_releases_are_rejected_and_auto_check_cooldown_works() {
+        let draft_json = r#"{
+            "tag_name": "v9.9.9",
+            "draft": true,
+            "html_url": "https://github.com/TheRaven815/gitrust/releases/tag/v9.9.9",
+            "assets": []
+        }"#;
+        assert!(parse_github_release_manifest(draft_json, None).is_err());
+
+        assert!(should_auto_check(None, 1_000));
+        assert!(should_auto_check(Some(0), 1_000));
+        assert!(!should_auto_check(
+            Some(1_000),
+            1_000 + AUTO_CHECK_INTERVAL_SECS - 1
+        ));
+        assert!(should_auto_check(
+            Some(1_000),
+            1_000 + AUTO_CHECK_INTERVAL_SECS
+        ));
+    }
+
+    #[test]
+    fn macos_scutil_proxy_parser_handles_exceptions_and_fallback() {
+        let scutil = r"
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : *.local
+    1 : 169.254/16
+    2 : localhost
+  }
+  HTTPEnable : 1
+  HTTPPort : 7890
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7891
+  HTTPSProxy : 127.0.0.1
+}
+";
+        assert_eq!(
+            extract_url_host("https://api.github.com/repos/TheRaven815/gitrust/releases/latest"),
+            Some("api.github.com")
+        );
+        assert_eq!(
+            parse_macos_scutil_proxy(scutil, "api.github.com").as_deref(),
+            Some("http://127.0.0.1:7891")
+        );
+        assert_eq!(parse_macos_scutil_proxy(scutil, "localhost"), None);
+        assert_eq!(parse_macos_scutil_proxy(scutil, "printer.local"), None);
+
+        let attempts = build_proxy_attempts(Some("http://127.0.0.1:7891".to_string()), 3);
+        assert_eq!(
+            attempts,
+            vec![
+                Some("http://127.0.0.1:7891".to_string()),
+                Some("http://127.0.0.1:7891".to_string()),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn loopback_404_returns_no_published_releases_and_cache_reuse_skips_network() {
+        use std::io::BufRead;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind 404");
+        let addr = listener.local_addr().expect("addr");
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    line.clear();
+                }
+                let body = r#"{"message":"Not Found"}"#;
+                let resp = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let res = check_for_updates_from_url(
+            "0.1.0",
+            &format!("http://{addr}/latest"),
+            ReleasePlatform::WindowsX64,
+        )
+        .expect("404 handled cleanly");
+        assert!(matches!(res, UpdateCheckResult::NoPublishedReleases { .. }));
+        let _ = server.join();
+
+        // Cache reuse test: pre-populate a verified file and point URL to unreachable port.
+        let tmp = std::env::temp_dir().join(format!("gitrust_upd_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let payload = b"cached-installer-bytes";
+        let sha = sha256_hex(payload);
+        let cached_path = tmp.join("gitrust-0.2.0-windows-x64.msi");
+        std::fs::write(&cached_path, payload).expect("write cached");
+
+        let asset = ReleaseAsset {
+            name: "gitrust-0.2.0-windows-x64.msi".to_string(),
+            download_url: "http://127.0.0.1:1/unreachable.msi".to_string(),
+            size_bytes: payload.len() as u64,
+            sha256: Some(sha),
+        };
+        let mut stages = Vec::new();
+        let reused =
+            download_and_verify_release_asset_with_progress(&asset, &tmp, None, &mut |p| {
+                stages.push(p.stage);
+            })
+            .expect("reused cached asset");
+        assert_eq!(reused, cached_path);
+        assert!(stages.contains(&UpdateDownloadStage::VerifyingChecksum));
+
+        // Pre-cancelled download returns Cancelled without hitting network.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = download_and_verify_release_asset_with_progress(
+            &asset,
+            &tmp,
+            Some(&cancel),
+            &mut |_| {},
+        )
+        .expect_err("cancelled");
+        assert!(matches!(err, CoreError::Cancelled { .. }));
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

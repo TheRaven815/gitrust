@@ -529,6 +529,7 @@ pub enum ActiveOverlay {
         commit_sha: String,
         path: String,
     },
+    AppUpdateDialog,
 }
 
 /// Lightweight display item fed into the quick-picker fuzzy ranker.

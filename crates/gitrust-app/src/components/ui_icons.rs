@@ -48,6 +48,7 @@ pub enum UiIcon {
     Check,
     ExternalLink,
     MoreDots,
+    Download,
     Undo,
     SyncArrows,
     WindowMinimize,
@@ -88,6 +89,7 @@ impl UiIcon {
             Self::Check => "icons/check.svg",
             Self::ExternalLink => "icons/external-link.svg",
             Self::MoreDots => "icons/more-dots.svg",
+            Self::Download => "icons/download.svg",
             Self::Undo => "icons/undo.svg",
             Self::SyncArrows => "icons/sync-arrows.svg",
             Self::WindowMinimize => "icons/window-minimize.svg",
@@ -226,6 +228,9 @@ fn svg_bytes_for_path(path: &str) -> Option<&'static [u8]> {
         }
         "icons/more-dots.svg" => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#000000"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>"##
+        }
+        "icons/download.svg" => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>"##
         }
         "icons/undo.svg" => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#000000" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>"##

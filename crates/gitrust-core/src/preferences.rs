@@ -116,6 +116,8 @@ pub struct AppPreferences {
     pub branches_show_tags: bool,
     pub branches_group_by_slash: bool,
     pub branches_click_filters_log: bool,
+    /// Whether to automatically check GitHub Releases for updates on startup and hourly.
+    pub auto_check_updates: bool,
     /// Optional skipped release version string from update checker.
     pub skipped_update_version: Option<String>,
     /// Unix epoch seconds of the most recent update check.
@@ -157,6 +159,7 @@ impl Default for AppPreferences {
             branches_show_tags: true,
             branches_group_by_slash: true,
             branches_click_filters_log: false,
+            auto_check_updates: true,
             skipped_update_version: None,
             last_update_check_epoch: None,
         }

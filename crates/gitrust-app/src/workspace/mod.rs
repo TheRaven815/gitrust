@@ -11,6 +11,7 @@ pub mod operations;
 pub mod sidebar;
 pub mod tool_views;
 pub mod top_bar;
+pub mod updater_ui;
 
 #[cfg(feature = "gui")]
 use std::collections::{BTreeSet, HashMap};
@@ -257,8 +258,8 @@ pub struct CockpitWorkspace {
 
     // Accessibility focus ring & SHA-256 Update Checker state
     pub(crate) focus_order: FocusOrderState,
-    pub(crate) update_checking: bool,
-    pub(crate) update_check_status: Option<String>,
+    pub(crate) app_update: updater_ui::AppUpdateState,
+    pub(crate) auto_update_generation: u64,
 
     // Active floating overlay & drag resize state
     pub(crate) overlay: Option<ActiveOverlay>,
@@ -690,8 +691,8 @@ impl CockpitWorkspace {
             lfs_status: LfsStatus::default(),
             submodules: Vec::new(),
             focus_order: FocusOrderState::default(),
-            update_checking: false,
-            update_check_status: None,
+            app_update: updater_ui::AppUpdateState::Idle,
+            auto_update_generation: 0,
             overlay: None,
             active_drag: None,
             _subscriptions: subscriptions,
@@ -703,6 +704,7 @@ impl CockpitWorkspace {
             ws.refresh_active_repo(cx);
             ws.refresh_github_context(cx);
         }
+        ws.restart_auto_update_loop(true, cx);
         ws
     }
 
@@ -1035,85 +1037,6 @@ impl CockpitWorkspace {
         cx.notify();
     }
 
-    pub(crate) fn check_for_app_updates(&mut self, cx: &mut Context<Self>) {
-        if self.update_checking {
-            return;
-        }
-        let locale = active_locale();
-        self.update_checking = true;
-        self.update_check_status = Some(if locale == Locale::Tr {
-            "GitHub Releases sürüm manifesti denetleniyor...".to_string()
-        } else {
-            "Checking GitHub Releases manifest...".to_string()
-        });
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    gitrust_core::check_for_updates(
-                        gitrust_core::CURRENT_APP_VERSION,
-                        gitrust_core::DEFAULT_UPDATE_REPO_SLUG,
-                    )
-                })
-                .await;
-
-            let _ = this.update(cx, |ws, cx| {
-                ws.update_checking = false;
-                let now_epoch = gitrust_core::current_unix_secs().max(0) as u64;
-                let _ = ws
-                    .prefs_store
-                    .update(|p| p.last_update_check_epoch = Some(now_epoch));
-                let loc = active_locale();
-                match result {
-                    Ok(gitrust_core::UpdateCheckResult::UpToDate {
-                        current_version,
-                        latest_version,
-                    }) => {
-                        let msg = if loc == Locale::Tr {
-                            format!("Güncel: v{current_version} (son sürüm v{latest_version})")
-                        } else {
-                            format!("Up to date: v{current_version} (latest v{latest_version})")
-                        };
-                        ws.update_check_status = Some(msg.clone());
-                        ws.status_bar.update(cx, |bar, cx| {
-                            bar.push_notice(NoticeLevel::Success, msg, cx);
-                        });
-                    }
-                    Ok(gitrust_core::UpdateCheckResult::UpdateAvailable {
-                        latest_version,
-                        recommended_asset,
-                        ..
-                    }) => {
-                        let sha_badge = recommended_asset
-                            .as_ref()
-                            .and_then(|a| a.sha256.as_ref())
-                            .map_or("no-sha256", |s| &s[..12]);
-                        let msg = if loc == Locale::Tr {
-                            format!("Yeni sürüm mevcut: v{latest_version} (SHA-256: {sha_badge}…)")
-                        } else {
-                            format!("Update available: v{latest_version} (SHA-256: {sha_badge}…)")
-                        };
-                        ws.update_check_status = Some(msg.clone());
-                        ws.status_bar.update(cx, |bar, cx| {
-                            bar.push_notice(NoticeLevel::Warning, msg, cx);
-                        });
-                    }
-                    Err(err) => {
-                        let msg = err.user_message(loc);
-                        ws.update_check_status = Some(msg.clone());
-                        ws.status_bar.update(cx, |bar, cx| {
-                            bar.push_notice(NoticeLevel::Warning, msg, cx);
-                        });
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     pub(crate) fn step_focus_zone(
         &mut self,
         forward: bool,
@@ -1433,8 +1356,7 @@ impl CockpitWorkspace {
                 return;
             }
             CommandId::CheckForUpdates => {
-                self.rail_tab = ActivityRailTab::Settings;
-                self.check_for_app_updates(cx);
+                self.open_update_dialog(cx);
                 return;
             }
             CommandId::ToggleLocale => {
@@ -2341,6 +2263,7 @@ impl CockpitWorkspace {
                         .into_any_element(),
                 )
             }
+            ActiveOverlay::AppUpdateDialog => Some(self.render_app_update_dialog(window, cx)),
             other => self
                 .render_git_modal(other.clone(), cx)
                 .or_else(|| self.render_github_modal(other.clone(), cx))

@@ -187,11 +187,15 @@ pub use status::{
     stage_paths, unstage_paths,
 };
 pub use updater::{
-    CURRENT_APP_VERSION, DEFAULT_UPDATE_REPO_SLUG, ReleaseAsset, ReleaseManifest, ReleasePlatform,
-    SemVer, UpdateCheckResult, check_for_updates, check_for_updates_from_url,
-    download_and_verify_release_asset, evaluate_update, parse_github_release_manifest,
-    parse_sha256_manifest, parse_single_sha256_file, select_platform_asset, sha256_file,
-    sha256_hex, verify_sha256_bytes, verify_sha256_file,
+    AUTO_CHECK_INTERVAL_SECS, CURRENT_APP_VERSION, DEFAULT_UPDATE_REPO_SLUG, PreparedUpdate,
+    ReleaseAsset, ReleaseManifest, ReleasePlatform, SemVer, UpdateCheckResult,
+    UpdateDownloadProgress, UpdateDownloadStage, UpdateInstallAction, apply_downloaded_update,
+    check_for_updates, check_for_updates_from_url, default_updates_cache_dir,
+    download_and_prepare_update, download_and_verify_release_asset,
+    download_and_verify_release_asset_with_progress, evaluate_update, format_update_bytes,
+    parse_github_release_manifest, parse_sha256_manifest, parse_single_sha256_file,
+    releases_page_url, select_platform_asset, sha256_file, sha256_hex, should_auto_check,
+    verify_sha256_bytes, verify_sha256_file,
 };
 pub use watcher::{
     AutoFetchScheduler, AutoFetchScope, FocusRefreshDecision, FocusRefreshGuard, RepoFileWatcher,

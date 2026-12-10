@@ -444,6 +444,8 @@ impl CockpitWorkspace {
                         }),
                 )
             })
+            // In-app GitHub Releases update notification / progress pill (shown only when active)
+            .when_some(self.render_top_bar_update_pill(cx), ParentElement::child)
             // Overflow `···` menu button
             .child(
                 div()
@@ -710,6 +712,16 @@ impl CockpitWorkspace {
                                         } else {
                                             "View on GitHub ↗".to_string()
                                         },
+                                        shortcut: None,
+                                        danger: false,
+                                    },
+                                    ContextMenuItem::Separator,
+                                    ContextMenuItem::Action {
+                                        id: CommandId::CheckForUpdates,
+                                        label: crate::workspace::updater_ui::update_menu_label(
+                                            &this.app_update,
+                                            locale,
+                                        ),
                                         shortcut: None,
                                         danger: false,
                                     },

@@ -1211,43 +1211,145 @@ impl CockpitWorkspace {
                                     )
                                     .child(
                                         div()
-                                            .id("set-check-updates-btn")
-                                            .px(px(9.0))
-                                            .py(px(3.0))
-                                            .rounded(px(5.0))
-                                            .bg(palette.select_soft.gpui())
-                                            .border_1()
-                                            .border_color(palette.active_border.gpui())
-                                            .text_xs()
-                                            .text_color(palette.primary.gpui())
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.check_for_app_updates(cx);
-                                                }),
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .id("set-auto-updates-toggle")
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(if prefs.auto_check_updates {
+                                                        palette.select_soft.gpui()
+                                                    } else {
+                                                        palette.panel.gpui()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if prefs.auto_check_updates {
+                                                        palette.active_border.gpui()
+                                                    } else {
+                                                        palette.border.gpui()
+                                                    })
+                                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                                    .text_xs()
+                                                    .text_color(if prefs.auto_check_updates {
+                                                        palette.primary.gpui()
+                                                    } else {
+                                                        palette.muted.gpui()
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.toggle_auto_check_updates(cx);
+                                                        }),
+                                                    )
+                                                    .child(if locale == Locale::Tr {
+                                                        if prefs.auto_check_updates {
+                                                            "Otomatik Kontrol: Açık"
+                                                        } else {
+                                                            "Otomatik Kontrol: Kapalı"
+                                                        }
+                                                    } else if prefs.auto_check_updates {
+                                                        "Auto-Check: On"
+                                                    } else {
+                                                        "Auto-Check: Off"
+                                                    }),
                                             )
-                                            .child(if self.update_checking {
-                                                if locale == Locale::Tr {
-                                                    "Denetleniyor..."
-                                                } else {
-                                                    "Checking..."
-                                                }
-                                            } else if locale == Locale::Tr {
-                                                "Güncellemeleri Denetle"
-                                            } else {
-                                                "Check for Updates"
-                                            }),
+                                            .child(
+                                                div()
+                                                    .id("set-check-updates-btn")
+                                                    .px(px(9.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(palette.select_soft.gpui())
+                                                    .border_1()
+                                                    .border_color(palette.active_border.gpui())
+                                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.primary.gpui())
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.open_update_dialog(cx);
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        crate::workspace::updater_ui::update_menu_label(
+                                                            &self.app_update,
+                                                            locale,
+                                                        ),
+                                                    ),
+                                            ),
                                     ),
                             )
-                            .when_some(self.update_check_status.clone(), |el, status| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.muted.gpui())
-                                        .child(status),
-                                )
-                            }),
+                            .when_some(
+                                crate::workspace::updater_ui::update_status_summary(
+                                    &self.app_update,
+                                    locale,
+                                ),
+                                |el, status| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.muted.gpui())
+                                            .child(status),
+                                    )
+                                },
+                            )
+                            .when_some(
+                                prefs.skipped_update_version.clone(),
+                                |el, skipped_ver| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(palette.subtle.gpui())
+                                                    .child(if locale == Locale::Tr {
+                                                        format!("Atlanan sürüm: v{skipped_ver}")
+                                                    } else {
+                                                        format!("Skipped version: v{skipped_ver}")
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("set-reset-skipped-update")
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(palette.panel.gpui())
+                                                    .border_1()
+                                                    .border_color(palette.border.gpui())
+                                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                                    .text_size(px(11.0))
+                                                    .text_color(palette.text.gpui())
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            let _ = this.prefs_store.update(|p| {
+                                                                p.skipped_update_version = None;
+                                                            });
+                                                            this.open_update_dialog(cx);
+                                                        }),
+                                                    )
+                                                    .child(if locale == Locale::Tr {
+                                                        "Sıfırla ve Denetle"
+                                                    } else {
+                                                        "Reset & Check"
+                                                    }),
+                                            ),
+                                    )
+                                },
+                            ),
                     ),
             )
     }

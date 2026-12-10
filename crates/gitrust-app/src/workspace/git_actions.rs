@@ -1542,6 +1542,7 @@ impl CockpitWorkspace {
 
     /// Silent stale-while-revalidate refresh triggered when window regains OS focus.
     pub(crate) fn on_window_focus_return(&mut self, cx: &mut Context<Self>) {
+        self.maybe_auto_check_updates(cx);
         if !self.initial_repo_loaded {
             return;
         }
