@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/TheRaven815/gitrust/actions/workflows/ci.yml/badge.svg)](https://github.com/TheRaven815/gitrust/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Rust 1.85+](https://img.shields.io/badge/Rust-1.85%2B%20(Edition%202024)-orange.svg)](https://www.rust-lang.org/)
+[![Rust 1.99+](https://img.shields.io/badge/Rust-1.99%2B%20(Edition%202024)-orange.svg)](https://www.rust-lang.org/)
 [![Zero Unsafe](https://img.shields.io/badge/unsafe-forbid-brightgreen.svg)](Cargo.toml)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-0078D6.svg)](.github/workflows/release.yml)
 
@@ -158,7 +158,7 @@ gitrust/
 ## Başlarken
 
 ### Gereksinimler
-- **Rust** `1.85` veya daha yeni (`edition = "2024"`)
+- **Rust** `1.99` veya daha yeni (`edition = "2024"`)
 - **Git** kurulu ve `PATH` üzerinde erişilebilir
 - **İsteğe bağlı (yalnızca Linux kaynak derlemeleri için):** Wayland + X11 masaüstü kütüphaneleri:
   ```bash

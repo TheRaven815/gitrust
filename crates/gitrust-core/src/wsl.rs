@@ -122,9 +122,10 @@ pub(crate) fn normalize_diagnostic(bytes: Vec<u8>) -> Vec<u8> {
     } else if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
         (rest, false)
     } else {
-        let mut pairs = bytes.chunks_exact(2).take(16);
+        let mut pairs = bytes.as_chunks::<2>().0.iter().take(16);
         let first = pairs.next();
-        let Some(first) = first.filter(|_| bytes.len() >= 4 && bytes.len() % 2 == 0) else {
+        let Some(first) = first.filter(|_| bytes.len() >= 4 && bytes.len().is_multiple_of(2))
+        else {
             return bytes;
         };
         let little = first[1] == 0 && first[0] != 0;
@@ -135,7 +136,9 @@ pub(crate) fn normalize_diagnostic(bytes: Vec<u8>) -> Vec<u8> {
         (&bytes[..], little)
     };
     let units: Vec<_> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|pair| {
             let unit = [pair[0], pair[1]];
             if little_endian {

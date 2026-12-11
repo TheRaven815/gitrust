@@ -4,7 +4,7 @@
   MSI (WiX v4), NSIS setup, and .sha256 checksums.
 #>
 param(
-    [string]$Version = "0.3.0",
+    [string]$Version = "0.4.0",
     [ValidateSet("x64", "arm64")]
     [string]$Arch = "x64",
     [string]$Target = "x86_64-pc-windows-msvc",

@@ -366,8 +366,7 @@ pub fn update_status_summary(state: &AppUpdateState, locale: Locale) -> Option<S
                 .recommended_asset
                 .as_ref()
                 .filter(|a| a.size_bytes > 0)
-                .map(|a| format!(" · {}", format_update_bytes(a.size_bytes)))
-                .unwrap_or_default();
+                .map_or_default(|a| format!(" · {}", format_update_bytes(a.size_bytes)));
             Some(if is_tr {
                 format!("Yeni sürüm mevcut: v{}{size_part}", release.version)
             } else {

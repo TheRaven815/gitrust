@@ -474,14 +474,13 @@ pub fn verify_token_and_fetch_profile(host: &str, token: &str) -> CoreResult<Git
     let scopes: Vec<String> = resp
         .header("x-oauth-scopes")
         .or_else(|| resp.header("X-OAuth-Scopes"))
-        .map(|h| {
+        .map_or_default(|h| {
             h.split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     let json: serde_json::Value = resp.into_json().map_err(|e| CoreError::Serialization {
         context: "parsing GitHub /user profile".to_string(),

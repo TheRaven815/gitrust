@@ -118,13 +118,21 @@ impl CockpitWorkspace {
                             return;
                         }
                         match key.key.as_str() {
-                            "f" => this.editor.find_input.read(cx).focus(window),
+                            "f" => this
+                                .editor
+                                .find_input
+                                .update(cx, |field, cx| field.select_all_and_focus(window, cx)),
                             "h" => {
                                 this.editor.show_replace = true;
-                                this.editor.replace_input.read(cx).focus(window);
+                                this.editor.replace_input.update(cx, |field, cx| {
+                                    field.select_all_and_focus(window, cx);
+                                });
                                 cx.notify();
                             }
-                            "g" => this.editor.goto_input.read(cx).focus(window),
+                            "g" => this
+                                .editor
+                                .goto_input
+                                .update(cx, |field, cx| field.select_all_and_focus(window, cx)),
                             "s" => this.save_active_project_file(cx),
                             _ => return,
                         }
@@ -168,7 +176,17 @@ impl CockpitWorkspace {
                         let directory = entry.is_dir;
                         let expanded = ws.project_expanded.contains(&rel);
                         let selected = ws.editor.file_path.as_deref() == Some(rel.as_str());
-                        let icon = crate::icons::icon_for_path(&rel);
+                        let is_dark = palette.resolved.is_dark();
+                        let icon_spec = if directory {
+                            crate::icons::folder_icon(expanded)
+                        } else {
+                            crate::icons::icon_for_path(&rel)
+                        };
+                        let ui_icon = if directory {
+                            UiIcon::for_folder(expanded)
+                        } else {
+                            UiIcon::for_file_path(&rel)
+                        };
                         let status = ws.project_status.get(&rel).copied();
                         let color = match status {
                             Some(FileStatusKind::Added | FileStatusKind::Untracked) => {
@@ -223,19 +241,9 @@ impl CockpitWorkspace {
                                 ))
                             }))
                             .child(render_ui_icon(
-                                if directory {
-                                    UiIcon::Folder
-                                } else if Path::new(&entry.name).extension().is_some() {
-                                    UiIcon::FileCode
-                                } else {
-                                    UiIcon::File
-                                },
+                                ui_icon,
                                 14.0,
-                                if directory {
-                                    palette.muted.gpui()
-                                } else {
-                                    gpui::rgb(icon.hex_for_theme(palette.resolved.is_dark()))
-                                },
+                                gpui::rgb(icon_spec.hex_for_theme(is_dark)),
                             ))
                             .child(
                                 div()
@@ -340,6 +348,7 @@ impl CockpitWorkspace {
 
     fn render_editor_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let palette = active_palette();
+        let is_dark = palette.resolved.is_dark();
         div()
             .id("open-project-tabs")
             .w_full()
@@ -355,6 +364,7 @@ impl CockpitWorkspace {
                 let file = path.clone();
                 let close = path.clone();
                 let title = path.rsplit('/').next().unwrap_or(path);
+                let icon_spec = crate::icons::icon_for_path(path);
                 div()
                     .id(("project-tab", index))
                     .h_full()
@@ -362,7 +372,7 @@ impl CockpitWorkspace {
                     .max_w(px(210.0))
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .px(px(7.0))
                     .border_r_1()
                     .border_color(palette.border.gpui())
@@ -372,6 +382,11 @@ impl CockpitWorkspace {
                     .on_click(
                         cx.listener(move |ws, _, _, cx| ws.open_project_file_in_viewer(&file, cx)),
                     )
+                    .child(render_ui_icon(
+                        UiIcon::for_file_path(path),
+                        13.0,
+                        gpui::rgb(icon_spec.hex_for_theme(is_dark)),
+                    ))
                     .child(
                         div()
                             .text_xs()
@@ -542,7 +557,9 @@ impl CockpitWorkspace {
                 cx.listener(|ws, _, window, cx| {
                     ws.editor.show_replace = !ws.editor.show_replace;
                     if ws.editor.show_replace {
-                        ws.editor.replace_input.read(cx).focus(window);
+                        ws.editor
+                            .replace_input
+                            .update(cx, |f, cx| f.select_all_and_focus(window, cx));
                     }
                     cx.notify();
                 }),
@@ -959,20 +976,13 @@ impl CockpitWorkspace {
     }
 
     pub(crate) fn go_editor_line(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(line) = self
-            .editor
-            .goto_input
-            .read(cx)
-            .text()
-            .trim()
-            .parse::<usize>()
-        {
+        if let Some((line, col)) = parse_goto_target(self.editor.goto_input.read(cx).text()) {
             if self.editor.markdown_mode == MarkdownMode::Preview {
                 self.editor.markdown_mode = MarkdownMode::Split;
             }
-            self.editor
-                .buffer_input
-                .update(cx, |field, cx| field.go_to_code_line(line, window, cx));
+            self.editor.buffer_input.update(cx, |field, cx| {
+                field.go_to_code_position(line, col, window, cx);
+            });
             cx.notify();
         }
     }
@@ -1047,6 +1057,12 @@ impl CockpitWorkspace {
         }
     }
 
+    pub(crate) fn preview_editor_hunk_for_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        if let Some((_, index)) = self.editor.gutter_diff.line_markers.get(&line).copied() {
+            self.preview_editor_hunk(index, cx);
+        }
+    }
+
     pub(crate) fn preview_editor_hunk(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(hunk) = self
             .editor
@@ -1057,6 +1073,7 @@ impl CockpitWorkspace {
         else {
             return;
         };
+        let tr = active_locale() == Locale::Tr;
         let patch: String = hunk
             .patch
             .lines
@@ -1069,10 +1086,19 @@ impl CockpitWorkspace {
                 message: patch.chars().take(2000).collect(),
                 target_summary: None,
                 safety_note: Some(
-                    "Applies to the editor buffer. Undo is available until you close the file."
-                        .to_string(),
+                    if tr {
+                        "Editör tamponuna uygulanır. Dosyayı kapatana kadar Ctrl+Z ile geri alınabilir."
+                    } else {
+                        "Applies to the editor buffer. Undo (Ctrl+Z) is available until you close the file."
+                    }
+                    .to_string(),
                 ),
-                confirm_label: "Revert in editor".to_string(),
+                confirm_label: if tr {
+                    "Editörde geri al"
+                } else {
+                    "Revert in editor"
+                }
+                .to_string(),
                 severity: crate::components::overlays::ConfirmSeverity::Warning,
                 on_confirm: CommandId::RevertProjectHunk(index),
             },
@@ -1206,5 +1232,40 @@ impl CockpitWorkspace {
             },
             cx,
         );
+    }
+}
+
+/// Parses a `Go to Line` input such as `"42"`, `"42:10"`, `":42"`, or `"L42"`.
+fn parse_goto_target(raw: &str) -> Option<(usize, Option<usize>)> {
+    let trimmed = raw.trim().trim_start_matches([':', 'l', 'L']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (line_str, col_str) = match trimmed.split_once(':') {
+        Some((l, c)) => (l.trim(), Some(c.trim())),
+        None => (trimmed, None),
+    };
+    let line = line_str.parse::<usize>().ok().filter(|&n| n > 0)?;
+    let col = match col_str {
+        Some(c) if !c.is_empty() => Some(c.parse::<usize>().ok().filter(|&n| n > 0)?),
+        _ => None,
+    };
+    Some((line, col))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_goto_target;
+
+    #[test]
+    fn parses_line_and_optional_column_targets() {
+        assert_eq!(parse_goto_target("42"), Some((42, None)));
+        assert_eq!(parse_goto_target("  42:10 "), Some((42, Some(10))));
+        assert_eq!(parse_goto_target("L128"), Some((128, None)));
+        assert_eq!(parse_goto_target(":7:3"), Some((7, Some(3))));
+        assert_eq!(parse_goto_target("0"), None);
+        assert_eq!(parse_goto_target("12:0"), None);
+        assert_eq!(parse_goto_target(""), None);
+        assert_eq!(parse_goto_target("abc"), None);
     }
 }

@@ -63,7 +63,7 @@ fn main() -> ExitCode {
 #[cfg(feature = "gui")]
 fn launch_gui() -> gitrust_core::CoreResult<()> {
     use gpui::{
-        AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+        AppContext, Bounds, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, px, size,
     };
 
     let data_dir = default_app_data_dir();
@@ -90,7 +90,8 @@ fn launch_gui() -> gitrust_core::CoreResult<()> {
     let mut registry_slot = Some(registry);
     let mut repos_slot = Some(initial_repos);
 
-    Application::new()
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::LastWindowClosed)
         .with_assets(gitrust_app::components::ui_icons::EmbeddedSvgAssets)
         .run(move |cx| {
             gitrust_app::keymap::gpui_actions::register_keybindings(cx);
@@ -119,7 +120,7 @@ fn launch_gui() -> gitrust_core::CoreResult<()> {
             let registry_for_win = registry_slot.take();
             let repos_for_win = repos_slot.take().unwrap_or_default();
 
-            let _ = cx.open_window(options, move |window, cx| {
+            let opening = cx.open_window(options, move |window, cx| {
                 let store = prefs_for_win.unwrap_or_else(|| {
                     PreferencesStore::open(default_app_data_dir().join("preferences.toml"))
                         .expect("reopen preferences")
@@ -138,6 +139,18 @@ fn launch_gui() -> gitrust_core::CoreResult<()> {
                     )
                 })
             });
+            cx.spawn(async move |cx| {
+                if let Err(err) = opening.await {
+                    let log_dir = default_app_data_dir();
+                    let _ = std::fs::create_dir_all(&log_dir);
+                    let _ = std::fs::write(
+                        log_dir.join("startup-error.log"),
+                        format!("[GitRust] Failed to open window: {err}\n"),
+                    );
+                    cx.update(|cx| cx.quit());
+                }
+            })
+            .detach();
 
             cx.activate(true);
         });

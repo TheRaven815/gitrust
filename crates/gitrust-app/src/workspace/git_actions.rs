@@ -89,8 +89,7 @@ impl CockpitWorkspace {
         let draft = self
             .active_repo()
             .and_then(|r| r.worktree_id)
-            .map(|id| self.draft_store.get(id))
-            .unwrap_or_default();
+            .map_or_default(|id| self.draft_store.get(id));
         self.commit_summary_input
             .update(cx, |f, cx| f.set_text(draft.summary, cx));
         self.commit_body_input
@@ -2073,14 +2072,13 @@ impl CockpitWorkspace {
             self.active_repo()
                 .and_then(|r| PathBuf::from(&r.path).parent().map(PathBuf::from))
                 .or_else(|| std::env::current_dir().ok())
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default()
+                .map_or_default(|p| p.to_string_lossy().into_owned())
         } else {
             String::new()
         };
         let secondary_input = Self::new_modal_input(p2, initial_dest, false, cx);
         primary_input.update(cx, |f, cx| {
-            f.focus(window);
+            f.focus(window, cx);
             cx.notify();
         });
 
@@ -2397,7 +2395,7 @@ impl CockpitWorkspace {
         let secondary_input = Self::new_modal_input(p2, prefill_2, false, cx);
         if !p1.is_empty() {
             primary_input.update(cx, |f, cx| {
-                f.focus(window);
+                f.focus(window, cx);
                 cx.notify();
             });
         }

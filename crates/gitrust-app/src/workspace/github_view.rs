@@ -278,7 +278,7 @@ impl CockpitWorkspace {
                         cx,
                     );
                     f.clear(cx);
-                    f.focus(window);
+                    f.focus(window, cx);
                 });
                 let default_dir = std::env::current_dir()
                     .ok()
@@ -316,7 +316,7 @@ impl CockpitWorkspace {
                     cx,
                 );
                 name_input.update(cx, |f, cx| {
-                    f.focus(window);
+                    f.focus(window, cx);
                     cx.notify();
                 });
                 let description_input = Self::new_modal_input(
@@ -377,7 +377,7 @@ impl CockpitWorkspace {
                     cx,
                 );
                 title_input.update(cx, |f, cx| {
-                    f.focus(window);
+                    f.focus(window, cx);
                     cx.notify();
                 });
                 let head_input = Self::new_modal_input("head branch", head_branch, false, cx);
@@ -2880,7 +2880,7 @@ impl CockpitWorkspace {
                                         token_btn.update(cx, |f, cx| {
                                             f.set_placeholder("ghp_... / github_pat_...", cx);
                                             f.clear(cx);
-                                            f.focus(window);
+                                            f.focus(window, cx);
                                         });
                                     }
                                     GitHubAuthTab::DeviceFlow => {
@@ -2896,7 +2896,7 @@ impl CockpitWorkspace {
                                                 cx,
                                             );
                                             f.set_text(cid, cx);
-                                            f.focus(window);
+                                            f.focus(window, cx);
                                         });
                                     }
                                 }
@@ -3217,7 +3217,7 @@ impl CockpitWorkspace {
                                                             let clean = text.trim().to_string();
                                                             token_pat_paste.update(cx, |f, cx| {
                                                                 f.set_text(clean, cx);
-                                                                f.focus(window);
+                                                                f.focus(window, cx);
                                                             });
                                                         }
                                                     }),

@@ -18,7 +18,7 @@ use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementInputHandler, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollDelta, ScrollWheelEvent, SharedString, Styled, TextAlign, TextRun, UTF16Selection,
+    ScrollDelta, ScrollEvent, SharedString, Styled, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, WrappedLine, actions, canvas, div, fill, point, prelude::FluentBuilder,
     px, rems, size,
 };
@@ -198,6 +198,7 @@ pub fn register_text_field_keybindings(cx: &mut App) {
 pub enum TextFieldEvent {
     Changed(String),
     Submitted(String),
+    GutterMarkerClicked(usize),
 }
 
 #[cfg(feature = "gui")]
@@ -526,17 +527,53 @@ impl TextField {
         )
     }
 
+    pub(crate) fn select_all_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.buffer.select_all();
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn go_to_code_line(
         &mut self,
         line: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let index = line.saturating_sub(1).min(self.code_line_starts.len() - 1);
-        let offset = self.code_line_starts[index];
+        self.go_to_code_position(line, None, window, cx);
+    }
+
+    pub(crate) fn go_to_code_position(
+        &mut self,
+        line: usize,
+        column: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.code_line_starts.is_empty() {
+            return;
+        }
+        let index = line
+            .saturating_sub(1)
+            .min(self.code_line_starts.len().saturating_sub(1));
+        let line_start = self.code_line_starts[index];
+        let text = self.buffer.text();
+        let line_end = self
+            .code_line_starts
+            .get(index + 1)
+            .map_or(text.len(), |&next| next.saturating_sub(1))
+            .min(text.len());
+        let line_slice = text.get(line_start..line_end).unwrap_or_default();
+        let col_offset = column.map_or(0, |col| {
+            let target_chars = col.saturating_sub(1);
+            line_slice
+                .char_indices()
+                .nth(target_chars)
+                .map_or(line_slice.len(), |(byte_ix, _)| byte_ix)
+        });
+        let offset = (line_start + col_offset).min(text.len());
         self.buffer.set_selection_utf8(offset..offset, false);
         self.follow_caret = true;
-        self.focus(window);
+        self.focus(window, cx);
         cx.notify();
     }
 
@@ -563,7 +600,7 @@ impl TextField {
         if let Some(range) = range {
             self.buffer.set_selection_utf8(range.clone(), false);
             self.follow_caret = true;
-            self.focus(window);
+            self.focus(window, cx);
             cx.notify();
         }
     }
@@ -643,8 +680,8 @@ impl TextField {
         self.set_text("", cx);
     }
 
-    pub fn focus(&self, window: &mut Window) {
-        self.focus_handle.focus(window);
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        self.focus_handle.focus(window, cx);
     }
 
     fn emit_change(&mut self, cx: &mut Context<Self>) {
@@ -698,7 +735,7 @@ impl TextField {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.focus_handle.focus(window);
+        self.focus_handle.focus(window, cx);
         if self.code_editor
             && let Some(layout) = &self.layout
             && let Some((vertical, _, _)) = layout
@@ -708,6 +745,14 @@ impl TextField {
         {
             self.code_scroll_drag = Some(vertical);
             self.drag_code_scrollbar(event.position, vertical, cx);
+            return;
+        }
+        if self.code_editor
+            && let Some(line) = self.code_gutter_line_at(event.position)
+            && self.code_markers.contains_key(&line)
+        {
+            self.dragging = false;
+            cx.emit(TextFieldEvent::GutterMarkerClicked(line));
             return;
         }
         let offset = self.byte_at_window_point(event.position);
@@ -750,6 +795,14 @@ impl TextField {
         }
         if event.pressed_button != Some(MouseButton::Left) {
             self.dragging = false;
+            return;
+        }
+        if self.code_editor
+            && let Some(line) = self.code_gutter_line_at(event.position)
+            && self.code_markers.contains_key(&line)
+        {
+            self.dragging = false;
+            cx.emit(TextFieldEvent::GutterMarkerClicked(line));
             return;
         }
         let offset = self.byte_at_window_point(event.position);
@@ -811,7 +864,7 @@ impl TextField {
 
     fn handle_scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1422,6 +1475,8 @@ impl Render for TextField {
                             let _ = line_number.paint(
                                 point(bounds.origin.x - px(12.0) - line_number.width, y),
                                 layout.line_height,
+                                TextAlign::Left,
+                                None,
                                 window,
                                 cx,
                             );
@@ -1454,6 +1509,8 @@ impl Render for TextField {
                                 let _ = annotation.paint(
                                     point(left + px(5.0), y),
                                     layout.line_height,
+                                    TextAlign::Left,
+                                    None,
                                     window,
                                     cx,
                                 );
@@ -1514,7 +1571,7 @@ impl Render for TextField {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
-            .on_scroll_wheel(cx.listener(Self::handle_scroll_wheel))
+            .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .on_action(cx.listener(|this, _: &TfBackspace, _, cx| {
                 if this.code_readonly {
                     return;

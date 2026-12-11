@@ -55,6 +55,7 @@ pub fn build_app_menus(locale: Locale) -> Vec<gpui::Menu> {
                 MenuItem::separator(),
                 MenuItem::action(t(locale, "Quit GitRust", "GitRust'tan Çık"), Quit),
             ],
+            disabled: false,
         },
         // 2. File Menu
         Menu {
@@ -84,6 +85,7 @@ pub fn build_app_menus(locale: Locale) -> Vec<gpui::Menu> {
                 MenuItem::separator(),
                 MenuItem::action(t(locale, "Settings…", "Ayarlar…"), OpenSettings),
             ],
+            disabled: false,
         },
         // 3. Edit Menu (with OS-native OsAction hooks)
         Menu {
@@ -102,6 +104,7 @@ pub fn build_app_menus(locale: Locale) -> Vec<gpui::Menu> {
                     OsAction::SelectAll,
                 ),
             ],
+            disabled: false,
         },
         // 4. View Menu
         Menu {
@@ -153,6 +156,7 @@ pub fn build_app_menus(locale: Locale) -> Vec<gpui::Menu> {
                     ZoomReset,
                 ),
             ],
+            disabled: false,
         },
         // 5. Git Menu
         Menu {
@@ -187,6 +191,7 @@ pub fn build_app_menus(locale: Locale) -> Vec<gpui::Menu> {
                     FocusLog,
                 ),
             ],
+            disabled: false,
         },
         // 6. Window Menu
         Menu {
@@ -210,6 +215,7 @@ pub fn build_app_menus(locale: Locale) -> Vec<gpui::Menu> {
                     SelectSidebarTab5,
                 ),
             ],
+            disabled: false,
         },
         // 7. Help Menu
         Menu {
@@ -229,6 +235,7 @@ pub fn build_app_menus(locale: Locale) -> Vec<gpui::Menu> {
                     OpenAboutDialog,
                 ),
             ],
+            disabled: false,
         },
     ]
 }

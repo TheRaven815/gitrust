@@ -6,9 +6,8 @@
 #[cfg(feature = "gui")]
 use gpui::{
     Bounds, ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, InteractiveElement,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement, PathBuilder, ScrollDelta,
-    ScrollWheelEvent, Styled, StyledText, canvas, div, fill, point, prelude::FluentBuilder, px,
-    size,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, PathBuilder, ScrollDelta, ScrollEvent,
+    Styled, StyledText, canvas, div, fill, point, prelude::FluentBuilder, px, size,
 };
 
 #[cfg(feature = "gui")]
@@ -1238,7 +1237,7 @@ impl CockpitWorkspace {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                 if ev.modifiers.shift {
                     let dx: f32 = match ev.delta {
                         ScrollDelta::Pixels(p) => {

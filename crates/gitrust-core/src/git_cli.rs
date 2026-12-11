@@ -538,12 +538,11 @@ impl GitCommand {
 
             let (stdout, stderr, stdin_err) = thread::scope(|scope| {
                 let stdin_handle = scope.spawn(move || -> std::io::Result<()> {
-                    if let Some(mut pipe) = stdin_pipe {
-                        if let Err(err) = pipe.write_all(payload)
-                            && err.kind() != std::io::ErrorKind::BrokenPipe
-                        {
-                            return Err(err);
-                        }
+                    if let Some(mut pipe) = stdin_pipe
+                        && let Err(err) = pipe.write_all(payload)
+                        && err.kind() != std::io::ErrorKind::BrokenPipe
+                    {
+                        return Err(err);
                     }
                     Ok(())
                 });

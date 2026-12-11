@@ -779,6 +779,18 @@ pub fn adjust_ui_scale(store: &PreferencesStore, delta: Option<f32>) -> AppPrefe
     })
 }
 
+/// Synchronizes GPUI's native OS window appearance (Windows DWM dark mode, macOS `NSAppearance`)
+/// with the selected [`ThemeMode`].
+#[cfg(feature = "gui")]
+pub fn apply_native_window_appearance(mode: ThemeMode, cx: &gpui::App) {
+    let appearance = match mode {
+        ThemeMode::System => None,
+        ThemeMode::Dark => Some(gpui::WindowAppearance::Dark),
+        ThemeMode::Light => Some(gpui::WindowAppearance::Light),
+    };
+    cx.set_window_appearance(appearance);
+}
+
 /// Persists a theme mode change and updates the lock-free global atomic immediately.
 pub fn update_theme_preference(store: &PreferencesStore, mode: ThemeMode) -> AppPreferences {
     set_theme_mode(mode);

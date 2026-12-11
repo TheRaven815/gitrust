@@ -43,9 +43,9 @@ impl AutoFetchInterval {
     pub const fn as_duration(self) -> Option<Duration> {
         match self {
             Self::Off => None,
-            Self::Every5Min => Some(Duration::from_secs(5 * 60)),
-            Self::Every15Min => Some(Duration::from_secs(15 * 60)),
-            Self::Every30Min => Some(Duration::from_secs(30 * 60)),
+            Self::Every5Min => Some(Duration::from_mins(5)),
+            Self::Every15Min => Some(Duration::from_mins(15)),
+            Self::Every30Min => Some(Duration::from_mins(30)),
         }
     }
 }

@@ -25,13 +25,18 @@ fn main() {
     if target_os == "windows" && target_env == "msvc" {
         let manifest_dir =
             PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_owned()));
-        let manifest_path = manifest_dir.join("app.manifest");
-
-        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
-        println!(
-            "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
-            manifest_path.display()
-        );
+        // Under the `gui` feature, `gpui 0.3.0` already embeds its Win32 manifest
+        // (`comctl32` v6, `PerMonitorV2`, `SegmentHeap`) via `gpui.lib`; only embed our
+        // standalone `app.manifest` for headless (`--no-default-features`) builds to avoid
+        // duplicate `RT_MANIFEST` (`CVT1100`) linker errors.
+        if env::var_os("CARGO_FEATURE_GUI").is_none() {
+            let manifest_path = manifest_dir.join("app.manifest");
+            println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+            println!(
+                "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
+                manifest_path.display()
+            );
+        }
 
         let ico_path = manifest_dir.join("assets").join("gitrust.ico");
         if ico_path.exists() {
@@ -119,7 +124,7 @@ fn write_res_entry(out: &mut Vec<u8>, res_type: u16, res_id: u16, mem_flags: u16
     out.extend_from_slice(&0u32.to_le_bytes()); // Version
     out.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
     out.extend_from_slice(data);
-    while out.len() % 4 != 0 {
+    while !out.len().is_multiple_of(4) {
         out.push(0);
     }
 }

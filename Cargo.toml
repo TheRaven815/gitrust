@@ -6,15 +6,16 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.99"
 license = "MIT"
 authors = ["GitRust Contributors"]
 
 [workspace.dependencies]
 gitrust-core = { path = "crates/gitrust-core" }
-gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui = { version = "0.3.0", default-features = false }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
 notify = "7.0"
 pulldown-cmark = { version = "0.12", default-features = false }
 rusqlite = { version = "0.32", features = ["bundled"] }

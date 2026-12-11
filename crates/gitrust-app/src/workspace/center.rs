@@ -8,8 +8,8 @@
 #[cfg(feature = "gui")]
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    ScrollWheelEvent, StatefulInteractiveElement, Styled, Window, div, point,
-    prelude::FluentBuilder, px,
+    ScrollEvent, StatefulInteractiveElement, Styled, Window, div, point, prelude::FluentBuilder,
+    px,
 };
 
 #[cfg(feature = "gui")]
@@ -226,22 +226,20 @@ impl CockpitWorkspace {
             .items_center()
             .gap(px(2.0))
             .overflow_x_scroll()
-            .on_scroll_wheel(
-                cx.listener(move |_this, ev: &ScrollWheelEvent, _window, cx| {
-                    let delta = ev.delta.pixel_delta(px(28.0));
-                    let dx: f32 = delta.x.into();
-                    let dy: f32 = delta.y.into();
-                    let step = if dx.abs() > 0.1 { dx } else { dy };
-                    if step.abs() > 0.1 {
-                        let cur = tab_scroll.offset();
-                        let max_x: f32 = tab_scroll.max_offset().width.into();
-                        let cur_x: f32 = cur.x.into();
-                        let next_x = (cur_x + step).clamp(-max_x.max(0.0), 0.0);
-                        tab_scroll.set_offset(point(px(next_x), cur.y));
-                        cx.notify();
-                    }
-                }),
-            );
+            .on_scroll(cx.listener(move |_this, ev: &ScrollEvent, _window, cx| {
+                let delta = ev.delta.pixel_delta(px(28.0));
+                let dx: f32 = delta.x.into();
+                let dy: f32 = delta.y.into();
+                let step = if dx.abs() > 0.1 { dx } else { dy };
+                if step.abs() > 0.1 {
+                    let cur = tab_scroll.offset();
+                    let max_x: f32 = tab_scroll.max_offset().x.into();
+                    let cur_x: f32 = cur.x.into();
+                    let next_x = (cur_x + step).clamp(-max_x.max(0.0), 0.0);
+                    tab_scroll.set_offset(point(px(next_x), cur.y));
+                    cx.notify();
+                }
+            }));
         let menu_tabs = all_tabs;
         for (idx, (tab, label)) in visible_tabs.into_iter().enumerate() {
             let active = self.center_tab == tab;

@@ -759,10 +759,10 @@ pub fn continue_in_progress_op(
 
     if kind == InProgressOpKind::SquashMerge {
         let remaining = list_conflicted_files(&dirs.worktree_root)?;
-        if !remaining.is_empty() {
-            if let Some(state) = detect_in_progress_op(&dirs.worktree_root)? {
-                return Ok(OpRecoveryOutcome::StillConflicted(state));
-            }
+        if !remaining.is_empty()
+            && let Some(state) = detect_in_progress_op(&dirs.worktree_root)?
+        {
+            return Ok(OpRecoveryOutcome::StillConflicted(state));
         }
         let squash_msg = dirs.git_dir.join("SQUASH_MSG");
         let msg = std::fs::read_to_string(&squash_msg)

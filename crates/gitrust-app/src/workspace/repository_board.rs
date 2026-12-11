@@ -2,12 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::PathBuf;
 
 use gitrust_core::{Locale, WorktreeId, active_locale};
 use gpui::{
-    AppContext, Context, ExternalPaths, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
-    px,
+    AppContext, Context, ExternalDragPayload, ExternalPaths, FileDragPaths, InteractiveElement,
+    IntoElement, MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled, Window,
+    div, prelude::FluentBuilder, px,
 };
 
 use super::CockpitWorkspace;
@@ -63,6 +64,7 @@ pub(crate) struct SidebarBoardCache {
 struct DraggedRepo {
     id: WorktreeId,
     name: String,
+    path: PathBuf,
 }
 
 struct RepoDragPreview(String);
@@ -473,7 +475,7 @@ impl CockpitWorkspace {
                     .on_mouse_down(MouseButton::Right, cx.listener(move |ws, event: &gpui::MouseDownEvent, _, cx| {
                         ws.open_context_menu(event.position.x.into(), event.position.y.into(), vec![
                             board_action(CommandId::BatchFetchGroup(id), "Fetch", false),
-                            board_action(CommandId::OpenRenameGroupDialog { group_id: id, current_name: ws.repo_groups.iter().find(|g| g.id == id).map(|g| g.name.clone()).unwrap_or_default() }, if tr { "Yeniden adlandır" } else { "Rename group" }, false),
+                            board_action(CommandId::OpenRenameGroupDialog { group_id: id, current_name: ws.repo_groups.iter().find(|g| g.id == id).map_or_default(|g| g.name.clone()) }, if tr { "Yeniden adlandır" } else { "Rename group" }, false),
                             board_action(CommandId::MoveGroupOrder { group_id: id, delta: -1 }, if tr { "Yukarı taşı" } else { "Move up" }, false),
                             board_action(CommandId::MoveGroupOrder { group_id: id, delta: 1 }, if tr { "Aşağı taşı" } else { "Move down" }, false),
                             board_action(CommandId::DeleteGroup(id), if tr { "Grubu sil" } else { "Delete group" }, true),
@@ -524,12 +526,24 @@ impl CockpitWorkspace {
                         el.bg(palette.select_soft.gpui())
                     })
                     .when_some(id, |el, id| {
+                        let drag_path = PathBuf::from(&repo.path);
                         el.on_drag(
                             DraggedRepo {
                                 id,
                                 name: repo.name.clone(),
+                                path: drag_path,
                             },
                             |dragged, _, _, cx| cx.new(|_| RepoDragPreview(dragged.name.clone())),
+                        )
+                        .external_drag_payload(
+                            |dragged: &DraggedRepo, _, _| {
+                                (!dragged.path.as_os_str().is_empty()).then(|| {
+                                    ExternalDragPayload::Files(FileDragPaths::new([(
+                                        dragged.path.clone(),
+                                        true,
+                                    )]))
+                                })
+                            },
                         )
                     })
                     .drag_over::<ExternalPaths>(move |style, _, _, _| {

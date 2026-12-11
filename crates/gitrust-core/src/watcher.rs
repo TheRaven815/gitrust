@@ -450,9 +450,9 @@ fn auto_fetch_loop<F>(
                         previous_failures.saturating_add(1).min(12)
                     };
                     let delay = if no_remotes {
-                        Duration::from_secs(60 * 60)
+                        Duration::from_hours(1)
                     } else if failures > 0 {
-                        (interval * 2_u32.pow(failures)).min(Duration::from_secs(60 * 60))
+                        (interval * 2_u32.pow(failures)).min(Duration::from_hours(1))
                     } else {
                         interval
                     };

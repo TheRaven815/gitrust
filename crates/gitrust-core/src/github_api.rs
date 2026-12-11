@@ -513,8 +513,7 @@ impl GitHubClient {
             ))
             .ok()
             .and_then(|v| v.as_array().cloned())
-            .map(|arr| arr.iter().filter_map(parse_pr_file).collect())
-            .unwrap_or_default();
+            .map_or_default(|arr| arr.iter().filter_map(parse_pr_file).collect());
 
         let reviews: Vec<PrReviewEntry> = self
             .get_json(&format!(
@@ -522,8 +521,7 @@ impl GitHubClient {
             ))
             .ok()
             .and_then(|v| v.as_array().cloned())
-            .map(|arr| arr.iter().filter_map(parse_pr_review).collect())
-            .unwrap_or_default();
+            .map_or_default(|arr| arr.iter().filter_map(parse_pr_review).collect());
 
         summary.review_state = aggregate_review_state(&reviews);
 
@@ -586,8 +584,7 @@ impl GitHubClient {
         let runs: Vec<CheckRunInfo> = val
             .get("check_runs")
             .and_then(serde_json::Value::as_array)
-            .map(|arr| arr.iter().filter_map(parse_check_run).collect())
-            .unwrap_or_default();
+            .map_or_default(|arr| arr.iter().filter_map(parse_check_run).collect());
 
         let actions_url = format!("{}/{owner}/{repo}/actions", self.web_base);
         Ok(aggregate_ci_status(trimmed, runs, actions_url))
@@ -1096,7 +1093,7 @@ fn parse_pr_summary(
     let labels = val
         .get("labels")
         .and_then(serde_json::Value::as_array)
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|l| {
                     Some(PrLabel {
@@ -1109,13 +1106,12 @@ fn parse_pr_summary(
                     })
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     let assignees = val
         .get("assignees")
         .and_then(serde_json::Value::as_array)
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|u| {
                     u.get("login")
@@ -1123,13 +1119,12 @@ fn parse_pr_summary(
                         .map(str::to_string)
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     let requested_reviewers = val
         .get("requested_reviewers")
         .and_then(serde_json::Value::as_array)
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|u| {
                     u.get("login")
@@ -1137,8 +1132,7 @@ fn parse_pr_summary(
                         .map(str::to_string)
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
 
     Some(PullRequestSummary {
         number,

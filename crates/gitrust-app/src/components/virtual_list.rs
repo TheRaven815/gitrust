@@ -130,7 +130,7 @@ impl VirtualListState {
         let state = self.scroll_handle.0.borrow();
         let bounds = state.base_handle.bounds();
         let viewport_h = f32::from(bounds.size.height);
-        let max_scroll = f32::from(state.base_handle.max_offset().height);
+        let max_scroll = f32::from(state.base_handle.max_offset().y);
         let scroll_top = (-f32::from(state.base_handle.offset().y)).max(0.0);
         drop(state);
 
@@ -151,7 +151,7 @@ impl VirtualListState {
     pub fn set_scroll_top(&self, scroll_top: f32) {
         let mut state = self.scroll_handle.0.borrow_mut();
         state.deferred_scroll_to_item = None;
-        let max_scroll = f32::from(state.base_handle.max_offset().height).max(0.0);
+        let max_scroll = f32::from(state.base_handle.max_offset().y).max(0.0);
         let clamped = scroll_top.clamp(0.0, max_scroll);
         let cur = state.base_handle.offset();
         state.base_handle.set_offset(point(cur.x, px(-clamped)));
@@ -163,7 +163,7 @@ impl VirtualListState {
     pub fn scroll_by_delta_y(&self, delta_y: f32) {
         let mut state = self.scroll_handle.0.borrow_mut();
         state.deferred_scroll_to_item = None;
-        let max_scroll = f32::from(state.base_handle.max_offset().height).max(0.0);
+        let max_scroll = f32::from(state.base_handle.max_offset().y).max(0.0);
         let cur = state.base_handle.offset();
         let next_y = (f32::from(cur.y) + delta_y).clamp(-max_scroll, 0.0);
         state.base_handle.set_offset(point(cur.x, px(next_y)));
@@ -183,7 +183,7 @@ where
     R: IntoElement,
 {
     uniform_list(id, item_count, render_range)
-        .track_scroll(state.scroll_handle.clone())
+        .track_scroll(&state.scroll_handle)
         .size_full()
 }
 

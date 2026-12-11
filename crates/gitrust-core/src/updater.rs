@@ -488,9 +488,7 @@ pub fn parse_github_release_manifest(
         ));
     }
     let version = SemVer::parse(&payload.tag_name)?;
-    let checksum_map = checksums_text
-        .map(parse_sha256_manifest)
-        .unwrap_or_default();
+    let checksum_map = checksums_text.map_or_default(parse_sha256_manifest);
 
     let assets = payload
         .assets

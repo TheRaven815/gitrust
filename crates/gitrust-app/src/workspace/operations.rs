@@ -323,7 +323,7 @@ impl CockpitWorkspace {
                         cx,
                     );
                     name_input.update(cx, |field, cx| {
-                        field.focus(window);
+                        field.focus(window, cx);
                         cx.notify();
                     });
                     self.overlay = Some(ActiveOverlay::ProjectEntryDialog {
@@ -386,7 +386,7 @@ impl CockpitWorkspace {
                     cx,
                 );
                 name_input.update(cx, |f, cx| {
-                    f.focus(window);
+                    f.focus(window, cx);
                     cx.notify();
                 });
                 self.overlay = Some(ActiveOverlay::GroupDialog {
@@ -400,7 +400,7 @@ impl CockpitWorkspace {
             } => {
                 let name_input = Self::new_modal_input("Group name...", current_name, false, cx);
                 name_input.update(cx, |f, cx| {
-                    f.focus(window);
+                    f.focus(window, cx);
                     cx.notify();
                 });
                 self.overlay = Some(ActiveOverlay::GroupDialog {
@@ -561,7 +561,7 @@ impl CockpitWorkspace {
                 let path_input =
                     Self::new_modal_input("Target folder path...", default_path, false, cx);
                 path_input.update(cx, |f, cx| {
-                    f.focus(window);
+                    f.focus(window, cx);
                     cx.notify();
                 });
                 let branch_input =
@@ -985,7 +985,7 @@ impl CockpitWorkspace {
                 let message_input =
                     Self::new_modal_input("Stash message (optional)...", "", false, cx);
                 message_input.update(cx, |f, cx| {
-                    f.focus(window);
+                    f.focus(window, cx);
                     cx.notify();
                 });
                 self.overlay = Some(ActiveOverlay::SaveStashDialog {
@@ -1094,7 +1094,7 @@ impl CockpitWorkspace {
                 let branch_input =
                     Self::new_modal_input("New branch name (e.g. recover/wip)...", "", false, cx);
                 branch_input.update(cx, |f, cx| {
-                    f.focus(window);
+                    f.focus(window, cx);
                     cx.notify();
                 });
                 self.overlay = Some(ActiveOverlay::StashBranchDialog {
@@ -1110,7 +1110,7 @@ impl CockpitWorkspace {
                     cx,
                 );
                 name_input.update(cx, |f, cx| {
-                    f.focus(window);
+                    f.focus(window, cx);
                     cx.notify();
                 });
                 self.overlay = Some(ActiveOverlay::ShelveFilesDialog {
@@ -1231,7 +1231,7 @@ impl CockpitWorkspace {
                     cx,
                 );
                 message_input.update(cx, |f, cx| {
-                    f.focus(window);
+                    f.focus(window, cx);
                     cx.notify();
                 });
                 self.overlay = Some(ActiveOverlay::ExtractCommitFileDialog {
@@ -1425,7 +1425,7 @@ impl CockpitWorkspace {
                 let name_input =
                     Self::new_modal_input("Remote name (e.g. upstream)...", "", false, cx);
                 name_input.update(cx, |f, cx| {
-                    f.focus(window);
+                    f.focus(window, cx);
                     cx.notify();
                 });
                 let fetch_url_input =
@@ -1450,7 +1450,7 @@ impl CockpitWorkspace {
             } => {
                 let name_input = Self::new_modal_input("Remote name...", name.clone(), false, cx);
                 name_input.update(cx, |f, cx| {
-                    f.focus(window);
+                    f.focus(window, cx);
                     cx.notify();
                 });
                 let fetch_url_input = Self::new_modal_input("Fetch URL...", fetch_url, false, cx);

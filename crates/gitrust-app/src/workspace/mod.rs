@@ -77,9 +77,9 @@ use crate::text_field::{TextField, TextFieldEvent};
 #[cfg(feature = "gui")]
 use crate::theme::{
     TypographyMetrics, UI_SCALE_STEP, active_palette, active_style_rev, adjust_ui_scale,
-    filter_monospace_fonts, high_contrast_enabled, resolve_available_code_font,
-    set_active_code_font, set_high_contrast, set_theme_mode, sync_gpui_appearance, theme_mode,
-    update_high_contrast_preference, update_theme_preference,
+    apply_native_window_appearance, filter_monospace_fonts, high_contrast_enabled,
+    resolve_available_code_font, set_active_code_font, set_high_contrast, set_theme_mode,
+    sync_gpui_appearance, theme_mode, update_high_contrast_preference, update_theme_preference,
 };
 #[cfg(feature = "gui")]
 use crate::workspace::model::{
@@ -268,6 +268,7 @@ impl CockpitWorkspace {
         let prefs = prefs_store.snapshot();
         set_theme_mode(prefs.theme);
         set_high_contrast(prefs.high_contrast);
+        apply_native_window_appearance(prefs.theme, cx);
         let _ = sync_gpui_appearance(window.appearance());
 
         let mut typography = TypographyMetrics::from_preferences(&prefs);
@@ -382,7 +383,17 @@ impl CockpitWorkspace {
                 cx,
             )
         });
-        let editor_goto_input = cx.new(|cx| TextField::new("Line #", false, cx));
+        let editor_goto_input = cx.new(|cx| {
+            TextField::new(
+                if active_locale() == Locale::Tr {
+                    "Satır #"
+                } else {
+                    "Line #"
+                },
+                false,
+                cx,
+            )
+        });
 
         let runtime = Arc::new(CoreRuntime::with_defaults());
         let watch_dirty = Arc::new(AtomicBool::new(false));
@@ -428,17 +439,23 @@ impl CockpitWorkspace {
                 cx.notify();
             }
         }));
-        subscriptions.push(cx.subscribe(&editor_buffer_input, |this, _, event, cx| {
-            if let TextFieldEvent::Changed(new_text) = event {
-                let dirty = this.editor.edit_mode
-                    && this.editor.file_path.is_some()
-                    && new_text != &this.editor.file_content;
-                this.editor.dirty = dirty;
-                this.schedule_editor_preview(cx);
-                this.refresh_editor_matches(cx);
-                cx.notify();
-            }
-        }));
+        subscriptions.push(
+            cx.subscribe(&editor_buffer_input, |this, _, event, cx| match event {
+                TextFieldEvent::Changed(new_text) => {
+                    let dirty = this.editor.edit_mode
+                        && this.editor.file_path.is_some()
+                        && new_text != &this.editor.file_content;
+                    this.editor.dirty = dirty;
+                    this.schedule_editor_preview(cx);
+                    this.refresh_editor_matches(cx);
+                    cx.notify();
+                }
+                TextFieldEvent::GutterMarkerClicked(line) => {
+                    this.preview_editor_hunk_for_line(*line, cx);
+                }
+                TextFieldEvent::Submitted(_) => {}
+            }),
+        );
         subscriptions.push(cx.subscribe(&project_search_input, |this, _, event, cx| {
             if let TextFieldEvent::Changed(query) = event {
                 this.search_project_tree(query, cx);
@@ -446,17 +463,34 @@ impl CockpitWorkspace {
         }));
         subscriptions.push(cx.subscribe(&repo_filter_input, |_, _, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe(&worktree_filter_input, |_, _, _, cx| cx.notify()));
-        subscriptions.push(cx.subscribe(&editor_find_input, |this, _, event, cx| {
-            if matches!(event, TextFieldEvent::Changed(_)) {
-                this.refresh_editor_matches(cx);
-                cx.notify();
-            }
-        }));
-        subscriptions.push(cx.subscribe(&editor_goto_input, |_, _, event, cx| {
-            if matches!(event, TextFieldEvent::Changed(_)) {
-                cx.notify();
-            }
-        }));
+        subscriptions.push(cx.subscribe_in(
+            &editor_find_input,
+            window,
+            |this, _, event, window, cx| match event {
+                TextFieldEvent::Changed(_) => {
+                    this.refresh_editor_matches(cx);
+                    cx.notify();
+                }
+                TextFieldEvent::Submitted(_) => {
+                    this.refresh_editor_matches(cx);
+                    this.find_editor_match(false, window, cx);
+                }
+                TextFieldEvent::GutterMarkerClicked(_) => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &editor_goto_input,
+            window,
+            |this, _, event, window, cx| match event {
+                TextFieldEvent::Changed(_) => {
+                    cx.notify();
+                }
+                TextFieldEvent::Submitted(_) => {
+                    this.go_editor_line(window, cx);
+                }
+                TextFieldEvent::GutterMarkerClicked(_) => {}
+            },
+        ));
 
         // Live structured history search listener.
         subscriptions.push(cx.subscribe(&history_search_input, |this, _, event, cx| {
@@ -501,6 +535,7 @@ impl CockpitWorkspace {
                 TextFieldEvent::Submitted(_) => {
                     this.confirm_active_quick_picker(window, cx);
                 }
+                TextFieldEvent::GutterMarkerClicked(_) => {}
             },
         ));
 
@@ -546,7 +581,7 @@ impl CockpitWorkspace {
         });
 
         let focus_handle = cx.focus_handle();
-        focus_handle.focus(window);
+        focus_handle.focus(window, cx);
 
         let initial_layout = WorkspaceLayoutState::from_preferences(&prefs);
         if let Some(first_repo) = repos.first() {
@@ -1107,6 +1142,7 @@ impl CockpitWorkspace {
 
     pub(crate) fn set_theme_pref(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
         let _ = update_theme_preference(&self.prefs_store, mode);
+        apply_native_window_appearance(mode, cx);
         cx.notify();
     }
 
@@ -1206,7 +1242,7 @@ impl CockpitWorkspace {
                 self.execute_command(CommandId::SelectCenterTab(next), window, cx);
             }
             FocusZone::CenterMainPane => {
-                self.focus_handle.focus(window);
+                self.focus_handle.focus(window, cx);
             }
             FocusZone::InspectorPanel => {
                 self.execute_command(CommandId::CopyCommitSha, window, cx);
@@ -1352,7 +1388,7 @@ impl CockpitWorkspace {
         self.quick_picker_input.update(cx, |field, cx| {
             field.set_placeholder(placeholder, cx);
             field.clear(cx);
-            field.focus(window);
+            field.focus(window, cx);
         });
         self.overlay = Some(ActiveOverlay::QuickPicker {
             kind,
@@ -1597,7 +1633,7 @@ impl CockpitWorkspace {
         if let Some(chosen) = filtered.get(selected_row) {
             let cmd = chosen.id.clone();
             self.execute_command(cmd, window, cx);
-            self.focus_handle.focus(window);
+            self.focus_handle.focus(window, cx);
         }
     }
 
@@ -1651,7 +1687,7 @@ impl CockpitWorkspace {
             }
             "escape" => {
                 self.overlay = None;
-                self.focus_handle.focus(window);
+                self.focus_handle.focus(window, cx);
                 cx.notify();
                 cx.stop_propagation();
             }
@@ -1810,7 +1846,7 @@ impl CockpitWorkspace {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, window, cx| {
                                         this.execute_command(cmd.clone(), window, cx);
-                                        this.focus_handle.focus(window);
+                                        this.focus_handle.focus(window, cx);
                                     }),
                                 )
                                 .child(
@@ -1902,7 +1938,7 @@ impl CockpitWorkspace {
                             MouseButton::Left,
                             cx.listener(|this, _, window, cx| {
                                 this.overlay = None;
-                                this.focus_handle.focus(window);
+                                this.focus_handle.focus(window, cx);
                                 cx.notify();
                             }),
                         )
@@ -3126,7 +3162,7 @@ impl Render for CockpitWorkspace {
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 if this.overlay.take().is_some() {
-                    this.focus_handle.focus(window);
+                    this.focus_handle.focus(window, cx);
                     cx.notify();
                 } else if this.focus_order.ring_visible {
                     this.focus_order.clear_ring();

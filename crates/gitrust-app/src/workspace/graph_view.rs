@@ -5,8 +5,8 @@
 #[cfg(feature = "gui")]
 use gpui::{
     Bounds, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    PathBuilder, ScrollWheelEvent, StatefulInteractiveElement, Styled, Window, canvas, div, fill,
-    point, prelude::FluentBuilder, px, size,
+    PathBuilder, ScrollEvent, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point,
+    prelude::FluentBuilder, px, size,
 };
 
 #[cfg(feature = "gui")]
@@ -698,7 +698,7 @@ impl CockpitWorkspace {
                 move |bounds: Bounds<gpui::Pixels>, (), window, _cx| {
                     let state = scroll_handle_for_paint.0.borrow();
                     let viewport_h = f32::from(state.base_handle.bounds().size.height);
-                    let max_scroll = f32::from(state.base_handle.max_offset().height);
+                    let max_scroll = f32::from(state.base_handle.max_offset().y);
                     let scroll_top = (-f32::from(state.base_handle.offset().y)).max(0.0);
                     drop(state);
 
@@ -779,7 +779,7 @@ impl CockpitWorkspace {
                         cx.notify();
                     }),
                 )
-                .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                     let delta = ev.delta.pixel_delta(px(26.0));
                     let dy = f32::from(delta.y);
                     if dy.abs() > 0.1 {
