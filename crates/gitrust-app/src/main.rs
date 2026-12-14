@@ -16,7 +16,32 @@ use gitrust_core::{
     PreferencesStore, RegistryHandle, active_locale, probe_git_executable, resolve_git_executable,
 };
 
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info.location().map_or_else(
+            || "unknown location".to_owned(),
+            |loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()),
+        );
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let report =
+            format!("[GitRust panic] at {location}\n{payload}\n\nBacktrace:\n{backtrace}\n");
+        let log_dir = default_app_data_dir();
+        let _ = std::fs::create_dir_all(&log_dir);
+        let _ = std::fs::write(log_dir.join("panic.log"), report);
+        default_hook(info);
+    }));
+}
+
 fn main() -> ExitCode {
+    install_panic_hook();
+
     #[cfg(feature = "gui")]
     {
         match launch_gui() {

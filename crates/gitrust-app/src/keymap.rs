@@ -333,7 +333,9 @@ pub fn format_keystroke_for_platform(keystroke: &str) -> String {
 
 #[cfg(feature = "gui")]
 pub mod gpui_actions {
-    use gpui::{App, KeyBinding, actions};
+    use std::rc::Rc;
+
+    use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate, actions};
 
     actions!(
         gitrust,
@@ -380,40 +382,113 @@ pub mod gpui_actions {
         ]
     );
 
+    /// Loads a GPUI 0.3+ keybinding using the host OS (resolving `secondary-` to `cmd-` on macOS
+    /// and `ctrl-` on Windows/Linux) and the active platform keyboard mapper.
+    pub(crate) fn load_keybinding<A: Action>(
+        keystrokes: &str,
+        action: A,
+        context: Option<&str>,
+        cx: &App,
+    ) -> Option<KeyBinding> {
+        let context_predicate = match context {
+            Some(ctx) => match KeyBindingContextPredicate::parse(ctx) {
+                Ok(predicate) => Some(Rc::new(predicate)),
+                Err(err) => {
+                    eprintln!("[GitRust] Invalid keybinding context `{ctx}`: {err}");
+                    return None;
+                }
+            },
+            None => None,
+        };
+        match KeyBinding::load(
+            keystrokes,
+            Box::new(action),
+            context_predicate,
+            false,
+            None,
+            cx,
+        ) {
+            Ok(binding) => Some(binding),
+            Err(err) => {
+                eprintln!("[GitRust] Invalid keybinding `{keystrokes}`: {err}");
+                None
+            }
+        }
+    }
+
+    /// Keystroke and context pairs registered by [`register_keybindings`].
+    #[cfg(test)]
+    pub(crate) const REGISTERED_GLOBAL_KEYSTROKES: &[(&str, Option<&str>)] = &[
+        ("secondary-shift-p", None),
+        ("secondary-o", None),
+        ("secondary-t", None),
+        ("secondary-k", None),
+        ("secondary-shift-k", None),
+        ("secondary-l", None),
+        ("secondary-b", None),
+        ("secondary-\\", None),
+        ("secondary-1", None),
+        ("secondary-2", None),
+        ("secondary-3", None),
+        ("secondary-4", None),
+        ("secondary-5", None),
+        ("secondary-enter", None),
+        ("secondary-shift-enter", None),
+        ("f2", Some("CockpitWorkspace")),
+        ("left", Some("CockpitWorkspace")),
+        ("right", Some("CockpitWorkspace")),
+        ("secondary-=", None),
+        ("secondary-+", None),
+        ("secondary--", None),
+        ("secondary-0", None),
+        ("escape", None),
+        ("tab", Some("CockpitWorkspace")),
+        ("shift-tab", Some("CockpitWorkspace")),
+        ("enter", Some("CockpitWorkspace")),
+        ("alt-shift-h", None),
+        ("secondary-,", None),
+        ("secondary-/", None),
+        ("secondary-q", None),
+    ];
+
     /// Registers all `GitRust` keyboard shortcuts into the GPUI application keymap.
     pub fn register_keybindings(cx: &mut App) {
-        cx.bind_keys([
-            KeyBinding::new("secondary-shift-p", OpenCommandPalette, None),
-            KeyBinding::new("secondary-o", OpenRepoPicker, None),
-            KeyBinding::new("secondary-t", OpenBranchPicker, None),
-            KeyBinding::new("secondary-k", FocusChanges, None),
-            KeyBinding::new("secondary-shift-k", OpenPushDialog, None),
-            KeyBinding::new("secondary-l", FocusLog, None),
-            KeyBinding::new("secondary-b", ToggleDetachedBranches, None),
-            KeyBinding::new("secondary-\\", ToggleSidebar, None),
-            KeyBinding::new("secondary-1", SelectSidebarTab1, None),
-            KeyBinding::new("secondary-2", SelectSidebarTab2, None),
-            KeyBinding::new("secondary-3", SelectSidebarTab3, None),
-            KeyBinding::new("secondary-4", SelectSidebarTab4, None),
-            KeyBinding::new("secondary-5", SelectSidebarTab5, None),
-            KeyBinding::new("secondary-enter", CommitStaged, None),
-            KeyBinding::new("secondary-shift-enter", CommitAndPush, None),
-            KeyBinding::new("f2", RenameSelected, Some("CockpitWorkspace")),
-            KeyBinding::new("left", NavigatePrev, Some("CockpitWorkspace")),
-            KeyBinding::new("right", NavigateNext, Some("CockpitWorkspace")),
-            KeyBinding::new("secondary-=", ZoomIn, None),
-            KeyBinding::new("secondary-+", ZoomIn, None),
-            KeyBinding::new("secondary--", ZoomOut, None),
-            KeyBinding::new("secondary-0", ZoomReset, None),
-            KeyBinding::new("escape", DismissOverlay, None),
-            KeyBinding::new("tab", FocusNextZone, Some("CockpitWorkspace")),
-            KeyBinding::new("shift-tab", FocusPrevZone, Some("CockpitWorkspace")),
-            KeyBinding::new("enter", ActivateFocusedZone, Some("CockpitWorkspace")),
-            KeyBinding::new("alt-shift-h", ToggleHighContrast, None),
-            KeyBinding::new("secondary-,", OpenSettings, None),
-            KeyBinding::new("secondary-/", OpenShortcutsDialog, None),
-            KeyBinding::new("secondary-q", Quit, None),
-        ]);
+        let bindings: Vec<KeyBinding> = [
+            load_keybinding("secondary-shift-p", OpenCommandPalette, None, cx),
+            load_keybinding("secondary-o", OpenRepoPicker, None, cx),
+            load_keybinding("secondary-t", OpenBranchPicker, None, cx),
+            load_keybinding("secondary-k", FocusChanges, None, cx),
+            load_keybinding("secondary-shift-k", OpenPushDialog, None, cx),
+            load_keybinding("secondary-l", FocusLog, None, cx),
+            load_keybinding("secondary-b", ToggleDetachedBranches, None, cx),
+            load_keybinding("secondary-\\", ToggleSidebar, None, cx),
+            load_keybinding("secondary-1", SelectSidebarTab1, None, cx),
+            load_keybinding("secondary-2", SelectSidebarTab2, None, cx),
+            load_keybinding("secondary-3", SelectSidebarTab3, None, cx),
+            load_keybinding("secondary-4", SelectSidebarTab4, None, cx),
+            load_keybinding("secondary-5", SelectSidebarTab5, None, cx),
+            load_keybinding("secondary-enter", CommitStaged, None, cx),
+            load_keybinding("secondary-shift-enter", CommitAndPush, None, cx),
+            load_keybinding("f2", RenameSelected, Some("CockpitWorkspace"), cx),
+            load_keybinding("left", NavigatePrev, Some("CockpitWorkspace"), cx),
+            load_keybinding("right", NavigateNext, Some("CockpitWorkspace"), cx),
+            load_keybinding("secondary-=", ZoomIn, None, cx),
+            load_keybinding("secondary-+", ZoomIn, None, cx),
+            load_keybinding("secondary--", ZoomOut, None, cx),
+            load_keybinding("secondary-0", ZoomReset, None, cx),
+            load_keybinding("escape", DismissOverlay, None, cx),
+            load_keybinding("tab", FocusNextZone, Some("CockpitWorkspace"), cx),
+            load_keybinding("shift-tab", FocusPrevZone, Some("CockpitWorkspace"), cx),
+            load_keybinding("enter", ActivateFocusedZone, Some("CockpitWorkspace"), cx),
+            load_keybinding("alt-shift-h", ToggleHighContrast, None, cx),
+            load_keybinding("secondary-,", OpenSettings, None, cx),
+            load_keybinding("secondary-/", OpenShortcutsDialog, None, cx),
+            load_keybinding("secondary-q", Quit, None, cx),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        cx.bind_keys(bindings);
         crate::text_field::register_text_field_keybindings(cx);
     }
 }
@@ -477,6 +552,58 @@ mod tests {
             assert!(!spec.category(Locale::En).is_empty());
             assert!(!spec.category(Locale::Tr).is_empty());
             assert!(!spec.display_badge().is_empty());
+        }
+    }
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn all_registered_and_catalog_keystrokes_parse_on_every_os() {
+        use gpui::{KeyBindingContextPredicate, Keystroke, OperatingSystem};
+
+        let all_oses = [
+            OperatingSystem::Windows,
+            OperatingSystem::Mac,
+            OperatingSystem::Linux,
+        ];
+
+        for (keystroke, context) in gpui_actions::REGISTERED_GLOBAL_KEYSTROKES {
+            if let Some(ctx) = context {
+                KeyBindingContextPredicate::parse(ctx)
+                    .unwrap_or_else(|e| panic!("invalid keybinding context `{ctx}`: {e}"));
+            }
+            for os in all_oses {
+                let parsed = Keystroke::parse_with_os(keystroke, os).unwrap_or_else(|e| {
+                    panic!("invalid registered keystroke `{keystroke}` on {os:?}: {e}")
+                });
+                if keystroke.starts_with("secondary-") {
+                    if os == OperatingSystem::Mac {
+                        assert!(
+                            parsed.modifiers.platform && !parsed.modifiers.control,
+                            "expected `secondary-` to map to platform on macOS for `{keystroke}`"
+                        );
+                    } else {
+                        assert!(
+                            parsed.modifiers.control && !parsed.modifiers.platform,
+                            "expected `secondary-` to map to control on {os:?} for `{keystroke}`"
+                        );
+                    }
+                }
+            }
+        }
+
+        for spec in COCKPIT_SHORTCUTS {
+            if let Some(ctx) = spec.context {
+                KeyBindingContextPredicate::parse(ctx)
+                    .unwrap_or_else(|e| panic!("invalid catalog context `{ctx}`: {e}"));
+            }
+            for os in all_oses {
+                Keystroke::parse_with_os(spec.keystroke, os).unwrap_or_else(|e| {
+                    panic!(
+                        "invalid catalog keystroke `{}` ({}) on {os:?}: {e}",
+                        spec.keystroke, spec.id
+                    )
+                });
+            }
         }
     }
 }

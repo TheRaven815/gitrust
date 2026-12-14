@@ -16,7 +16,7 @@ use std::ops::Range;
 #[cfg(feature = "gui")]
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementInputHandler, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyBinding, MouseButton,
+    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
     ScrollDelta, ScrollEvent, SharedString, Styled, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, WrappedLine, actions, canvas, div, fill, point, prelude::FluentBuilder,
@@ -79,6 +79,8 @@ actions!(
 #[cfg(feature = "gui")]
 #[allow(clippy::too_many_lines)]
 pub fn register_text_field_keybindings(cx: &mut App) {
+    use crate::keymap::gpui_actions::load_keybinding as load;
+
     const CTX: Option<&str> = Some("TextField");
     const MULTI: Option<&str> = Some("MultilineTextField");
 
@@ -140,55 +142,71 @@ pub fn register_text_field_keybindings(cx: &mut App) {
     };
 
     let mut bindings = Vec::new();
-    bindings.extend([
-        KeyBinding::new("tab", CodeIndent, Some("CodeEditor")),
-        KeyBinding::new("shift-tab", CodeOutdent, Some("CodeEditor")),
-        KeyBinding::new("shift-f3", CodeToggleBookmark, Some("CodeEditor")),
-        KeyBinding::new("f3", CodeNextBookmark, Some("CodeEditor")),
-    ]);
+    bindings.extend(
+        [
+            load("tab", CodeIndent, Some("CodeEditor"), cx),
+            load("shift-tab", CodeOutdent, Some("CodeEditor"), cx),
+            load("shift-f3", CodeToggleBookmark, Some("CodeEditor"), cx),
+            load("f3", CodeNextBookmark, Some("CodeEditor"), cx),
+        ]
+        .into_iter()
+        .flatten(),
+    );
     for ctx in [CTX, MULTI] {
-        bindings.extend([
-            KeyBinding::new("backspace", TfBackspace, ctx),
-            KeyBinding::new(backspace_word, TfBackspaceWord, ctx),
-            KeyBinding::new("delete", TfDeleteForward, ctx),
-            KeyBinding::new(delete_word, TfDeleteWord, ctx),
-            KeyBinding::new("left", TfLeft, ctx),
-            KeyBinding::new("right", TfRight, ctx),
-            KeyBinding::new("shift-left", TfSelectLeft, ctx),
-            KeyBinding::new("shift-right", TfSelectRight, ctx),
-            KeyBinding::new(word_left, TfWordLeft, ctx),
-            KeyBinding::new(word_right, TfWordRight, ctx),
-            KeyBinding::new(select_word_left, TfSelectWordLeft, ctx),
-            KeyBinding::new(select_word_right, TfSelectWordRight, ctx),
-            KeyBinding::new(home, TfHome, ctx),
-            KeyBinding::new(end, TfEnd, ctx),
-            KeyBinding::new(select_home, TfSelectHome, ctx),
-            KeyBinding::new(select_end, TfSelectEnd, ctx),
-            KeyBinding::new("enter", TfSubmitOrNewline, ctx),
-            KeyBinding::new(select_all, TfSelectAll, ctx),
-            KeyBinding::new(cut, TfCut, ctx),
-            KeyBinding::new(copy, TfCopy, ctx),
-            KeyBinding::new(paste, TfPaste, ctx),
-            KeyBinding::new(undo, TfUndo, ctx),
-            KeyBinding::new(redo, TfRedo, ctx),
-        ]);
+        bindings.extend(
+            [
+                load("backspace", TfBackspace, ctx, cx),
+                load(backspace_word, TfBackspaceWord, ctx, cx),
+                load("delete", TfDeleteForward, ctx, cx),
+                load(delete_word, TfDeleteWord, ctx, cx),
+                load("left", TfLeft, ctx, cx),
+                load("right", TfRight, ctx, cx),
+                load("shift-left", TfSelectLeft, ctx, cx),
+                load("shift-right", TfSelectRight, ctx, cx),
+                load(word_left, TfWordLeft, ctx, cx),
+                load(word_right, TfWordRight, ctx, cx),
+                load(select_word_left, TfSelectWordLeft, ctx, cx),
+                load(select_word_right, TfSelectWordRight, ctx, cx),
+                load(home, TfHome, ctx, cx),
+                load(end, TfEnd, ctx, cx),
+                load(select_home, TfSelectHome, ctx, cx),
+                load(select_end, TfSelectEnd, ctx, cx),
+                load("enter", TfSubmitOrNewline, ctx, cx),
+                load(select_all, TfSelectAll, ctx, cx),
+                load(cut, TfCut, ctx, cx),
+                load(copy, TfCopy, ctx, cx),
+                load(paste, TfPaste, ctx, cx),
+                load(undo, TfUndo, ctx, cx),
+                load(redo, TfRedo, ctx, cx),
+            ]
+            .into_iter()
+            .flatten(),
+        );
         if cfg!(target_os = "macos") {
-            bindings.extend([
-                KeyBinding::new("home", TfHome, ctx),
-                KeyBinding::new("end", TfEnd, ctx),
-                KeyBinding::new("shift-home", TfSelectHome, ctx),
-                KeyBinding::new("shift-end", TfSelectEnd, ctx),
-            ]);
-        } else {
-            bindings.push(KeyBinding::new("ctrl-y", TfRedo, ctx));
+            bindings.extend(
+                [
+                    load("home", TfHome, ctx, cx),
+                    load("end", TfEnd, ctx, cx),
+                    load("shift-home", TfSelectHome, ctx, cx),
+                    load("shift-end", TfSelectEnd, ctx, cx),
+                ]
+                .into_iter()
+                .flatten(),
+            );
+        } else if let Some(binding) = load("ctrl-y", TfRedo, ctx, cx) {
+            bindings.push(binding);
         }
     }
-    bindings.extend([
-        KeyBinding::new("up", TfUp, MULTI),
-        KeyBinding::new("down", TfDown, MULTI),
-        KeyBinding::new("shift-up", TfSelectUp, MULTI),
-        KeyBinding::new("shift-down", TfSelectDown, MULTI),
-    ]);
+    bindings.extend(
+        [
+            load("up", TfUp, MULTI, cx),
+            load("down", TfDown, MULTI, cx),
+            load("shift-up", TfSelectUp, MULTI, cx),
+            load("shift-down", TfSelectDown, MULTI, cx),
+        ]
+        .into_iter()
+        .flatten(),
+    );
     cx.bind_keys(bindings);
 }
 
@@ -1798,5 +1816,81 @@ impl Render for TextField {
                     .when(code_editor, Styled::h_full)
                     .when(!code_editor, |el| el.h(canvas_height)),
             )
+    }
+}
+
+#[cfg(all(test, feature = "gui"))]
+mod tests {
+    use gpui::{KeyBindingContextPredicate, Keystroke, OperatingSystem};
+
+    #[test]
+    fn all_text_field_keystrokes_and_contexts_parse_cleanly() {
+        for ctx in ["TextField", "MultilineTextField", "CodeEditor"] {
+            KeyBindingContextPredicate::parse(ctx)
+                .unwrap_or_else(|e| panic!("invalid text field context `{ctx}`: {e}"));
+        }
+
+        let keystrokes = [
+            "tab",
+            "shift-tab",
+            "shift-f3",
+            "f3",
+            "backspace",
+            "delete",
+            "left",
+            "right",
+            "shift-left",
+            "shift-right",
+            "enter",
+            "up",
+            "down",
+            "shift-up",
+            "shift-down",
+            "home",
+            "end",
+            "shift-home",
+            "shift-end",
+            "cmd-a",
+            "cmd-x",
+            "cmd-c",
+            "cmd-v",
+            "cmd-left",
+            "cmd-right",
+            "cmd-shift-left",
+            "cmd-shift-right",
+            "alt-left",
+            "alt-right",
+            "alt-shift-left",
+            "alt-shift-right",
+            "alt-backspace",
+            "alt-delete",
+            "cmd-z",
+            "cmd-shift-z",
+            "ctrl-a",
+            "ctrl-x",
+            "ctrl-c",
+            "ctrl-v",
+            "ctrl-left",
+            "ctrl-right",
+            "ctrl-shift-left",
+            "ctrl-shift-right",
+            "ctrl-backspace",
+            "ctrl-delete",
+            "ctrl-z",
+            "ctrl-shift-z",
+            "ctrl-y",
+        ];
+
+        for os in [
+            OperatingSystem::Windows,
+            OperatingSystem::Mac,
+            OperatingSystem::Linux,
+        ] {
+            for ks in keystrokes {
+                Keystroke::parse_with_os(ks, os).unwrap_or_else(|e| {
+                    panic!("invalid text field keystroke `{ks}` on {os:?}: {e}")
+                });
+            }
+        }
     }
 }
