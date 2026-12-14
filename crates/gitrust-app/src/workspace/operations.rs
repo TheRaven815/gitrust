@@ -2308,6 +2308,7 @@ impl CockpitWorkspace {
         let seq = self.editor.viewer_seq;
         let rel_owned = rel_path.to_string();
         let repo_for_bg = repo_path.clone();
+        let dark = active_palette().resolved.is_dark();
 
         cx.spawn(async move |this, cx| {
             let loaded = cx
@@ -2316,7 +2317,36 @@ impl CockpitWorkspace {
                     let content = read_project_file(&repo_for_bg, &rel_owned, 2 * 1024 * 1024)?;
                     let gutter =
                         load_file_gutter_diff(&repo_for_bg, &rel_owned).unwrap_or_default();
-                    Ok::<_, gitrust_core::CoreError>((rel_owned, content, gutter))
+                    let crlf = content
+                        .as_bytes()
+                        .windows(2)
+                        .filter(|pair| *pair == b"\r\n")
+                        .count()
+                        > content.bytes().filter(|&byte| byte == b'\n').count() / 2;
+                    let normalized = content.replace("\r\n", "\n");
+                    let highlight = gitrust_core::highlight_document(
+                        &rel_owned,
+                        &normalized,
+                        dark,
+                        gitrust_core::SyntaxHighlightConfig::default(),
+                    );
+                    let markdown_doc = gitrust_core::markdown::is_markdown_path(&rel_owned)
+                        .then(|| {
+                            gitrust_core::markdown::load_document(
+                                &repo_for_bg,
+                                &rel_owned,
+                                &normalized,
+                                dark,
+                            )
+                        });
+                    Ok::<_, gitrust_core::CoreError>((
+                        rel_owned,
+                        crlf,
+                        normalized,
+                        gutter,
+                        highlight.lines,
+                        markdown_doc,
+                    ))
                 })
                 .await;
 
@@ -2327,9 +2357,10 @@ impl CockpitWorkspace {
                     return;
                 }
                 match loaded {
-                    Ok((path, content, gutter)) => {
-                        let is_md = gitrust_core::markdown::is_markdown_path(&path);
+                    Ok((path, crlf, content, gutter, highlight_lines, markdown_doc)) => {
+                        let is_md = markdown_doc.is_some();
                         if let Some(old) = ws.editor.file_path.take()
+                            && ws.editor.tabs.contains(&old)
                             && ws.editor.buffer_input.read(cx).text() == ws.editor.file_content
                         {
                             ws.editor
@@ -2351,13 +2382,7 @@ impl CockpitWorkspace {
                         }
                         let tab_buffer = ws.editor.tab_buffers.remove(&path);
                         ws.editor.file_path = Some(path);
-                        ws.editor.crlf = content
-                            .as_bytes()
-                            .windows(2)
-                            .filter(|pair| *pair == b"\r\n")
-                            .count()
-                            > content.bytes().filter(|&byte| byte == b'\n').count() / 2;
-                        let content = content.replace("\r\n", "\n");
+                        ws.editor.crlf = crlf;
                         ws.editor.file_content.clone_from(&content);
                         ws.editor.dirty = false;
                         ws.editor.markdown_mode = if is_md {
@@ -2365,8 +2390,14 @@ impl CockpitWorkspace {
                         } else {
                             MarkdownMode::Source
                         };
-                        ws.editor.markdown = std::sync::Arc::default();
-                        ws.editor.markdown_list.reset(0);
+                        if let Some(doc) = markdown_doc {
+                            let len = doc.blocks.len();
+                            ws.editor.markdown = std::sync::Arc::new(doc);
+                            ws.editor.markdown_list.reset(len);
+                        } else {
+                            ws.editor.markdown = std::sync::Arc::default();
+                            ws.editor.markdown_list.reset(0);
+                        }
                         ws.editor.markdown_scroll_index = 0;
                         ws.editor.edit_mode = true;
                         ws.editor.inline_blame = false;
@@ -2376,15 +2407,26 @@ impl CockpitWorkspace {
                             if let Some(tab) = tab_buffer.filter(|tab| tab.text() == f.text()) {
                                 f.restore_code_tab_buffer(tab, cx);
                             }
+                            f.set_code_highlight(highlight_lines, cx);
+                            f.set_code_markers(&gutter, cx);
                         });
-                        ws.editor
-                            .buffer_input
-                            .update(cx, |f, cx| f.set_code_markers(&gutter, cx));
                         ws.editor.gutter_diff = gutter;
                         ws.center_tab = CenterTab::FileViewer;
                         cx.notify();
                     }
-                    Err(err) => ws.push_error_notice(err.to_string(), cx),
+                    Err(err) => {
+                        if ws
+                            .editor
+                            .file_path
+                            .as_ref()
+                            .is_some_and(|p| !ws.editor.tabs.contains(p))
+                        {
+                            ws.editor.file_path = None;
+                            ws.editor.dirty = false;
+                        }
+                        ws.push_error_notice(err.to_string(), cx);
+                        cx.notify();
+                    }
                 }
             });
         })

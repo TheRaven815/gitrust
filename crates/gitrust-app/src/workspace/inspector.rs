@@ -122,22 +122,37 @@ impl CockpitWorkspace {
                 .collect();
             let count = sel_shas.len();
             let is_tr = active_locale() == gitrust_core::Locale::Tr;
-            let mut m_files = div().flex().flex_col().gap(px(2.0)).w_full();
+            let mut m_files = div()
+                .id("inspector-multi-files-scroll")
+                .flex_1()
+                .min_h_0()
+                .p(px(6.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .overflow_y_scroll();
             let (adds, dels, file_cnt) =
                 if let Some(ref summary) = self.history.multi_commit_summary {
                     for (i, f) in summary.files.iter().enumerate() {
                         let fp = f.path.clone();
+                        let icon = icon_for_path(&f.path);
+                        let icon_color = ColorToken::rgb(icon.hex_for_theme(is_dark)).gpui();
+                        let (parent_dir, file_name) = match f.path.rsplit_once('/') {
+                            Some((dir, name)) => (Some(dir.to_string()), name.to_string()),
+                            None => (None, f.path.clone()),
+                        };
                         m_files = m_files.child(
                             div()
                                 .id(("multi-insp-file", i))
-                                .px(px(5.0))
-                                .py(px(2.5))
+                                .w_full()
+                                .min_w_0()
+                                .px(px(6.0))
+                                .py(px(4.0))
                                 .rounded(px(4.0))
                                 .hover(|s| s.bg(palette.hover.gpui()))
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(5.0))
+                                .flex_col()
+                                .gap(px(1.0))
                                 .cursor_pointer()
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -147,20 +162,68 @@ impl CockpitWorkspace {
                                 )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_family(crate::theme::active_code_font())
-                                        .text_color(palette.text.gpui())
-                                        .truncate()
-                                        .child(f.path.clone()),
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(render_ui_icon(
+                                                    UiIcon::for_file_path(&f.path),
+                                                    13.0,
+                                                    icon_color,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .text_xs()
+                                                        .text_color(palette.text.gpui())
+                                                        .truncate()
+                                                        .child(file_name),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .flex_shrink_0()
+                                                .text_size(px(10.5))
+                                                .font_family(crate::theme::active_code_font())
+                                                .when(f.additions > 0, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_color(palette.success.gpui())
+                                                            .child(format!("+{}", f.additions)),
+                                                    )
+                                                })
+                                                .when(f.deletions > 0, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_color(palette.danger.gpui())
+                                                            .child(format!("-{}", f.deletions)),
+                                                    )
+                                                }),
+                                        ),
                                 )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(px(10.5))
-                                        .font_family(crate::theme::active_code_font())
-                                        .text_color(palette.subtle.gpui())
-                                        .child(format!("+{} -{}", f.additions, f.deletions)),
-                                ),
+                                .when_some(parent_dir, |el, dir| {
+                                    el.child(
+                                        div()
+                                            .pl(px(19.0))
+                                            .text_size(px(10.0))
+                                            .text_color(palette.subtle.gpui())
+                                            .truncate()
+                                            .child(dir),
+                                    )
+                                }),
                         );
                     }
                     (
@@ -179,99 +242,151 @@ impl CockpitWorkspace {
             let rv_shas = sel_shas;
 
             div()
-                .id("inspector-multi-scroll")
                 .flex_1()
                 .min_h_0()
-                .p(px(8.0))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
-                .overflow_y_scroll()
+                .overflow_hidden()
                 .child(
                     div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .text_color(palette.primary.gpui())
-                        .child(if is_tr {
-                            format!("{count} Commit Seçili (Birleşik Net Diff)")
-                        } else {
-                            format!("{count} Commits Selected (Combined Net Diff)")
-                        }),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .font_family(crate::theme::active_code_font())
-                        .text_color(palette.muted.gpui())
-                        .child(format!("{file_cnt} files · +{adds} -{dels}")),
-                )
-                .child(
-                    div()
+                        .flex_shrink_0()
+                        .p(px(10.0))
+                        .border_b_1()
+                        .border_color(palette.border.gpui())
                         .flex()
-                        .flex_wrap()
-                        .gap(px(4.0))
-                        .child(Self::action_chip(
-                            "multi-act-cp",
-                            if is_tr {
-                                "Toplu Cherry-Pick"
-                            } else {
-                                "Batch Cherry-Pick"
-                            },
-                            true,
-                            false,
-                            cx.listener(move |this, _, window, cx| {
-                                this.execute_command(
-                                    crate::components::overlays::CommandId::OpenCherryPickDialog(
-                                        cp_shas.clone(),
-                                    ),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        ))
-                        .child(Self::action_chip(
-                            "multi-act-rev",
-                            if is_tr {
-                                "Toplu Revert"
-                            } else {
-                                "Batch Revert"
-                            },
-                            false,
-                            true,
-                            cx.listener(move |this, _, window, cx| {
-                                this.execute_command(
-                                    crate::components::overlays::CommandId::OpenRevertDialog(
-                                        rv_shas.clone(),
-                                    ),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        ))
-                        .when(count == 2, |el| {
-                            let left = sel_shas_for_cmp[1].clone();
-                            let right = sel_shas_for_cmp[0].clone();
-                            el.child(Self::action_chip(
-                                "multi-act-cmp2",
-                                if is_tr {
-                                    "2 Commit'i Karşılaştır"
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.text.gpui())
+                                .child(if is_tr {
+                                    format!("{count} Commit Seçili")
                                 } else {
-                                    "Compare 2 Commits"
-                                },
-                                false,
-                                false,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.execute_command(
-                                        CommandId::OpenCompareTab {
-                                            left: left.clone(),
-                                            right: right.clone(),
-                                        },
-                                        window,
-                                        cx,
-                                    );
+                                    format!("{count} Commits Selected")
                                 }),
-                            ))
-                        }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(5.0))
+                                .child(Self::action_chip(
+                                    "multi-act-cp",
+                                    if is_tr {
+                                        "Toplu Cherry-Pick"
+                                    } else {
+                                        "Batch Cherry-Pick"
+                                    },
+                                    true,
+                                    false,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.execute_command(
+                                            crate::components::overlays::CommandId::OpenCherryPickDialog(
+                                                cp_shas.clone(),
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                                .child(Self::action_chip(
+                                    "multi-act-rev",
+                                    if is_tr {
+                                        "Toplu Revert"
+                                    } else {
+                                        "Batch Revert"
+                                    },
+                                    false,
+                                    true,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.execute_command(
+                                            crate::components::overlays::CommandId::OpenRevertDialog(
+                                                rv_shas.clone(),
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                                .when(count == 2, |el| {
+                                    let left = sel_shas_for_cmp[1].clone();
+                                    let right = sel_shas_for_cmp[0].clone();
+                                    el.child(Self::action_chip(
+                                        "multi-act-cmp2",
+                                        if is_tr {
+                                            "Karşılaştır"
+                                        } else {
+                                            "Compare"
+                                        },
+                                        false,
+                                        false,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.execute_command(
+                                                CommandId::OpenCompareTab {
+                                                    left: left.clone(),
+                                                    right: right.clone(),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .bg(palette.sidebar_bg.gpui())
+                        .border_b_1()
+                        .border_color(palette.border.gpui())
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(11.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(palette.muted.gpui())
+                                        .child(strings.inspector_changed_files),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(5.0))
+                                        .rounded(px(999.0))
+                                        .bg(palette.card.gpui())
+                                        .text_size(px(10.0))
+                                        .text_color(palette.muted.gpui())
+                                        .child(format!("{file_cnt}")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .font_family(crate::theme::active_code_font())
+                                .text_size(px(10.5))
+                                .child(
+                                    div()
+                                        .text_color(palette.success.gpui())
+                                        .child(format!("+{adds}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(palette.danger.gpui())
+                                        .child(format!("-{dels}")),
+                                ),
+                        ),
                 )
                 .child(m_files)
         } else if let Some(commit) = selected_commit {
@@ -280,8 +395,8 @@ impl CockpitWorkspace {
             let sha_full = commit.sha.clone();
             let short_sha = commit.short_sha.clone();
 
-            let mut refs_row = div().flex().flex_wrap().gap(px(3.0));
-            for (kind, ref_name) in &commit.refs {
+            let mut refs_row = div().flex().flex_wrap().gap(px(4.0));
+            for (kind, ref_name) in commit.refs.iter().take(6) {
                 let (bg, fg) = match kind {
                     RefKind::Head => (palette.select_soft.gpui(), palette.primary.gpui()),
                     RefKind::Local => (palette.card.gpui(), palette.text.gpui()),
@@ -291,15 +406,25 @@ impl CockpitWorkspace {
                 refs_row = refs_row.child(
                     div()
                         .px(px(5.0))
-                        .py(px(0.5))
-                        .rounded(px(3.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
                         .bg(bg)
                         .border_1()
                         .border_color(palette.border.gpui())
-                        .text_size(px(10.5))
+                        .text_size(px(10.0))
                         .font_family(crate::theme::active_code_font())
                         .text_color(fg)
                         .child(ref_name.clone()),
+                );
+            }
+            if commit.refs.len() > 6 {
+                refs_row = refs_row.child(
+                    div()
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .text_size(px(10.0))
+                        .text_color(palette.subtle.gpui())
+                        .child(format!("+{}", commit.refs.len() - 6)),
                 );
             }
 
@@ -318,6 +443,8 @@ impl CockpitWorkspace {
                 })
                 .unwrap_or(&commit.changed_files);
             let displayed_files_count = displayed_files.len();
+            let total_adds: u32 = displayed_files.iter().map(|f| f.additions).sum();
+            let total_dels: u32 = displayed_files.iter().map(|f| f.deletions).sum();
             let is_tr = active_locale() == gitrust_core::Locale::Tr;
 
             let mut files_col = div().flex().flex_col().gap(px(2.0)).w_full();
@@ -353,8 +480,8 @@ impl CockpitWorkspace {
                         .w_full()
                         .min_w_0()
                         .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded(px(4.0))
+                        .py(px(4.5))
+                        .rounded(px(5.0))
                         .bg(if is_active_file {
                             palette.select_soft.gpui()
                         } else {
@@ -563,27 +690,15 @@ impl CockpitWorkspace {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(5.0))
+                                        .gap(px(6.0))
                                         .min_w_0()
                                         .flex_1()
                                         .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .w(px(20.0))
-                                                .h(px(15.0))
-                                                .flex_shrink_0()
-                                                .rounded(px(3.0))
-                                                .bg(palette.card.gpui())
-                                                .border_1()
-                                                .border_color(palette.border.gpui())
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(px(10.0))
-                                                .font_family(crate::theme::active_code_font())
-                                                .text_color(icon_color)
-                                                .child(icon.badge),
-                                        )
+                                        .child(render_ui_icon(
+                                            UiIcon::for_file_path(&file.path),
+                                            13.5,
+                                            icon_color,
+                                        ))
                                         .child(
                                             div()
                                                 .min_w_0()
@@ -605,21 +720,25 @@ impl CockpitWorkspace {
                                         .items_center()
                                         .gap(px(4.0))
                                         .flex_shrink_0()
-                                        .text_size(px(11.0))
+                                        .text_size(px(10.5))
                                         .font_family(crate::theme::active_code_font())
+                                        .when(file.additions > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_color(palette.success.gpui())
+                                                    .child(format!("+{}", file.additions)),
+                                            )
+                                        })
+                                        .when(file.deletions > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_color(palette.danger.gpui())
+                                                    .child(format!("-{}", file.deletions)),
+                                            )
+                                        })
                                         .child(
                                             div()
-                                                .text_color(palette.success.gpui())
-                                                .child(format!("+{}", file.additions)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(palette.danger.gpui())
-                                                .child(format!("-{}", file.deletions)),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(14.0))
+                                                .w(px(13.0))
                                                 .flex()
                                                 .justify_center()
                                                 .text_color(status_color)
@@ -633,7 +752,7 @@ impl CockpitWorkspace {
                                 div()
                                     .w_full()
                                     .min_w_0()
-                                    .pl(px(25.0))
+                                    .pl(px(19.5))
                                     .flex()
                                     .items_center()
                                     .child(
@@ -641,7 +760,7 @@ impl CockpitWorkspace {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px(10.5))
+                                            .text_size(px(10.0))
                                             .text_color(palette.subtle.gpui())
                                             .child(dir),
                                     ),
@@ -653,7 +772,12 @@ impl CockpitWorkspace {
             let parents_text = if commit.parents.is_empty() {
                 "root".to_string()
             } else {
-                commit.parents.join("  ")
+                commit
+                    .parents
+                    .iter()
+                    .map(|p| p.chars().take(7).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             };
 
             let sha_actions = commit.sha.clone();
@@ -690,6 +814,8 @@ impl CockpitWorkspace {
             }
             let has_containing =
                 !commit.containing_branches.is_empty() || !commit.containing_tags.is_empty();
+            let has_tech_details = !commit.parents.is_empty() || has_containing;
+            let details_expanded = self.history.inspector_details_expanded;
             let trimmed_body = commit.body.trim();
             let has_body = !trimmed_body.is_empty();
             let body_expanded =
@@ -698,10 +824,10 @@ impl CockpitWorkspace {
                 InspectorDock::Right => {
                     ((self.layout.inspector_width - 36.0) / 6.8).clamp(24.0, 72.0) as usize
                 }
-                InspectorDock::Bottom | InspectorDock::Hidden => 88,
+                InspectorDock::Bottom | InspectorDock::Hidden => 64,
             };
             let (body_preview, body_is_long) =
-                truncate_commit_body_preview(trimmed_body, 4, approx_chars_per_line);
+                truncate_commit_body_preview(trimmed_body, 2, approx_chars_per_line);
             let body_sha_for_toggle = commit.sha.clone();
             let has_merge_parents = commit.parent_diffs.len() > 1;
             let mut parent_tabs_row = div().flex().flex_wrap().gap(px(4.0));
@@ -786,110 +912,25 @@ impl CockpitWorkspace {
                 }
             }
 
-            div()
-                .id("inspector-scroll-body")
-                .flex_1()
-                .min_h_0()
+            let summary_section = div()
+                .id("inspector-summary-section")
+                .flex_shrink_0()
                 .p(px(10.0))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .overflow_y_scroll()
-                // Commit subject
+                // Commit subject — clear primary visual anchor
                 .child(
                     div()
-                        .flex_shrink_0()
-                        .text_xs()
+                        .text_sm()
+                        .line_height(px(18.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(palette.text.gpui())
                         .child(commit.summary.clone()),
                 )
-                // Commit message body (collapsed to ~4 lines by default with Show More / Show Less)
-                .when(has_body, |el| {
-                    let displayed_body = if body_expanded || !body_is_long {
-                        trimmed_body.to_string()
-                    } else {
-                        body_preview.clone()
-                    };
-                    let toggle_sha = body_sha_for_toggle.clone();
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .w_full()
-                            .p(px(8.0))
-                            .rounded(px(6.0))
-                            .bg(palette.card.gpui())
-                            .border_1()
-                            .border_color(palette.border.gpui())
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_size(px(11.0))
-                                    .line_height(px(16.0))
-                                    .font_family(crate::theme::active_code_font())
-                                    .text_color(palette.muted.gpui())
-                                    .child(displayed_body),
-                            )
-                            .when(body_is_long, |box_el| {
-                                box_el.child(
-                                    div()
-                                        .pt(px(4.0))
-                                        .border_t_1()
-                                        .border_color(palette.border.gpui())
-                                        .flex()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .id("inspector-body-toggle")
-                                                .px(px(6.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .hover(|s| s.bg(palette.hover.gpui()))
-                                                .text_size(px(11.0))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(palette.primary.gpui())
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        if this
-                                                            .history
-                                                            .expanded_commit_body_sha
-                                                            .as_deref()
-                                                            == Some(toggle_sha.as_str())
-                                                        {
-                                                            this.history.expanded_commit_body_sha =
-                                                                None;
-                                                        } else {
-                                                            this.history.expanded_commit_body_sha =
-                                                                Some(toggle_sha.clone());
-                                                        }
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(if body_expanded {
-                                                    if is_tr {
-                                                        "Daha az göster ▴"
-                                                    } else {
-                                                        "Show less ▴"
-                                                    }
-                                                } else if is_tr {
-                                                    "Daha fazla göster ▾"
-                                                } else {
-                                                    "Show more ▾"
-                                                }),
-                                        ),
-                                )
-                            }),
-                    )
-                })
-                // Author · relative time + copyable SHA on one compact row
+                // Author · time + copyable short SHA
                 .child(
                     div()
-                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -898,7 +939,7 @@ impl CockpitWorkspace {
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(5.0))
+                                .gap(px(6.0))
                                 .min_w_0()
                                 .flex_1()
                                 .child(
@@ -951,7 +992,7 @@ impl CockpitWorkspace {
                                 .border_color(palette.border.gpui())
                                 .hover(|s| s.bg(palette.hover.gpui()))
                                 .font_family(crate::theme::active_code_font())
-                                .text_size(px(11.0))
+                                .text_size(px(10.5))
                                 .text_color(palette.primary.gpui())
                                 .cursor_pointer()
                                 .on_mouse_down(
@@ -960,7 +1001,10 @@ impl CockpitWorkspace {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             sha_full.clone(),
                                         ));
-                                        let msg = format!("{}: {}", strings.inspector_copy_sha, short_sha);
+                                        let msg = format!(
+                                            "{}: {}",
+                                            strings.inspector_copy_sha, short_sha
+                                        );
                                         this.status_bar.update(cx, |bar, cx| {
                                             bar.push_notice(NoticeLevel::Success, msg, cx);
                                         });
@@ -971,70 +1015,76 @@ impl CockpitWorkspace {
                                 .gap(px(4.0))
                                 .flex_shrink_0()
                                 .child(commit.short_sha.clone())
-                                .child(render_ui_icon(UiIcon::Copy, 11.0, palette.primary.gpui())),
+                                .child(render_ui_icon(UiIcon::Copy, 10.5, palette.primary.gpui())),
                         ),
                 )
-                // Parents & Refs
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .text_size(px(11.0))
-                                .child(
+                // Direct branch/tag badges only when present
+                .when(!commit.refs.is_empty(), |el| el.child(refs_row))
+                // Optional commit message body (2-line compact preview with toggle)
+                .when(has_body, |el| {
+                    let displayed_body = if body_expanded || !body_is_long {
+                        trimmed_body.to_string()
+                    } else {
+                        body_preview.clone()
+                    };
+                    let toggle_sha = body_sha_for_toggle.clone();
+                    el.child(
+                        div()
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(5.0))
+                            .bg(palette.sidebar_bg.gpui())
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .text_size(px(11.0))
+                                    .line_height(px(15.5))
+                                    .text_color(palette.muted.gpui())
+                                    .child(displayed_body),
+                            )
+                            .when(body_is_long, |box_el| {
+                                box_el.child(
                                     div()
-                                        .text_color(palette.subtle.gpui())
-                                        .child(format!("{}:", strings.inspector_parents)),
+                                        .id("inspector-body-toggle")
+                                        .text_size(px(10.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(palette.primary.gpui())
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if this
+                                                    .history
+                                                    .expanded_commit_body_sha
+                                                    .as_deref()
+                                                    == Some(toggle_sha.as_str())
+                                                {
+                                                    this.history.expanded_commit_body_sha = None;
+                                                } else {
+                                                    this.history.expanded_commit_body_sha =
+                                                        Some(toggle_sha.clone());
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(if body_expanded {
+                                            if is_tr { "Daha az ▴" } else { "Show less ▴" }
+                                        } else if is_tr {
+                                            "Devamını oku ▾"
+                                        } else {
+                                            "Read more ▾"
+                                        }),
                                 )
-                                .child(
-                                    div()
-                                        .font_family(crate::theme::active_code_font())
-                                        .text_color(palette.muted.gpui())
-                                        .child(parents_text),
-                                ),
-                        )
-                        .when(!commit.refs.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(palette.subtle.gpui())
-                                            .child(format!("{}:", strings.inspector_refs)),
-                                    )
-                                    .child(refs_row),
-                            )
-                        })
-                        .when(has_containing, |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_start()
-                                    .gap(px(5.0))
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(10.5))
-                                            .text_color(palette.subtle.gpui())
-                                            .child(if is_tr { "İçeren:" } else { "In:" }),
-                                    )
-                                    .child(containing_row),
-                            )
-                        }),
-                )
-                // Clean single-row action bar (primary actions + structured Actions dropdown)
+                            }),
+                    )
+                })
+                // Compact primary action bar
                 .child(
                     div()
-                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .gap(px(5.0))
@@ -1062,7 +1112,11 @@ impl CockpitWorkspace {
                                 .justify_center()
                                 .text_size(px(11.0))
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(palette.text.gpui())
+                                .text_color(if self.center_tab == CenterTab::CommitDiff {
+                                    palette.primary.gpui()
+                                } else {
+                                    palette.text.gpui()
+                                })
                                 .cursor_pointer()
                                 .on_mouse_down(
                                     MouseButton::Left,
@@ -1082,7 +1136,7 @@ impl CockpitWorkspace {
                                 div()
                                     .id("insp-act-github")
                                     .h(px(24.0))
-                                    .px(px(8.0))
+                                    .px(px(7.0))
                                     .rounded(px(5.0))
                                     .bg(palette.card.gpui())
                                     .border_1()
@@ -1150,7 +1204,11 @@ impl CockpitWorkspace {
                                                     "Push Up to Here...".to_string()
                                                 },
                                                 shortcut: None,
-                                                danger: false, enabled: true, subtitle: None, checked: None, },
+                                                danger: false,
+                                                enabled: true,
+                                                subtitle: None,
+                                                checked: None,
+                                            },
                                             ContextMenuItem::Action {
                                                 id: CommandId::OpenCherryPickDialog(vec![
                                                     sha.clone(),
@@ -1161,7 +1219,11 @@ impl CockpitWorkspace {
                                                     "Cherry-pick Commit...".to_string()
                                                 },
                                                 shortcut: None,
-                                                danger: false, enabled: true, subtitle: None, checked: None, },
+                                                danger: false,
+                                                enabled: true,
+                                                subtitle: None,
+                                                checked: None,
+                                            },
                                             ContextMenuItem::Action {
                                                 id: CommandId::OpenRevertDialog(vec![sha.clone()]),
                                                 label: if is_tr {
@@ -1170,7 +1232,11 @@ impl CockpitWorkspace {
                                                     "Revert Commit...".to_string()
                                                 },
                                                 shortcut: None,
-                                                danger: false, enabled: true, subtitle: None, checked: None, },
+                                                danger: false,
+                                                enabled: true,
+                                                subtitle: None,
+                                                checked: None,
+                                            },
                                             ContextMenuItem::Separator,
                                             ContextMenuItem::Header(if is_tr {
                                                 "GEÇMİŞİ DÜZENLE".to_string()
@@ -1187,7 +1253,11 @@ impl CockpitWorkspace {
                                                     "Interactive Rebase (Rebase -i)...".to_string()
                                                 },
                                                 shortcut: None,
-                                                danger: false, enabled: true, subtitle: None, checked: None, },
+                                                danger: false,
+                                                enabled: true,
+                                                subtitle: None,
+                                                checked: None,
+                                            },
                                             ContextMenuItem::Action {
                                                 id: CommandId::OpenResetDialog(sha),
                                                 label: if is_tr {
@@ -1196,7 +1266,11 @@ impl CockpitWorkspace {
                                                     "Reset Branch to Here...".to_string()
                                                 },
                                                 shortcut: None,
-                                                danger: true, enabled: true, subtitle: None, checked: None, },
+                                                danger: true,
+                                                enabled: true,
+                                                subtitle: None,
+                                                checked: None,
+                                            },
                                         ];
                                         let x: f32 = ev.position.x.into();
                                         let y: f32 = ev.position.y.into();
@@ -1211,41 +1285,238 @@ impl CockpitWorkspace {
                                 )),
                         ),
                 )
-                // Changed files header + list
+                // Progressive disclosure for technical metadata (parents & containing branches/tags)
+                .when(has_tech_details, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .id("inspector-tech-details-toggle")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .text_size(px(10.5))
+                                    .text_color(palette.subtle.gpui())
+                                    .hover(|s| s.text_color(palette.text.gpui()))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.history.inspector_details_expanded =
+                                                !this.history.inspector_details_expanded;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(render_ui_icon(
+                                        if details_expanded {
+                                            UiIcon::ChevronDown
+                                        } else {
+                                            UiIcon::ChevronRight
+                                        },
+                                        10.0,
+                                        palette.subtle.gpui(),
+                                    ))
+                                    .child(if is_tr {
+                                        "Teknik detaylar (ebeveynler ve dallar)"
+                                    } else {
+                                        "Technical details (parents & branches)"
+                                    }),
+                            )
+                            .when(details_expanded, |d| {
+                                d.child(
+                                    div()
+                                        .pl(px(14.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .text_size(px(10.5))
+                                                .child(
+                                                    div()
+                                                        .text_color(palette.subtle.gpui())
+                                                        .child(format!(
+                                                            "{}:",
+                                                            strings.inspector_parents
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .font_family(
+                                                            crate::theme::active_code_font(),
+                                                        )
+                                                        .text_color(palette.muted.gpui())
+                                                        .child(parents_text),
+                                                ),
+                                        )
+                                        .when(has_containing, |c| {
+                                            c.child(
+                                                div()
+                                                    .flex()
+                                                    .items_start()
+                                                    .gap(px(5.0))
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(px(10.5))
+                                                            .text_color(palette.subtle.gpui())
+                                                            .child(if is_tr {
+                                                                "İçeren:"
+                                                            } else {
+                                                                "In:"
+                                                            }),
+                                                    )
+                                                    .child(containing_row),
+                                            )
+                                        }),
+                                )
+                            }),
+                    )
+                });
+
+            let files_section = div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
                 .child(
                     div()
                         .flex_shrink_0()
-                        .pt(px(6.0))
-                        .border_t_1()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .bg(palette.sidebar_bg.gpui())
+                        .border_b_1()
                         .border_color(palette.border.gpui())
                         .flex()
-                        .flex_col()
-                        .gap(px(5.0))
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .text_size(px(11.0))
+                                .gap(px(5.0))
                                 .child(
                                     div()
+                                        .text_size(px(11.0))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(palette.muted.gpui())
                                         .child(strings.inspector_changed_files),
                                 )
                                 .child(
                                     div()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
+                                        .px(px(5.0))
                                         .rounded(px(999.0))
                                         .bg(palette.card.gpui())
+                                        .text_size(px(10.0))
                                         .text_color(palette.muted.gpui())
                                         .child(format!("{displayed_files_count}")),
                                 ),
                         )
-                        .when(has_merge_parents, |el| el.child(parent_tabs_row))
-                        .child(files_col),
+                        .when(total_adds > 0 || total_dels > 0, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .font_family(crate::theme::active_code_font())
+                                    .text_size(px(10.5))
+                                    .when(total_adds > 0, |e| {
+                                        e.child(
+                                            div()
+                                                .text_color(palette.success.gpui())
+                                                .child(format!("+{total_adds}")),
+                                        )
+                                    })
+                                    .when(total_dels > 0, |e| {
+                                        e.child(
+                                            div()
+                                                .text_color(palette.danger.gpui())
+                                                .child(format!("-{total_dels}")),
+                                        )
+                                    }),
+                            )
+                        }),
                 )
+                .when(has_merge_parents, |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .border_b_1()
+                            .border_color(palette.border.gpui())
+                            .child(parent_tabs_row),
+                    )
+                })
+                .child(
+                    div()
+                        .id("inspector-files-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .p(px(6.0))
+                        .overflow_y_scroll()
+                        .child(if displayed_files_count == 0 {
+                            div()
+                                .p(px(10.0))
+                                .text_xs()
+                                .text_color(palette.subtle.gpui())
+                                .child(if is_tr {
+                                    "Bu commit'te değişen dosya yok."
+                                } else {
+                                    "No changed files in this commit."
+                                })
+                                .into_any_element()
+                        } else {
+                            files_col.into_any_element()
+                        }),
+                );
+
+            if dock == InspectorDock::Bottom {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("inspector-bottom-summary")
+                            .w(px(320.0))
+                            .flex_shrink_0()
+                            .h_full()
+                            .border_r_1()
+                            .border_color(palette.border.gpui())
+                            .overflow_y_scroll()
+                            .child(summary_section),
+                    )
+                    .child(files_section)
+            } else {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("inspector-right-summary-scroll")
+                            .flex_shrink_0()
+                            .max_h(px(280.0))
+                            .border_b_1()
+                            .border_color(palette.border.gpui())
+                            .overflow_y_scroll()
+                            .child(summary_section),
+                    )
+                    .child(files_section)
+            }
         } else {
             let empty_msg = if active_locale() == gitrust_core::Locale::Tr {
                 "İncelemek için geçmişten bir commit seçin."
@@ -1253,7 +1524,6 @@ impl CockpitWorkspace {
                 "Select a commit from history to inspect its details."
             };
             div()
-                .id("inspector-empty-body")
                 .flex_1()
                 .p(px(14.0))
                 .flex()

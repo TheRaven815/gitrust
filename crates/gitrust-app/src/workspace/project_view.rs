@@ -424,15 +424,20 @@ impl CockpitWorkspace {
         self.editor.tabs.remove(index);
         self.editor.tab_buffers.remove(path);
         if active {
-            self.editor.file_path = None;
-            self.editor.viewer_seq = self.editor.viewer_seq.wrapping_add(1);
             if let Some(next) = self
                 .editor
                 .tabs
                 .get(index.min(self.editor.tabs.len().saturating_sub(1)))
                 .cloned()
             {
+                // Keep the editor surface mounted while `next` loads asynchronously so closing
+                // a tab never blanks the screen for a frame before swapping in `next`.
                 self.open_project_file_in_viewer_unchecked(&next, cx);
+            } else {
+                self.editor.file_path = None;
+                self.editor.dirty = false;
+                self.editor.viewer_seq = self.editor.viewer_seq.wrapping_add(1);
+                self.editor.preview_task = None;
             }
         }
         cx.notify();

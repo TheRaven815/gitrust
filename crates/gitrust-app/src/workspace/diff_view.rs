@@ -31,7 +31,7 @@ use crate::theme::{ColorToken, active_palette};
 #[cfg(feature = "gui")]
 use crate::workspace::CockpitWorkspace;
 #[cfg(feature = "gui")]
-use crate::workspace::model::CenterTab;
+use crate::workspace::model::{CenterTab, FileChangeStatus, InspectorDock, SidebarTab};
 
 #[cfg(feature = "gui")]
 impl CockpitWorkspace {
@@ -52,20 +52,7 @@ impl CockpitWorkspace {
         };
 
         let Some(diff) = diff_opt else {
-            let empty_msg = if locale == Locale::Tr {
-                "Diff görüntülemek için soldan bir dosya seçin."
-            } else {
-                "Select a changed file to inspect its diff."
-            };
-            return div()
-                .flex_1()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_xs()
-                .text_color(palette.subtle.gpui())
-                .child(empty_msg);
+            return self.render_diff_empty_state(is_commit_diff, cx);
         };
 
         let icon = icon_for_path(&diff.path);
@@ -1272,6 +1259,504 @@ impl CockpitWorkspace {
                     .when_some(bridge_strip, ParentElement::child)
                     .child(ruler),
             )
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_diff_empty_state(
+        &self,
+        is_commit_diff: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let palette = active_palette();
+        let is_tr = active_locale() == Locale::Tr;
+        let is_dark = palette.resolved.is_dark();
+
+        let mut card = div()
+            .w(px(460.0))
+            .max_w_full()
+            .p(px(18.0))
+            .rounded(px(8.0))
+            .bg(palette.card.gpui())
+            .border_1()
+            .border_color(palette.border.gpui())
+            .flex()
+            .flex_col()
+            .gap(px(10.0));
+
+        if is_commit_diff {
+            if let Some(commit) = self.selected_commit().cloned() {
+                let active_parent_idx = self
+                    .history
+                    .selected_commit_parent_idx
+                    .filter(|&i| i < commit.parent_diffs.len());
+                let files = active_parent_idx
+                    .and_then(|i| commit.parent_diffs.get(i).map(|(_, f)| f.as_slice()))
+                    .unwrap_or(&commit.changed_files);
+
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.text.gpui())
+                                .truncate()
+                                .child(commit.summary.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(1.5))
+                                .rounded(px(4.0))
+                                .bg(palette.sidebar_bg.gpui())
+                                .border_1()
+                                .border_color(palette.border.gpui())
+                                .font_family(crate::theme::active_code_font())
+                                .text_size(px(10.5))
+                                .text_color(palette.primary.gpui())
+                                .child(commit.short_sha.clone()),
+                        ),
+                );
+
+                if files.is_empty() {
+                    card = card
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.muted.gpui())
+                                .child(if is_tr {
+                                    "Bu commit'te değişen dosya bulunmuyor."
+                                } else {
+                                    "This commit has no changed files to display."
+                                }),
+                        )
+                        .child(
+                            div().flex().gap(px(6.0)).child(
+                                div()
+                                    .id("diff-empty-open-log")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .bg(palette.select_soft.gpui())
+                                    .border_1()
+                                    .border_color(palette.active_border.gpui())
+                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(palette.primary.gpui())
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.select_center_tab(CenterTab::Log, cx);
+                                        }),
+                                    )
+                                    .child(if is_tr {
+                                        "Geçmişe Dön"
+                                    } else {
+                                        "Back to History"
+                                    }),
+                            ),
+                        );
+                } else {
+                    card = card.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted.gpui())
+                            .child(if is_tr {
+                                "Değişiklikleri incelemek için aşağıdan veya sağdaki Commit Detayı panelinden bir dosya seçin."
+                            } else {
+                                "Select a file below or from the Commit Details panel on the right to inspect its diff."
+                            }),
+                    );
+
+                    let mut quick_files = div().flex().flex_col().gap(px(3.0)).w_full();
+                    for (idx, file) in files.iter().take(8).enumerate() {
+                        let icon = icon_for_path(&file.path);
+                        let icon_color = ColorToken::rgb(icon.hex_for_theme(is_dark)).gpui();
+                        let status_color = match file.status {
+                            FileChangeStatus::Added => palette.success.gpui(),
+                            FileChangeStatus::Deleted | FileChangeStatus::Conflicted => {
+                                palette.danger.gpui()
+                            }
+                            FileChangeStatus::Untracked => palette.warning.gpui(),
+                            FileChangeStatus::Modified
+                            | FileChangeStatus::Renamed
+                            | FileChangeStatus::Copied
+                            | FileChangeStatus::TypeChanged => palette.remote.gpui(),
+                        };
+                        quick_files = quick_files.child(
+                            div()
+                                .id(("commit-diff-empty-file", idx))
+                                .w_full()
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(5.0))
+                                .bg(palette.panel.gpui())
+                                .border_1()
+                                .border_color(palette.border.gpui())
+                                .hover(|s| s.bg(palette.hover.gpui()))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.open_commit_file_diff(idx, false, cx);
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .min_w_0()
+                                        .flex_1()
+                                        .child(render_ui_icon(
+                                            UiIcon::for_file_path(&file.path),
+                                            13.0,
+                                            icon_color,
+                                        ))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_xs()
+                                                .font_family(crate::theme::active_code_font())
+                                                .text_color(palette.text.gpui())
+                                                .child(file.path.clone()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .flex_shrink_0()
+                                        .text_size(px(10.5))
+                                        .font_family(crate::theme::active_code_font())
+                                        .when(file.additions > 0, |e| {
+                                            e.child(
+                                                div()
+                                                    .text_color(palette.success.gpui())
+                                                    .child(format!("+{}", file.additions)),
+                                            )
+                                        })
+                                        .when(file.deletions > 0, |e| {
+                                            e.child(
+                                                div()
+                                                    .text_color(palette.danger.gpui())
+                                                    .child(format!("-{}", file.deletions)),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(status_color)
+                                                .child(file.status.badge()),
+                                        ),
+                                ),
+                        );
+                    }
+                    card = card.child(quick_files);
+
+                    if files.len() > 8 {
+                        let extra = files.len() - 8;
+                        card = card.child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(palette.subtle.gpui())
+                                .child(if is_tr {
+                                    format!("+{extra} dosya daha sağdaki Commit Detayı panelinde")
+                                } else {
+                                    format!("+{extra} more files in the Commit Details panel")
+                                }),
+                        );
+                    }
+
+                    if self.layout.inspector_dock == InspectorDock::Hidden {
+                        card = card.child(
+                            div().flex().gap(px(6.0)).child(
+                                div()
+                                    .id("diff-empty-show-inspector")
+                                    .px(px(10.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .bg(palette.select_soft.gpui())
+                                    .border_1()
+                                    .border_color(palette.active_border.gpui())
+                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(palette.primary.gpui())
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.layout.inspector_dock = InspectorDock::Right;
+                                            this.persist_layout_preferences();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if is_tr {
+                                        "Commit Detayı Panelini Göster"
+                                    } else {
+                                        "Show Commit Details Panel"
+                                    }),
+                            ),
+                        );
+                    }
+                }
+            } else {
+                card = card
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(palette.text.gpui())
+                            .child(if is_tr {
+                                "Henüz bir commit seçilmedi"
+                            } else {
+                                "No commit selected"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted.gpui())
+                            .child(if is_tr {
+                                "Commit değişikliklerini incelemek için Geçmiş sekmesinden bir commit seçin."
+                            } else {
+                                "Pick a commit from History to inspect its file changes."
+                            }),
+                    )
+                    .child(
+                        div().flex().gap(px(6.0)).child(
+                            div()
+                                .id("diff-empty-goto-history")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(5.0))
+                                .bg(palette.select_soft.gpui())
+                                .border_1()
+                                .border_color(palette.active_border.gpui())
+                                .hover(|s| s.bg(palette.hover.gpui()))
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(palette.primary.gpui())
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.select_center_tab(CenterTab::Log, cx);
+                                    }),
+                                )
+                                .child(if is_tr {
+                                    "Geçmişe Git"
+                                } else {
+                                    "Go to History"
+                                }),
+                        ),
+                    );
+            }
+        } else if self.changes.working_files.is_empty() {
+            card = card
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(palette.text.gpui())
+                        .child(if is_tr {
+                            "Çalışma ağacı temiz"
+                        } else {
+                            "Working tree is clean"
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.muted.gpui())
+                        .child(if is_tr {
+                            "Bu depoda bekleyen yerel değişiklik yok. Bir dosyayı düzenlediğinizde değişiklikler burada ve sol panelde görünür."
+                        } else {
+                            "There are no pending local changes in this repository. Modified files will appear here and in the left Changes tab."
+                        }),
+                )
+                .child(
+                    div().flex().gap(px(6.0)).child(
+                        div()
+                            .id("changes-empty-goto-log")
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .bg(palette.panel.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .text_xs()
+                            .text_color(palette.text.gpui())
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.select_center_tab(CenterTab::Log, cx);
+                                }),
+                            )
+                            .child(if is_tr {
+                                "Commit Geçmişini Aç"
+                            } else {
+                                "Open Commit History"
+                            }),
+                    ),
+                );
+        } else {
+            card = card
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(palette.text.gpui())
+                        .child(if is_tr {
+                            "İncelemek için bir dosya seçin"
+                        } else {
+                            "Select a file to inspect its changes"
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.muted.gpui())
+                        .child(if is_tr {
+                            "Aşağıdan veya sol kenar çubuğundaki Değişiklik sekmesinden bir dosya seçebilirsiniz."
+                        } else {
+                            "Pick a file below or from the Changes tab in the left sidebar."
+                        }),
+                );
+
+            let mut quick_files = div().flex().flex_col().gap(px(3.0)).w_full();
+            for (idx, file) in self.changes.working_files.iter().take(8).enumerate() {
+                let icon = icon_for_path(&file.path);
+                let icon_color = ColorToken::rgb(icon.hex_for_theme(is_dark)).gpui();
+                let status_color = match file.status {
+                    FileChangeStatus::Added => palette.success.gpui(),
+                    FileChangeStatus::Deleted | FileChangeStatus::Conflicted => {
+                        palette.danger.gpui()
+                    }
+                    FileChangeStatus::Untracked => palette.warning.gpui(),
+                    FileChangeStatus::Modified
+                    | FileChangeStatus::Renamed
+                    | FileChangeStatus::Copied
+                    | FileChangeStatus::TypeChanged => palette.remote.gpui(),
+                };
+                quick_files = quick_files.child(
+                    div()
+                        .id(("working-diff-empty-file", idx))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(5.0))
+                        .bg(palette.panel.gpui())
+                        .border_1()
+                        .border_color(palette.border.gpui())
+                        .hover(|s| s.bg(palette.hover.gpui()))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.select_working_change(idx, cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .min_w_0()
+                                .flex_1()
+                                .child(render_ui_icon(
+                                    UiIcon::for_file_path(&file.path),
+                                    13.0,
+                                    icon_color,
+                                ))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_xs()
+                                        .font_family(crate::theme::active_code_font())
+                                        .text_color(palette.text.gpui())
+                                        .child(file.path.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.5))
+                                .font_family(crate::theme::active_code_font())
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(status_color)
+                                .child(file.status.badge()),
+                        ),
+                );
+            }
+            card = card.child(quick_files);
+
+            if !self.layout.sidebar_visible || self.sidebar.tab != SidebarTab::Changes {
+                card = card.child(
+                    div().flex().gap(px(6.0)).child(
+                        div()
+                            .id("changes-empty-open-sidebar")
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .bg(palette.select_soft.gpui())
+                            .border_1()
+                            .border_color(palette.active_border.gpui())
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(palette.primary.gpui())
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.layout.sidebar_visible = true;
+                                    this.select_sidebar_tab(SidebarTab::Changes, cx);
+                                }),
+                            )
+                            .child(if is_tr {
+                                "Sol Panelde Değişiklikleri Aç"
+                            } else {
+                                "Open Changes Sidebar"
+                            }),
+                    ),
+                );
+            }
+        }
+
+        div()
+            .flex_1()
+            .h_full()
+            .p(px(20.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(card)
     }
 
     /// Shared virtualized Split/Unified read-only diff pane used by Stash, Shelf, and Compare

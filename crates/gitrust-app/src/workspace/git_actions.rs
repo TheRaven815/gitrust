@@ -41,7 +41,7 @@ use gitrust_core::{
 #[cfg(feature = "gui")]
 use crate::components::overlays::{ActiveOverlay, BranchDialogMode, CommandId, RepoDialogMode};
 #[cfg(feature = "gui")]
-use crate::components::status_bar::NoticeLevel;
+use crate::components::status_bar::{NoticeLevel, format_pull_summary};
 #[cfg(feature = "gui")]
 use crate::theme::active_palette;
 #[cfg(feature = "gui")]
@@ -1786,30 +1786,37 @@ impl CockpitWorkspace {
             |percent, detail| SyncActivity::Pulling { percent, detail },
             |ws, result, cx| match result {
                 Ok(PullOutcome::UpToDate) => {
+                    let msg = if active_locale() == Locale::Tr {
+                        "Zaten güncel"
+                    } else {
+                        "Already up to date"
+                    };
                     ws.status_bar.update(cx, |bar, cx| {
-                        bar.push_notice(NoticeLevel::Info, "Already up to date", cx);
+                        bar.push_notice(NoticeLevel::Info, msg, cx);
                     });
                 }
                 Ok(PullOutcome::Updated { summary }) => {
+                    let headline = format_pull_summary(&summary, active_locale());
+                    let detail = (!summary.trim().is_empty()).then_some(summary);
                     ws.status_bar.update(cx, |bar, cx| {
-                        bar.push_notice(
-                            NoticeLevel::Success,
-                            if summary.is_empty() {
-                                "Pull completed".to_string()
-                            } else {
-                                summary
-                            },
-                            cx,
-                        );
+                        bar.push_notice_with_detail(NoticeLevel::Success, headline, detail, cx);
                     });
                     ws.refresh_active_repo(cx);
                 }
                 Ok(PullOutcome::Conflicts { conflicted_files }) => {
-                    let msg = format!(
-                        "Pull produced {} conflict(s): {}",
-                        conflicted_files.len(),
-                        conflicted_files.join(", ")
-                    );
+                    let msg = if active_locale() == Locale::Tr {
+                        format!(
+                            "Pull sırasında {} çakışma oluştu: {}",
+                            conflicted_files.len(),
+                            conflicted_files.join(", ")
+                        )
+                    } else {
+                        format!(
+                            "Pull produced {} conflict(s): {}",
+                            conflicted_files.len(),
+                            conflicted_files.join(", ")
+                        )
+                    };
                     ws.status_bar.update(cx, |bar, cx| {
                         bar.push_notice(NoticeLevel::Warning, msg, cx);
                     });

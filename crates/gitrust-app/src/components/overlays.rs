@@ -679,6 +679,15 @@ pub enum ActiveOverlay {
     CiChecksDialog {
         summary: CiStatusSummary,
     },
+    ForkSyncConflictDialog {
+        fork_full_name: String,
+        parent_full_name: String,
+        branch: String,
+        upstream_branch: String,
+        detail: String,
+        fork_url: String,
+        busy: bool,
+    },
     // Advanced Operation Modals
     GroupDialog {
         rename_id: Option<i64>,
@@ -768,6 +777,17 @@ pub enum ActiveOverlay {
     ShortcutsDialog,
     AboutDialog,
     AppUpdateDialog,
+    NoticeLogDialog {
+        filter: NoticeLogFilter,
+    },
+}
+
+/// Active tab filter inside the status-bar Notifications & Errors drawer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeLogFilter {
+    All,
+    Errors,
+    Warnings,
 }
 
 /// Lightweight display item fed into the quick-picker fuzzy ranker.

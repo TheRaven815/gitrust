@@ -30,10 +30,10 @@ use std::time::Duration;
 
 #[cfg(feature = "gui")]
 use gpui::{
-    App, AppContext, Context, Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement,
-    IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, prelude::FluentBuilder, px,
+    App, AppContext, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled,
+    Subscription, Window, div, prelude::FluentBuilder, px,
 };
 
 #[cfg(feature = "gui")]
@@ -53,11 +53,13 @@ use crate::a11y::{FocusOrderState, FocusZone};
 #[cfg(feature = "gui")]
 use crate::components::overlays::{
     ActiveOverlay, BranchDialogMode, CommandId, ConfirmSeverity, ContextMenuItem, ContextMenuState,
-    PendingDirtyAction, PickerRow, QuickPickerKind, build_command_palette_items,
+    NoticeLogFilter, PendingDirtyAction, PickerRow, QuickPickerKind, build_command_palette_items,
     build_confirm_dialog, compute_context_menu_bounds, filter_picker_rows,
 };
 #[cfg(feature = "gui")]
-use crate::components::status_bar::{HoveredHintBar, NoticeLevel};
+use crate::components::status_bar::{HoveredHintBar, NoticeLevel, StatusBarEvent};
+#[cfg(feature = "gui")]
+use crate::components::ui_icons::{UiIcon, render_ui_icon};
 #[cfg(feature = "gui")]
 use crate::components::virtual_list::VirtualListState;
 #[cfg(feature = "gui")]
@@ -427,6 +429,29 @@ impl CockpitWorkspace {
                 this.on_window_focus_return(cx);
             }
         }));
+        subscriptions.push(cx.subscribe(&status_bar, |this, _, event, cx| match event {
+            StatusBarEvent::OpenNoticeLog { errors_only } => {
+                let target = if *errors_only {
+                    NoticeLogFilter::Errors
+                } else {
+                    NoticeLogFilter::All
+                };
+                if matches!(
+                    this.overlay,
+                    Some(ActiveOverlay::NoticeLogDialog { filter }) if filter == target
+                ) {
+                    this.overlay = None;
+                } else {
+                    this.overlay = Some(ActiveOverlay::NoticeLogDialog { filter: target });
+                }
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.observe(&status_bar, |this, _, cx| {
+            if matches!(this.overlay, Some(ActiveOverlay::NoticeLogDialog { .. })) {
+                cx.notify();
+            }
+        }));
 
         // Re-render branch drawer live when filter query changes.
         subscriptions.push(cx.subscribe(&branch_filter_input, |_, _, event, cx| {
@@ -657,6 +682,7 @@ impl CockpitWorkspace {
                 selected_commit_file_idx: 0,
                 selected_commit_parent_idx: None,
                 expanded_commit_body_sha: None,
+                inspector_details_expanded: false,
                 log_list_state: VirtualListState::new(None),
                 log_scrollbar_hovered: false,
                 log_scrollbar_grab_offset: 0.0,
@@ -1119,11 +1145,81 @@ impl CockpitWorkspace {
         )
     }
 
+    pub(crate) fn select_center_tab(&mut self, tab: CenterTab, cx: &mut Context<Self>) {
+        self.rail_tab = match tab {
+            CenterTab::FileViewer => ActivityRailTab::Files,
+            CenterTab::PrDiff => ActivityRailTab::GitHub,
+            _ => ActivityRailTab::Git,
+        };
+        self.center_tab = tab;
+        let idx = match tab {
+            CenterTab::Log => 0,
+            CenterTab::Changes => 1,
+            CenterTab::CommitDiff => 2,
+            CenterTab::FileViewer => 3,
+            CenterTab::StashDiff => 4,
+            CenterTab::PrDiff => 5,
+            CenterTab::Conflicts => 6,
+            CenterTab::FileHistory => 7,
+            CenterTab::Compare => 8,
+            CenterTab::RepoManage => 9,
+        };
+        self.center_tab_scroll.scroll_to_item(idx);
+
+        match tab {
+            CenterTab::Changes => {
+                self.sidebar.tab = SidebarTab::Changes;
+                self.layout.sidebar_visible = true;
+                if self.active_working_diff.is_none() && !self.changes.working_files.is_empty() {
+                    let target_idx = self
+                        .changes
+                        .selected_change_idx
+                        .min(self.changes.working_files.len() - 1);
+                    self.select_working_change(target_idx, cx);
+                    return;
+                }
+            }
+            CenterTab::CommitDiff => {
+                if self.layout.inspector_dock == InspectorDock::Hidden {
+                    self.layout.inspector_dock = InspectorDock::Right;
+                }
+                if self.active_commit_diff.is_none()
+                    && self
+                        .selected_commit()
+                        .is_some_and(|c| !c.changed_files.is_empty())
+                {
+                    self.reload_active_diff(true, cx);
+                    return;
+                }
+            }
+            CenterTab::StashDiff => {
+                self.sidebar.tab = SidebarTab::Stashes;
+                self.layout.sidebar_visible = true;
+            }
+            CenterTab::PrDiff => {
+                self.sidebar.tab = SidebarTab::Prs;
+                self.layout.sidebar_visible = true;
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
     pub(crate) fn select_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
         self.rail_tab = ActivityRailTab::Git;
         self.sidebar.tab = tab;
         match tab {
-            SidebarTab::Changes => self.center_tab = CenterTab::Changes,
+            SidebarTab::Changes => {
+                self.center_tab = CenterTab::Changes;
+                if self.active_working_diff.is_none() && !self.changes.working_files.is_empty() {
+                    let target_idx = self
+                        .changes
+                        .selected_change_idx
+                        .min(self.changes.working_files.len() - 1);
+                    self.select_working_change(target_idx, cx);
+                    return;
+                }
+            }
             SidebarTab::Stashes => self.center_tab = CenterTab::StashDiff,
             SidebarTab::Prs => self.center_tab = CenterTab::PrDiff,
             SidebarTab::Repos | SidebarTab::Worktrees => {}
@@ -1447,21 +1543,8 @@ impl CockpitWorkspace {
                 self.center_tab = CenterTab::Log;
             }
             CommandId::SelectCenterTab(tab) => {
-                self.rail_tab = ActivityRailTab::Git;
-                self.center_tab = tab;
-                let idx = match tab {
-                    CenterTab::Log => 0,
-                    CenterTab::Changes => 1,
-                    CenterTab::CommitDiff => 2,
-                    CenterTab::FileViewer => 3,
-                    CenterTab::StashDiff => 4,
-                    CenterTab::PrDiff => 5,
-                    CenterTab::Conflicts => 6,
-                    CenterTab::FileHistory => 7,
-                    CenterTab::Compare => 8,
-                    CenterTab::RepoManage => 9,
-                };
-                self.center_tab_scroll.scroll_to_item(idx);
+                self.select_center_tab(tab, cx);
+                return;
             }
             CommandId::ToggleSidebar => {
                 self.layout.sidebar_visible = !self.layout.sidebar_visible;
@@ -2627,12 +2710,501 @@ impl CockpitWorkspace {
             ActiveOverlay::ShortcutsDialog => Some(Self::render_shortcuts_dialog(cx)),
             ActiveOverlay::AboutDialog => Some(Self::render_about_dialog(cx)),
             ActiveOverlay::AppUpdateDialog => Some(self.render_app_update_dialog(window, cx)),
+            ActiveOverlay::NoticeLogDialog { filter } => {
+                Some(self.render_notice_log_dialog(filter, cx))
+            }
             other => self
                 .render_git_modal(other.clone(), cx)
                 .or_else(|| self.render_github_modal(other.clone(), cx))
                 .or_else(|| self.render_advanced_modal(other, cx)),
         }
     }
+    #[allow(clippy::too_many_lines)]
+    fn render_notice_log_dialog(
+        &self,
+        filter: NoticeLogFilter,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let palette = active_palette();
+        let locale = active_locale();
+        let is_tr = locale == Locale::Tr;
+        let now_secs = gitrust_core::current_unix_secs();
+
+        let snapshot = self.status_bar.read(cx).state().clone();
+        let total_count = snapshot.entries.len();
+        let error_count = snapshot.error_count;
+        let warning_count = snapshot
+            .entries
+            .iter()
+            .filter(|e| e.level == NoticeLevel::Warning)
+            .count();
+
+        let filtered: Vec<_> = snapshot
+            .entries
+            .iter()
+            .rev()
+            .filter(|e| match filter {
+                NoticeLogFilter::All => true,
+                NoticeLogFilter::Errors => e.level == NoticeLevel::Error,
+                NoticeLogFilter::Warnings => e.level == NoticeLevel::Warning,
+            })
+            .cloned()
+            .collect();
+
+        let filter_pill = |id: &'static str,
+                           target: NoticeLogFilter,
+                           label: String,
+                           accent: gpui::Rgba| {
+            let active = filter == target;
+            div()
+                .id(id)
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .bg(if active {
+                    palette.active.gpui()
+                } else {
+                    palette.card.gpui()
+                })
+                .border_1()
+                .border_color(if active {
+                    accent
+                } else {
+                    palette.border.gpui()
+                })
+                .text_size(px(11.0))
+                .font_weight(if active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    accent
+                } else {
+                    palette.muted.gpui()
+                })
+                .cursor_pointer()
+                .hover(|s| s.bg(palette.hover.gpui()))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.overlay = Some(ActiveOverlay::NoticeLogDialog { filter: target });
+                        cx.notify();
+                    }),
+                )
+                .child(label)
+        };
+
+        let mut list = div()
+            .id("notice-log-list")
+            .w_full()
+            .max_h(px(340.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .pr(px(2.0));
+
+        if filtered.is_empty() {
+            list = list.child(
+                div()
+                    .w_full()
+                    .py(px(24.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(palette.subtle.gpui())
+                    .child(match (filter, is_tr) {
+                        (NoticeLogFilter::Errors, true) => "Kayıtlı hata yok.",
+                        (NoticeLogFilter::Errors, false) => "No recorded errors.",
+                        (NoticeLogFilter::Warnings, true) => "Kayıtlı uyarı yok.",
+                        (NoticeLogFilter::Warnings, false) => "No recorded warnings.",
+                        (NoticeLogFilter::All, true) => "Henüz kayıtlı bildirim yok.",
+                        (NoticeLogFilter::All, false) => "No notifications yet.",
+                    }),
+            );
+        } else {
+            for entry in filtered {
+                let (icon, accent, badge_label) = match entry.level {
+                    NoticeLevel::Error => (
+                        UiIcon::Warning,
+                        palette.danger.gpui(),
+                        if is_tr { "Hata" } else { "Error" },
+                    ),
+                    NoticeLevel::Warning => (
+                        UiIcon::Warning,
+                        palette.warning.gpui(),
+                        if is_tr { "Uyarı" } else { "Warning" },
+                    ),
+                    NoticeLevel::Success => (
+                        UiIcon::Check,
+                        palette.success.gpui(),
+                        if is_tr { "Başarılı" } else { "Success" },
+                    ),
+                    NoticeLevel::Info => (
+                        UiIcon::Info,
+                        palette.remote.gpui(),
+                        if is_tr { "Bilgi" } else { "Info" },
+                    ),
+                };
+                let time_label = gitrust_core::format_relative_timestamp(
+                    entry.timestamp_unix,
+                    now_secs,
+                    "",
+                    locale,
+                );
+                let copy_payload = entry
+                    .detail
+                    .clone()
+                    .unwrap_or_else(|| entry.summary.clone());
+                let entry_id = entry.id;
+
+                let mut card = div()
+                    .id(("notice-entry", entry_id))
+                    .w_full()
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(palette.card.gpui())
+                    .border_1()
+                    .border_color(if entry.level == NoticeLevel::Error {
+                        palette.danger.gpui()
+                    } else {
+                        palette.border.gpui()
+                    })
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(render_ui_icon(icon, 12.0, accent))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(accent)
+                                            .child(badge_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(palette.subtle.gpui())
+                                            .child(time_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .id(("notice-copy", entry_id))
+                                            .px(px(5.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(palette.chrome.gpui())
+                                            .border_1()
+                                            .border_color(palette.border.gpui())
+                                            .hover(|s| s.bg(palette.hover.gpui()))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.0))
+                                            .text_size(px(10.0))
+                                            .text_color(palette.muted.gpui())
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |_this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            copy_payload.clone(),
+                                                        ),
+                                                    );
+                                                }),
+                                            )
+                                            .child(render_ui_icon(
+                                                UiIcon::Copy,
+                                                10.0,
+                                                palette.muted.gpui(),
+                                            ))
+                                            .child(if is_tr { "Kopyala" } else { "Copy" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("notice-dismiss", entry_id))
+                                            .px(px(4.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .hover(|s| s.bg(palette.hover.gpui()))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.status_bar.update(cx, |bar, cx| {
+                                                        bar.remove_notice(entry_id, cx);
+                                                    });
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(render_ui_icon(
+                                                UiIcon::Close,
+                                                10.0,
+                                                palette.subtle.gpui(),
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .text_color(palette.text.gpui())
+                            .child(entry.summary),
+                    );
+
+                if let Some(detail) = entry.detail {
+                    card = card.child(
+                        div()
+                            .id(("notice-detail", entry_id))
+                            .w_full()
+                            .max_h(px(140.0))
+                            .overflow_y_scroll()
+                            .px(px(7.0))
+                            .py(px(5.0))
+                            .rounded(px(4.0))
+                            .bg(palette.chrome.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .font_family(crate::theme::active_code_font())
+                            .text_size(px(10.5))
+                            .text_color(palette.muted.gpui())
+                            .child(detail),
+                    );
+                }
+
+                list = list.child(card);
+            }
+        }
+
+        div()
+            .id("notice-log-backdrop")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(gpui::rgba(0x00_00_00_30))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.overlay = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("notice-log-drawer")
+                    .absolute()
+                    .bottom(px(28.0))
+                    .right(px(10.0))
+                    .w(px(540.0))
+                    .max_h(px(460.0))
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(palette.popup.gpui())
+                    .border_1()
+                    .border_color(palette.border_strong.gpui())
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(render_ui_icon(
+                                        if error_count > 0 {
+                                            UiIcon::Warning
+                                        } else {
+                                            UiIcon::Info
+                                        },
+                                        14.0,
+                                        if error_count > 0 {
+                                            palette.danger.gpui()
+                                        } else {
+                                            palette.primary.gpui()
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(palette.text.gpui())
+                                            .child(if is_tr {
+                                                "Bildirimler ve Hatalar"
+                                            } else {
+                                                "Notifications & Errors"
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("notice-log-close-btn")
+                                    .p(px(4.0))
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.overlay = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(render_ui_icon(
+                                        UiIcon::Close,
+                                        12.0,
+                                        palette.muted.gpui(),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(filter_pill(
+                                        "notice-filter-all",
+                                        NoticeLogFilter::All,
+                                        if is_tr {
+                                            format!("Tümü ({total_count})")
+                                        } else {
+                                            format!("All ({total_count})")
+                                        },
+                                        palette.primary.gpui(),
+                                    ))
+                                    .child(filter_pill(
+                                        "notice-filter-errors",
+                                        NoticeLogFilter::Errors,
+                                        if is_tr {
+                                            format!("Hatalar ({error_count})")
+                                        } else {
+                                            format!("Errors ({error_count})")
+                                        },
+                                        palette.danger.gpui(),
+                                    ))
+                                    .child(filter_pill(
+                                        "notice-filter-warnings",
+                                        NoticeLogFilter::Warnings,
+                                        if is_tr {
+                                            format!("Uyarılar ({warning_count})")
+                                        } else {
+                                            format!("Warnings ({warning_count})")
+                                        },
+                                        palette.warning.gpui(),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .when(
+                                        filter == NoticeLogFilter::Errors && error_count > 0,
+                                        |el| {
+                                            el.child(
+                                                div()
+                                                    .id("notice-clear-errors-btn")
+                                                    .px(px(7.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(5.0))
+                                                    .bg(palette.card.gpui())
+                                                    .border_1()
+                                                    .border_color(palette.border.gpui())
+                                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                                    .text_size(px(10.5))
+                                                    .text_color(palette.danger.gpui())
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.status_bar.update(cx, |bar, cx| {
+                                                                bar.clear_errors(cx);
+                                                            });
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(if is_tr {
+                                                        "Hataları Temizle"
+                                                    } else {
+                                                        "Clear Errors"
+                                                    }),
+                                            )
+                                        },
+                                    )
+                                    .when(total_count > 0, |el| {
+                                        el.child(
+                                            div()
+                                                .id("notice-clear-all-btn")
+                                                .px(px(7.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.card.gpui())
+                                                .border_1()
+                                                .border_color(palette.border.gpui())
+                                                .hover(|s| s.bg(palette.hover.gpui()))
+                                                .text_size(px(10.5))
+                                                .text_color(palette.muted.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.status_bar.update(cx, |bar, cx| {
+                                                            bar.clear_notices(cx);
+                                                        });
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(if is_tr {
+                                                    "Tümünü Temizle"
+                                                } else {
+                                                    "Clear All"
+                                                }),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(list),
+            )
+            .into_any_element()
+    }
+
     #[allow(clippy::too_many_lines)]
     fn render_shortcuts_dialog(cx: &mut Context<Self>) -> gpui::AnyElement {
         let palette = active_palette();

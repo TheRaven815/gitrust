@@ -280,9 +280,7 @@ impl CockpitWorkspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
-                            this.center_tab = tab;
-                            this.center_tab_scroll.scroll_to_item(idx);
-                            cx.notify();
+                            this.select_center_tab(tab, cx);
                         }),
                     )
                     .child(label),

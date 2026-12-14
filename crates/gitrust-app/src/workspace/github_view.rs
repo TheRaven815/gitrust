@@ -23,17 +23,18 @@ use gpui::{
 
 #[cfg(feature = "gui")]
 use gitrust_core::{
-    CiAggregateState, CreateGitHubRepoRequest, CreatePullRequestRequest, DEFAULT_GITHUB_HOST,
-    DevicePollOutcome, GitHubClient, GitHubRepoCategory, GitHubRepoInfo, Locale, MarkdownBlock,
-    OsKeyringVault, PrFilter, PrReviewState, TokenVault, active_locale,
-    checkout_pull_request_locally, complete_device_sign_in, ensure_upstream_remote_for_fork,
-    filter_pull_requests, github_branch_url, github_commit_url, github_compare_pr_url,
-    github_file_line_url, github_oauth_apps_url, github_pat_creation_url, github_repo_url,
-    is_placeholder_oauth_client_id, load_pull_request_template, open_url_in_browser,
-    parse_simple_markdown, poll_device_access_token, publish_local_repo_to_github,
-    remove_github_account, request_device_code, resolve_oauth_client_id,
-    resolve_primary_github_remote, select_account_for_host, sign_in_with_pat,
-    sign_in_with_system_credentials, upsert_github_account,
+    AdvancedOpOutcome, CiAggregateState, CoreError, CreateGitHubRepoRequest,
+    CreatePullRequestRequest, DEFAULT_GITHUB_HOST, DevicePollOutcome, GitHubClient,
+    GitHubRepoCategory, GitHubRepoInfo, Locale, MarkdownBlock, MergeMode, OsKeyringVault,
+    PrFilter, PrReviewState, TokenVault, active_locale, checkout_pull_request_locally,
+    complete_device_sign_in, ensure_upstream_remote_for_fork, execute_merge, execute_rebase,
+    fetch_remote, filter_pull_requests, github_branch_url, github_commit_url,
+    github_compare_pr_url, github_file_line_url, github_oauth_apps_url, github_pat_creation_url,
+    github_repo_url, is_placeholder_oauth_client_id, load_pull_request_template,
+    open_url_in_browser, parse_simple_markdown, poll_device_access_token,
+    publish_local_repo_to_github, remove_github_account, request_device_code,
+    resolve_oauth_client_id, resolve_primary_github_remote, select_account_for_host,
+    sign_in_with_pat, sign_in_with_system_credentials, upsert_github_account,
 };
 
 #[cfg(feature = "gui")]
@@ -49,7 +50,7 @@ use crate::theme::active_palette;
 #[cfg(feature = "gui")]
 use crate::workspace::CockpitWorkspace;
 #[cfg(feature = "gui")]
-use crate::workspace::model::CenterTab;
+use crate::workspace::model::{ActivityRailTab, CenterTab};
 
 #[cfg(feature = "gui")]
 impl CockpitWorkspace {
@@ -1086,38 +1087,275 @@ impl CockpitWorkspace {
         let (Some(client), _) = self.build_github_client_for_host(&remote.host) else {
             return;
         };
-        let branch = self
-            .active_repo()
-            .map_or_else(|| "main".to_string(), |r| r.active_branch.clone());
-        let repo_path = self.active_real_repo_path();
         let parent = self
             .active_github_repo_info
             .as_ref()
             .and_then(|r| r.parent.clone());
+        let active_branch = self
+            .active_repo()
+            .map(|r| r.active_branch.trim().to_string())
+            .filter(|b| !b.is_empty() && b != "HEAD");
+        let fork_default_branch = self
+            .active_github_repo_info
+            .as_ref()
+            .map(|r| r.default_branch.trim().to_string())
+            .filter(|b| !b.is_empty());
+        let branch = active_branch
+            .or_else(|| fork_default_branch.clone())
+            .or_else(|| parent.as_ref().map(|p| p.default_branch.clone()))
+            .unwrap_or_else(|| "main".to_string());
+        let upstream_branch = parent
+            .as_ref()
+            .map(|p| p.default_branch.trim().to_string())
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| branch.clone());
+        let repo_path = self.active_real_repo_path();
+        let fork_full_name = remote.full_name();
+        let parent_full_name = parent
+            .as_ref()
+            .map_or_else(|| "upstream".to_string(), |p| p.full_name.clone());
+        let fork_url = github_repo_url(&remote);
+        let locale = active_locale();
+
+        self.status_bar.update(cx, |bar, cx| {
+            bar.push_notice(
+                NoticeLevel::Info,
+                if locale == Locale::Tr {
+                    format!("'{branch}' dalı {parent_full_name} ile eşitleniyor...")
+                } else {
+                    format!("Syncing '{branch}' with {parent_full_name}...")
+                },
+                cx,
+            );
+        });
+
+        let branch_bg = branch.clone();
+        let parent_bg = parent.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let (Some(path), Some(p)) = (repo_path.as_deref(), parent_bg.as_ref()) {
+                        let _ = ensure_upstream_remote_for_fork(path, p, false);
+                    }
+                    client.sync_fork(&remote.owner, &remote.repo, &branch_bg)
+                })
+                .await;
+
+            let _ = this.update(cx, |ws, cx| {
+                let locale = active_locale();
+                match res {
+                    Ok(sync) => {
+                        ws.status_bar.update(cx, |bar, cx| {
+                            bar.push_notice(
+                                NoticeLevel::Success,
+                                if locale == Locale::Tr {
+                                    format!("Fork eşitlendi ({}): {}", sync.merge_type, sync.message)
+                                } else {
+                                    format!("Fork synced ({}): {}", sync.merge_type, sync.message)
+                                },
+                                cx,
+                            );
+                        });
+                        ws.start_async_fetch(cx);
+                    }
+                    Err(CoreError::Network {
+                        status: Some(409),
+                        detail,
+                    }) => {
+                        ws.overlay = Some(ActiveOverlay::ForkSyncConflictDialog {
+                            fork_full_name,
+                            parent_full_name,
+                            branch,
+                            upstream_branch,
+                            detail,
+                            fork_url,
+                            busy: false,
+                        });
+                        ws.status_bar.update(cx, |bar, cx| {
+                            bar.push_notice(
+                                NoticeLevel::Warning,
+                                if locale == Locale::Tr {
+                                    "GitHub otomatik eşitlemede çakışma oluştu — yerelde birleştirme seçenekleri açıldı."
+                                } else {
+                                    "GitHub could not auto-sync due to merge conflicts — choose a local sync option."
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                    Err(CoreError::Network {
+                        status: Some(422),
+                        detail,
+                    }) => {
+                        ws.status_bar.update(cx, |bar, cx| {
+                            bar.push_notice(
+                                NoticeLevel::Warning,
+                                if locale == Locale::Tr {
+                                    format!(
+                                        "'{branch}' dalı upstream ile eşitlenemedi ({detail}). Upstream'de bulunan bir dala geçip tekrar deneyin."
+                                    )
+                                } else {
+                                    format!(
+                                        "Could not sync '{branch}' with upstream ({detail}). Switch to a branch that exists on upstream and try again."
+                                    )
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                    Err(e) => ws.report_core_error(&e, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_local_fork_sync(
+        &mut self,
+        branch: String,
+        upstream_branch: String,
+        use_rebase: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo_path) = self.active_real_repo_path() else {
+            self.overlay = None;
+            cx.notify();
+            return;
+        };
+        if let Some(ActiveOverlay::ForkSyncConflictDialog { busy, .. }) = self.overlay.as_mut() {
+            if *busy {
+                return;
+            }
+            *busy = true;
+        }
+        let parent = self
+            .active_github_repo_info
+            .as_ref()
+            .and_then(|r| r.parent.clone());
+        let autostash = !self.changes.working_files.is_empty();
+        let locale = active_locale();
+        self.status_bar.update(cx, |bar, cx| {
+            bar.push_notice(
+                NoticeLevel::Info,
+                if locale == Locale::Tr {
+                    if use_rebase {
+                        "Upstream çekiliyor ve rebase uygulanıyor..."
+                    } else {
+                        "Upstream çekiliyor ve yerelde birleştiriliyor..."
+                    }
+                } else if use_rebase {
+                    "Fetching upstream and rebasing locally..."
+                } else {
+                    "Fetching upstream and merging locally..."
+                },
+                cx,
+            );
+        });
+        cx.notify();
 
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    if let (Some(path), Some(p)) = (repo_path.as_deref(), parent.as_ref()) {
-                        let _ = ensure_upstream_remote_for_fork(path, p, false);
+                    if let Some(ref p) = parent {
+                        ensure_upstream_remote_for_fork(&repo_path, p, false)?;
                     }
-                    client.sync_fork(&remote.owner, &remote.repo, &branch)
+                    fetch_remote(&repo_path, Some("upstream"), None, |_| {})?;
+
+                    // Prefer `upstream/<active_branch>` if fetched, otherwise fall back to
+                    // `upstream/<parent_default_branch>`.
+                    let candidate = format!("upstream/{branch}");
+                    let fallback = format!("upstream/{upstream_branch}");
+                    let has_candidate = gitrust_core::GitCommand::in_repo(&repo_path)
+                        .args(["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{candidate}")])
+                        .output()
+                        .is_ok_and(|o| o.success());
+                    let target_ref = if has_candidate { candidate } else { fallback };
+
+                    let outcome = if use_rebase {
+                        execute_rebase(&repo_path, &target_ref, autostash)?
+                    } else {
+                        execute_merge(&repo_path, &target_ref, MergeMode::Default, None)?
+                    };
+                    Ok::<_, CoreError>((target_ref, outcome))
                 })
                 .await;
 
-            let _ = this.update(cx, |ws, cx| match res {
-                Ok(sync) => {
-                    ws.status_bar.update(cx, |bar, cx| {
-                        bar.push_notice(
-                            NoticeLevel::Success,
-                            format!("Fork synced ({}): {}", sync.merge_type, sync.message),
-                            cx,
-                        );
-                    });
-                    ws.start_async_fetch(cx);
+            let _ = this.update(cx, |ws, cx| {
+                let locale = active_locale();
+                match res {
+                    Ok((target_ref, AdvancedOpOutcome::Completed { .. })) => {
+                        ws.overlay = None;
+                        ws.status_bar.update(cx, |bar, cx| {
+                            bar.push_notice(
+                                NoticeLevel::Success,
+                                if locale == Locale::Tr {
+                                    format!(
+                                        "{target_ref} yerelde eşitlendi. Fork'u güncellemek için Push yapabilirsiniz."
+                                    )
+                                } else {
+                                    format!(
+                                        "Synced {target_ref} locally. Push to update your fork on GitHub."
+                                    )
+                                },
+                                cx,
+                            );
+                        });
+                        ws.refresh_active_repo(cx);
+                    }
+                    Ok((target_ref, AdvancedOpOutcome::UpToDate)) => {
+                        ws.overlay = None;
+                        ws.status_bar.update(cx, |bar, cx| {
+                            bar.push_notice(
+                                NoticeLevel::Info,
+                                if locale == Locale::Tr {
+                                    format!("Yerel dal zaten {target_ref} ile güncel.")
+                                } else {
+                                    format!("Local branch is already up to date with {target_ref}.")
+                                },
+                                cx,
+                            );
+                        });
+                        ws.refresh_active_repo(cx);
+                    }
+                    Ok((target_ref, AdvancedOpOutcome::Conflicts { conflicted_files })) => {
+                        ws.overlay = None;
+                        let count = conflicted_files.len();
+                        let first_file = conflicted_files.first().cloned();
+                        ws.rail_tab = ActivityRailTab::Git;
+                        ws.center_tab = CenterTab::Conflicts;
+                        ws.status_bar.update(cx, |bar, cx| {
+                            bar.push_notice(
+                                NoticeLevel::Warning,
+                                if locale == Locale::Tr {
+                                    format!(
+                                        "{target_ref} birleştirilirken {count} dosyada çakışma bulundu — Çakışma Çözücü açıldı."
+                                    )
+                                } else {
+                                    format!(
+                                        "{count} conflicted file(s) while syncing {target_ref} — opened Conflict Resolver."
+                                    )
+                                },
+                                cx,
+                            );
+                        });
+                        ws.refresh_active_repo(cx);
+                        if let Some(first) = first_file {
+                            ws.load_conflict_file(&first, cx);
+                        }
+                    }
+                    Err(e) => {
+                        if let Some(ActiveOverlay::ForkSyncConflictDialog { busy, .. }) =
+                            ws.overlay.as_mut()
+                        {
+                            *busy = false;
+                        }
+                        ws.report_core_error(&e, cx);
+                    }
                 }
-                Err(e) => ws.report_core_error(&e, cx),
+                cx.notify();
             });
         })
         .detach();
@@ -4262,6 +4500,184 @@ impl CockpitWorkspace {
                                                 "Open Actions Page ↗"
                                             },
                                             CommandId::OpenUrlExternal(actions_url),
+                                            cx,
+                                        ))
+                                        .child(cancel_btn(cx)),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            ActiveOverlay::ForkSyncConflictDialog {
+                fork_full_name,
+                parent_full_name,
+                branch,
+                upstream_branch,
+                detail,
+                fork_url,
+                busy,
+            } => {
+                let merge_branch = branch.clone();
+                let merge_upstream = upstream_branch.clone();
+                let rebase_branch = branch.clone();
+                let rebase_upstream = upstream_branch.clone();
+                Some(
+                    backdrop(cx)
+                        .child(
+                            card(480.0)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(render_ui_icon(
+                                            UiIcon::Warning,
+                                            16.0,
+                                            palette.warning.gpui(),
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(palette.text.gpui())
+                                                .child(if locale == Locale::Tr {
+                                                    "Fork Eşitleme Çakışması"
+                                                } else {
+                                                    "Fork Sync Conflict"
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .line_height(px(17.0))
+                                        .text_color(palette.muted.gpui())
+                                        .child(if locale == Locale::Tr {
+                                            format!(
+                                                "GitHub sunucusu `{fork_full_name}` deposundaki `{branch}` dalını `{parent_full_name}/{upstream_branch}` ile otomatik eşitleyemedi çünkü çakışan commit'ler var."
+                                            )
+                                        } else {
+                                            format!(
+                                                "GitHub could not automatically sync `{branch}` in `{fork_full_name}` with `{parent_full_name}/{upstream_branch}` because of conflicting commits."
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(10.0))
+                                        .py(px(7.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.sidebar_bg.gpui())
+                                        .border_1()
+                                        .border_color(palette.border.gpui())
+                                        .text_size(px(11.0))
+                                        .line_height(px(16.0))
+                                        .text_color(palette.subtle.gpui())
+                                        .child(if locale == Locale::Tr {
+                                            format!(
+                                                "GitHub yanıtı: {detail}\nÇözüm: Upstream değişikliklerini yerele çekip Merge veya Rebase yapabilirsiniz. Çakışma çıkarsa GitRust'ın 3-yönlü Çakışma Çözücüsü otomatik açılır; ardından Push ile fork'u güncelleyebilirsiniz."
+                                            )
+                                        } else {
+                                            format!(
+                                                "GitHub response: {detail}\nFix: Fetch upstream and merge or rebase locally. If conflicts occur, GitRust's 3-way Conflict Resolver opens automatically, then push to update your fork."
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("fork-sync-local-merge")
+                                                .w_full()
+                                                .px(px(12.0))
+                                                .py(px(7.0))
+                                                .rounded(px(6.0))
+                                                .bg(palette.select_soft.gpui())
+                                                .border_1()
+                                                .border_color(palette.active_border.gpui())
+                                                .hover(|s| s.bg(palette.hover.gpui()))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(palette.primary.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.trigger_local_fork_sync(
+                                                            merge_branch.clone(),
+                                                            merge_upstream.clone(),
+                                                            false,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(if busy {
+                                                    if locale == Locale::Tr {
+                                                        "Upstream çekiliyor..."
+                                                    } else {
+                                                        "Fetching upstream..."
+                                                    }
+                                                } else if locale == Locale::Tr {
+                                                    "Upstream'i Çek & Yerelde Birleştir (Merge)"
+                                                } else {
+                                                    "Fetch Upstream & Merge Locally"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("fork-sync-local-rebase")
+                                                .w_full()
+                                                .px(px(12.0))
+                                                .py(px(6.0))
+                                                .rounded(px(6.0))
+                                                .bg(palette.card.gpui())
+                                                .border_1()
+                                                .border_color(palette.border.gpui())
+                                                .hover(|s| s.bg(palette.hover.gpui()))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .text_color(palette.text.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.trigger_local_fork_sync(
+                                                            rebase_branch.clone(),
+                                                            rebase_upstream.clone(),
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(if locale == Locale::Tr {
+                                                    "Upstream'i Çek & Rebase Uygula"
+                                                } else {
+                                                    "Fetch Upstream & Rebase Locally"
+                                                }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.0))
+                                        .child(Self::gh_action_chip(
+                                            "fork-sync-open-github",
+                                            if locale == Locale::Tr {
+                                                "GitHub'da Aç ↗"
+                                            } else {
+                                                "Open on GitHub ↗"
+                                            },
+                                            CommandId::OpenUrlExternal(fork_url),
                                             cx,
                                         ))
                                         .child(cancel_btn(cx)),

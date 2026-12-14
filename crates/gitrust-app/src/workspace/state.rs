@@ -85,6 +85,7 @@ pub(crate) struct HistoryUi {
     pub(crate) selected_commit_file_idx: usize,
     pub(crate) selected_commit_parent_idx: Option<usize>,
     pub(crate) expanded_commit_body_sha: Option<String>,
+    pub(crate) inspector_details_expanded: bool,
     pub(crate) log_list_state: VirtualListState,
     pub(crate) log_scrollbar_hovered: bool,
     pub(crate) log_scrollbar_grab_offset: f32,
