@@ -11,12 +11,14 @@ use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use crate::diff::{ComputedDiff, DiffOptions, parse_unified_diff};
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
-use crate::history::{CommitFileChange, CommitRecord, parse_nul_git_log};
+use crate::history::{
+    CommitFileChange, CommitRecord, parse_multi_commit_raw_numstat_z, parse_nul_git_log,
+    parse_raw_numstat_z,
+};
 use crate::platform::{
     is_reparse_or_symlink_dir, resolve_existing_inside_root, resolve_nofollow_leaf,
 };
-use crate::staging::{RawPatchHunk, discard_hunk, parse_raw_file_patch};
-use crate::status::FileStatusKind;
+use crate::staging::{RawPatchHunk, parse_raw_file_patch};
 
 /// Maximum stdout bytes buffered when running `git blame --porcelain` (16 MiB).
 const MAX_BLAME_STDOUT_BYTES: usize = 16 * 1024 * 1024;
@@ -165,6 +167,7 @@ pub fn load_multi_commit_summary(
         return Ok(summarize_commits(commits, files));
     }
     let combined = GitCommand::in_repo(repo_root)
+        .read_only()
         .args([
             "log",
             "--no-walk=unsorted",
@@ -172,76 +175,19 @@ pub fn load_multi_commit_summary(
             "--root",
             "-m",
             "--first-parent",
+            "-z",
+            "-M",
+            "--no-ext-diff",
+            "--no-textconv",
             "--raw",
             "--numstat",
             "--format=",
         ])
         .stdin_bytes(stdin_payload.as_bytes().to_vec())
-        .run_stdout_string()?;
+        .run_checked()?;
 
-    let mut file_map: BTreeMap<String, CommitFileChange> = BTreeMap::new();
-
-    for line in combined.lines() {
-        if line.is_empty() {
-            continue;
-        }
-        // `--raw` line: `:100644 100644 <old> <new> <status>\t<path>[\t<new_path>]`
-        if line.starts_with(':')
-            && let Some((meta_part, path_part)) = line.split_once('\t')
-        {
-            let status_tok = meta_part.split_whitespace().last().unwrap_or("M");
-            let status = parse_status_char(status_tok.chars().next().unwrap_or('M'));
-            let mut paths = path_part.split('\t');
-            let (old, clean_path) = match (paths.next(), paths.next()) {
-                (Some(old), Some(new_p)) => (Some(old.to_owned()), new_p),
-                (Some(p), None) => (None, p),
-                _ => continue,
-            };
-            if !clean_path.is_empty() {
-                file_map
-                    .entry(clean_path.to_string())
-                    .and_modify(|e| {
-                        e.status = status;
-                        if old.is_some() {
-                            e.old_path.clone_from(&old);
-                        }
-                    })
-                    .or_insert_with(|| CommitFileChange {
-                        path: clean_path.to_string(),
-                        old_path: old,
-                        status,
-                        additions: 0,
-                        deletions: 0,
-                    });
-            }
-            continue;
-        }
-
-        // `--numstat` line: `<add>\t<del>\t<path>`
-        let mut parts = line.splitn(3, '\t');
-        let Some(add_s) = parts.next() else { continue };
-        let Some(del_s) = parts.next() else { continue };
-        let Some(path) = parts.next() else { continue };
-        let clean_path = path.trim();
-        if clean_path.is_empty() {
-            continue;
-        }
-        let add = add_s.parse::<u32>().unwrap_or(0);
-        let del = del_s.parse::<u32>().unwrap_or(0);
-        let entry = file_map
-            .entry(clean_path.to_string())
-            .or_insert_with(|| CommitFileChange {
-                path: clean_path.to_string(),
-                old_path: None,
-                status: FileStatusKind::Modified,
-                additions: 0,
-                deletions: 0,
-            });
-        entry.additions = entry.additions.saturating_add(add);
-        entry.deletions = entry.deletions.saturating_add(del);
-    }
-
-    Ok(summarize_commits(commits, file_map.into_values().collect()))
+    let files = parse_multi_commit_raw_numstat_z(&combined.stdout);
+    Ok(summarize_commits(commits, files))
 }
 
 fn summarize_commits(
@@ -318,76 +264,7 @@ fn diff_files(repo: &Path, revisions: &[String]) -> CoreResult<Vec<CommitFileCha
         .args(revisions)
         .arg("--")
         .run_checked()?;
-    let mut records = diff.stdout.split(|byte| *byte == 0).peekable();
-    let mut files = Vec::new();
-    while records
-        .peek()
-        .is_some_and(|record| record.starts_with(b":"))
-    {
-        let header = String::from_utf8_lossy(records.next().unwrap_or_default());
-        let status = parse_status_char(
-            header
-                .split_whitespace()
-                .last()
-                .and_then(|code| code.chars().next())
-                .unwrap_or('M'),
-        );
-        let Some(path) = records.next() else {
-            break;
-        };
-        let mut path = String::from_utf8_lossy(path).into_owned();
-        let old_path = if matches!(status, FileStatusKind::Renamed | FileStatusKind::Copied) {
-            let Some(destination) = records.next() else {
-                break;
-            };
-            Some(std::mem::replace(
-                &mut path,
-                String::from_utf8_lossy(destination).into_owned(),
-            ))
-        } else {
-            None
-        };
-        files.push(CommitFileChange {
-            path,
-            old_path,
-            status,
-            additions: 0,
-            deletions: 0,
-        });
-    }
-    let mut by_path = HashMap::new();
-    while let Some(record) = records.next().filter(|record| !record.is_empty()) {
-        let record = String::from_utf8_lossy(record);
-        let mut fields = record.splitn(3, '\t');
-        let adds = fields
-            .next()
-            .and_then(|n| n.parse::<u32>().ok())
-            .unwrap_or(0);
-        let dels = fields
-            .next()
-            .and_then(|n| n.parse::<u32>().ok())
-            .unwrap_or(0);
-        let Some(path) = fields.next() else {
-            continue;
-        };
-        let path = if path.is_empty() {
-            records.next(); // source of a rename or copy
-            let Some(destination) = records.next() else {
-                break;
-            };
-            String::from_utf8_lossy(destination).into_owned()
-        } else {
-            path.to_owned()
-        };
-        by_path.insert(path, (adds, dels));
-    }
-    for file in &mut files {
-        if let Some(&(adds, dels)) = by_path.get(&file.path) {
-            file.additions = adds;
-            file.deletions = dels;
-        }
-    }
-    Ok(files)
+    Ok(parse_raw_numstat_z(&diff.stdout))
 }
 
 /// Loads the combined diff for `file_path` across multiple selected commits (`shas`).
@@ -809,31 +686,33 @@ pub fn write_project_file(repo_root: &Path, rel_path: &str, content: &str) -> Co
 }
 
 /// Computes inline Git gutter change markers (Added / Modified / Deleted) for `rel_path` against
-/// the Git index/HEAD so the Project File editor can show gutter markers and revert single hunks.
+/// the Git index (`index..worktree`) so the Project File editor gutter and single-hunk revert
+/// share the exact same diff base and hunk indices (including in unborn repositories).
 #[allow(clippy::too_many_lines)]
 pub fn load_file_gutter_diff(repo_root: &Path, rel_path: &str) -> CoreResult<FileGutterDiff> {
-    let git = GitCommand::in_repo(repo_root).read_only();
-    let has_head = git
+    let dirs = crate::worktree::resolve_git_dirs(repo_root)?;
+    let git = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only();
+    let raw = git
         .clone()
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()?
-        .success();
-    let mut diff = git
-        .clone()
-        .args(["diff", "-U0", "--no-ext-diff", "--no-textconv"]);
-    if has_head {
-        diff = diff.arg("HEAD");
-    } else {
-        diff = diff.arg("--cached");
-    }
-    let raw = diff
-        .args(["--", rel_path])
+        .args([
+            "diff",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--",
+            rel_path,
+        ])
         .run_stdout_capped(4 * 1024 * 1024)?;
     if raw.stdout_truncated {
         return Ok(FileGutterDiff::default());
     }
     let mut raw_patch = parse_raw_file_patch(&raw.stdout);
+    let normalized_rel = rel_path.replace('\\', "/");
     if raw_patch.is_none()
+        && !normalized_rel.is_empty()
         && git
             .args([
                 "ls-files",
@@ -845,11 +724,12 @@ pub fn load_file_gutter_diff(repo_root: &Path, rel_path: &str) -> CoreResult<Fil
             ])
             .run_stdout_capped(8192)?
             .stdout
-            .starts_with(rel_path.as_bytes())
-        && let Ok(text) = read_project_file(repo_root, rel_path, 2 * 1024 * 1024)
+            .split(|&b| b == 0)
+            .any(|entry| entry == normalized_rel.as_bytes())
+        && let Ok(text) = read_project_file(&dirs.worktree_root, rel_path, 2 * 1024 * 1024)
         && !text.is_empty()
     {
-        let count = text.lines().count();
+        let count = text.split_inclusive('\n').count();
         let mut patch =
             format!("diff --git a/file b/file\n--- /dev/null\n+++ b/file\n@@ -0,0 +1,{count} @@\n");
         for line in text.split_inclusive('\n') {
@@ -921,18 +801,29 @@ pub fn load_file_gutter_diff(repo_root: &Path, rel_path: &str) -> CoreResult<Fil
     Ok(gutter)
 }
 
-/// Inverts a Git hunk in the editor buffer only after verifying the exact postimage.
+/// Inverts a Git hunk in the editor buffer only after verifying the exact postimage,
+/// preserving the buffer's line-ending style (`\r\n` vs `\n`).
 pub fn rollback_hunk_in_text(text: &str, hunk: &EditorGutterHunk) -> CoreResult<String> {
     use crate::staging::RawPatchLineKind::{Added, Context, NoNewline, Removed};
     let patch = &hunk.patch;
-    let mut paths = text.split_inclusive('\n');
+    let mut lines = text.split_inclusive('\n');
     let line_index = if patch.new_count == 0 {
         patch.new_start
     } else {
         patch.new_start.saturating_sub(1)
     };
-    let start = paths.by_ref().take(line_index).map(str::len).sum::<usize>();
-    let actual: String = paths.take(patch.new_count).collect();
+    let mut skipped_lines = 0usize;
+    let mut start = 0usize;
+    for line in lines.by_ref().take(line_index) {
+        start += line.len();
+        skipped_lines += 1;
+    }
+    if skipped_lines < line_index {
+        return Err(CoreError::invalid_input(
+            "the editor no longer matches this hunk; reopen the file to refresh its gutter",
+        ));
+    }
+    let actual: String = lines.take(patch.new_count).collect();
     let mut before = Vec::new();
     let mut after = Vec::new();
     let mut last = None;
@@ -966,14 +857,48 @@ pub fn rollback_hunk_in_text(text: &str, hunk: &EditorGutterHunk) -> CoreResult<
             "the editor no longer matches this hunk; reopen the file to refresh its gutter",
         ));
     }
+    let uses_crlf = if actual.contains("\r\n") {
+        true
+    } else if actual.contains('\n') {
+        false
+    } else {
+        text.contains("\r\n")
+    };
+    let before_lf = normalized(&before)?;
+    let replacement = if uses_crlf {
+        before_lf.replace('\n', "\r\n")
+    } else {
+        before_lf
+    };
     let mut output = text.to_string();
-    output.replace_range(start..start + actual.len(), &normalized(&before)?);
+    output.replace_range(start..start + actual.len(), &replacement);
     Ok(output)
 }
 
-/// Reverts a single unstaged hunk inside `rel_path` directly from the Project File editor gutter.
+/// Reverts a single unstaged hunk inside `rel_path` directly from the Project File editor gutter,
+/// using the exact `-U0` index-vs-worktree hunk returned by [`load_file_gutter_diff`].
 pub fn revert_editor_hunk(repo_root: &Path, rel_path: &str, hunk_index: usize) -> CoreResult<()> {
-    discard_hunk(repo_root, rel_path, hunk_index, None)
+    let dirs = crate::worktree::resolve_git_dirs(repo_root)?;
+    let lock = crate::runtime::repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let gutter = load_file_gutter_diff(&dirs.worktree_root, rel_path)?;
+    let hunk = gutter
+        .hunks
+        .into_iter()
+        .find(|h| h.hunk_index == hunk_index)
+        .ok_or_else(|| {
+            CoreError::invalid_input(format!(
+                "gutter hunk index {hunk_index} out of range for '{rel_path}'"
+            ))
+        })?;
+    let full = resolve_nofollow_leaf(&dirs.worktree_root, rel_path)?;
+    let current = std::fs::read_to_string(&full)
+        .map_err(|e| CoreError::io(format!("reading project file '{rel_path}'"), e))?;
+    let reverted = rollback_hunk_in_text(&current, &hunk)?;
+    std::fs::write(&full, reverted.as_bytes())
+        .map_err(|e| CoreError::io(format!("reverting project file '{rel_path}'"), e))
 }
 
 /// Parses Markdown text into structured [`MarkdownDocBlock`] elements using `pulldown-cmark`.
@@ -1113,14 +1038,120 @@ pub fn parse_markdown_document(markdown: &str) -> Vec<MarkdownDocBlock> {
     blocks
 }
 
-const fn parse_status_char(ch: char) -> FileStatusKind {
-    match ch {
-        'A' => FileStatusKind::Added,
-        'D' => FileStatusKind::Deleted,
-        'R' => FileStatusKind::Renamed,
-        'C' => FileStatusKind::Copied,
-        'T' => FileStatusKind::TypeChanged,
-        'U' => FileStatusKind::Conflicted,
-        _ => FileStatusKind::Modified,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn init_temp_repo(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "gitrust_analysis_{label}_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        GitCommand::new(Some(&dir))
+            .args(["init"])
+            .run_checked()
+            .expect("git init");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.name", "Tester"])
+            .run_checked()
+            .expect("user.name");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.email", "tester@example.com"])
+            .run_checked()
+            .expect("user.email");
+        GitCommand::in_repo(&dir)
+            .args(["config", "core.autocrlf", "false"])
+            .run_checked()
+            .expect("autocrlf");
+        dir
+    }
+
+    #[test]
+    fn gutter_diff_aligns_index_hunks_preserves_crlf_and_avoids_prefix_false_positives() {
+        let repo = init_temp_repo("gutter_align");
+
+        // 1. Unborn repo: stage a file then edit in worktree -> must diff index..worktree (not --cached).
+        std::fs::write(repo.join("unborn.txt"), "alpha\nbeta\ngamma\n").expect("write unborn");
+        GitCommand::in_repo(&repo)
+            .args(["add", "unborn.txt"])
+            .run_checked()
+            .expect("stage unborn");
+        std::fs::write(repo.join("unborn.txt"), "alpha\nbeta_wt\ngamma\n").expect("edit unborn");
+        let unborn_gutter = load_file_gutter_diff(&repo, "unborn.txt").expect("unborn gutter");
+        assert_eq!(unborn_gutter.hunks.len(), 1);
+        assert_eq!(
+            rollback_hunk_in_text("alpha\nbeta_wt\ngamma\n", &unborn_gutter.hunks[0])
+                .expect("rollback unborn"),
+            "alpha\nbeta\ngamma\n"
+        );
+
+        // 2. Untracked prefix false positive: `foo/bar.rs` untracked must NOT match `foo`!
+        std::fs::create_dir_all(repo.join("foo")).expect("mkdir foo");
+        std::fs::write(repo.join("foo/bar.rs"), "fn hi() {}\n").expect("write foo/bar.rs");
+        std::fs::write(repo.join("foobar.rs"), "fn other() {}\n").expect("write foobar.rs");
+        let prefix_gutter = load_file_gutter_diff(&repo, "foo").expect("prefix gutter");
+        assert!(prefix_gutter.hunks.is_empty());
+        let exact_gutter = load_file_gutter_diff(&repo, "foobar.rs").expect("exact untracked");
+        assert_eq!(exact_gutter.hunks.len(), 1);
+
+        // 3. Committed CRLF file with BOTH staged edit and two close unstaged edits (1 line apart):
+        //    -U0 produces 2 unstaged hunks; revert_editor_hunk(1) must revert ONLY hunk 1 and preserve CRLF!
+        std::fs::write(
+            repo.join("crlf.txt"),
+            b"l1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\n",
+        )
+        .expect("write crlf base");
+        GitCommand::in_repo(&repo)
+            .args(["add", "crlf.txt"])
+            .run_checked()
+            .expect("add crlf");
+        GitCommand::in_repo(&repo)
+            .args(["commit", "-m", "base"])
+            .run_checked()
+            .expect("commit");
+
+        // Stage change on l1.
+        std::fs::write(
+            repo.join("crlf.txt"),
+            b"l1_staged\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\n",
+        )
+        .expect("write staged");
+        GitCommand::in_repo(&repo)
+            .args(["add", "crlf.txt"])
+            .run_checked()
+            .expect("stage l1");
+
+        // Unstaged edits on l4 and l6 (1 unchanged line between them -> 2 `-U0` hunks, 1 `-U3` hunk).
+        let wt_crlf = "l1_staged\r\nl2\r\nl3\r\nl4_edit\r\nl5\r\nl6_edit\r\nl7\r\n";
+        std::fs::write(repo.join("crlf.txt"), wt_crlf.as_bytes()).expect("write wt");
+
+        let gutter = load_file_gutter_diff(&repo, "crlf.txt").expect("crlf gutter");
+        assert_eq!(
+            gutter.hunks.len(),
+            2,
+            "staged l1 must not shift unstaged hunks and -U0 must split l4 & l6"
+        );
+
+        let rolled = rollback_hunk_in_text(wt_crlf, &gutter.hunks[1]).expect("rollback hunk 1");
+        assert_eq!(
+            rolled,
+            "l1_staged\r\nl2\r\nl3\r\nl4_edit\r\nl5\r\nl6\r\nl7\r\n"
+        );
+        // Truncated stale buffer must be rejected.
+        assert!(rollback_hunk_in_text("l1_staged\r\n", &gutter.hunks[1]).is_err());
+
+        // revert_editor_hunk on disk must match hunk 1 exactly and keep CRLF.
+        revert_editor_hunk(&repo, "crlf.txt", 1).expect("revert hunk 1");
+        let on_disk = std::fs::read(repo.join("crlf.txt")).expect("read disk");
+        assert_eq!(
+            on_disk,
+            b"l1_staged\r\nl2\r\nl3\r\nl4_edit\r\nl5\r\nl6\r\nl7\r\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

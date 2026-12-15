@@ -2,11 +2,14 @@
 //! original Git objects + `stash branch`) and Independent Patch Shelf stored under
 //! `<git-common-dir>/gitrust-shelf/` without ever touching `refs/stash`.
 
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::conflicts::detect_in_progress_op;
 use crate::diff::{ComputedDiff, DiffOptions, parse_unified_diff};
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
@@ -14,8 +17,11 @@ use crate::platform::{
     resolve_nofollow_leaf, validate_safe_single_segment, validate_worktree_relative_path,
 };
 use crate::runtime::repo_write_lock;
-use crate::status::{FileStatusKind, read_working_tree_status};
-use crate::worktree::resolve_git_dirs;
+use crate::security::redact_sensitive_text;
+use crate::status::{FileStatusKind, StatusEntry, encode_nul_paths, read_working_tree_status};
+use crate::worktree::{ResolvedGitDirs, resolve_git_dirs};
+
+const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// Detailed Git stash record from `git stash list`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -617,11 +623,19 @@ pub fn shelve_selected_files(
     }
 
     let status = read_working_tree_status(&dirs.worktree_root)?;
-    let status_map: std::collections::HashMap<&str, FileStatusKind> = status
+    let status_map: std::collections::HashMap<&str, &StatusEntry> = status
         .entries
         .iter()
-        .map(|e| (e.path.as_str(), e.primary_status()))
+        .map(|e| (e.path.as_str(), e))
         .collect();
+
+    let has_head = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only()
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()?
+        .success();
+    let diff_base = if has_head { "HEAD" } else { EMPTY_TREE_OID };
 
     let branch = GitCommand::in_repo(&dirs.worktree_root)
         .anchored_git_dir(&dirs.git_dir)
@@ -646,17 +660,17 @@ pub fn shelve_selected_files(
     std::fs::create_dir_all(&untracked_dir)
         .map_err(|e| CoreError::io("creating shelf untracked directory", e))?;
 
-    let mut tracked_paths = Vec::new();
+    let mut tracked_diff_paths = Vec::new();
+    let mut head_revert_paths = Vec::new();
+    let mut added_revert_paths = Vec::new();
     let mut untracked_paths = Vec::new();
     let mut file_records = Vec::new();
 
     for (idx, rel_path) in paths.iter().enumerate() {
         let clean_rel = validate_worktree_relative_path(rel_path)?;
-        let kind = status_map
-            .get(rel_path.as_str())
-            .copied()
-            .unwrap_or(FileStatusKind::Modified);
-        let is_untracked = kind == FileStatusKind::Untracked;
+        let status_entry = status_map.get(rel_path.as_str()).copied();
+        let kind = status_entry.map_or(FileStatusKind::Modified, StatusEntry::primary_status);
+        let is_untracked = status_entry.is_some_and(|e| e.is_untracked);
         if is_untracked {
             let src = resolve_nofollow_leaf(&dirs.worktree_root, rel_path)?;
             let dst = untracked_dir.join(&clean_rel);
@@ -670,14 +684,39 @@ pub fn shelve_selected_files(
             }
             untracked_paths.push(rel_path.clone());
         } else {
-            let patch = GitCommand::in_repo(&dirs.worktree_root)
+            let mut diff_cmd = GitCommand::in_repo(&dirs.worktree_root)
                 .anchored_git_dir(&dirs.git_dir)
                 .read_only()
-                .args(["diff", "--binary", "HEAD", "--", rel_path])
-                .run_stdout_string()?;
-            std::fs::write(patches_dir.join(format!("{idx}.patch")), &patch)
+                .args(["diff", "--binary", diff_base, "--"]);
+            if let Some(orig) = status_entry.and_then(|e| e.orig_path.as_deref()) {
+                diff_cmd = diff_cmd.arg(orig);
+                tracked_diff_paths.push(orig.to_string());
+                if has_head {
+                    head_revert_paths.push(orig.to_string());
+                }
+            }
+            diff_cmd = diff_cmd.arg(rel_path);
+            let patch_bytes = diff_cmd.run_checked()?.stdout;
+            std::fs::write(patches_dir.join(format!("{idx}.patch")), &patch_bytes)
                 .map_err(|e| CoreError::io("writing per-file shelf patch", e))?;
-            tracked_paths.push(rel_path.clone());
+            tracked_diff_paths.push(rel_path.clone());
+
+            let is_staged_new = !has_head
+                || status_entry.is_some_and(|e| {
+                    matches!(
+                        e.index_status,
+                        Some(
+                            FileStatusKind::Added
+                                | FileStatusKind::Renamed
+                                | FileStatusKind::Copied
+                        )
+                    )
+                });
+            if is_staged_new {
+                added_revert_paths.push(rel_path.clone());
+            } else {
+                head_revert_paths.push(rel_path.clone());
+            }
         }
         file_records.push(ShelfFileRecord {
             path: rel_path.clone(),
@@ -686,16 +725,16 @@ pub fn shelve_selected_files(
         });
     }
 
-    if !tracked_paths.is_empty() {
+    if !tracked_diff_paths.is_empty() {
         let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
             .anchored_git_dir(&dirs.git_dir)
             .read_only()
-            .args(["diff", "--binary", "HEAD", "--"]);
-        for p in &tracked_paths {
+            .args(["diff", "--binary", diff_base, "--"]);
+        for p in &tracked_diff_paths {
             cmd = cmd.arg(p);
         }
-        let combined_patch = cmd.run_stdout_string()?;
-        std::fs::write(shelf_dir.join("combined.patch"), combined_patch)
+        let combined_patch = cmd.run_checked()?.stdout;
+        std::fs::write(shelf_dir.join("combined.patch"), &combined_patch)
             .map_err(|e| CoreError::io("writing combined shelf patch", e))?;
     }
 
@@ -719,14 +758,37 @@ pub fn shelve_selected_files(
         .map_err(|e| CoreError::io("writing shelf meta.json", e))?;
 
     if revert_working_tree {
-        if !tracked_paths.is_empty() {
-            let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+        if !head_revert_paths.is_empty() {
+            let stdin_paths = encode_nul_paths(head_revert_paths.iter().map(String::as_str));
+            GitCommand::in_repo(&dirs.worktree_root)
                 .anchored_git_dir(&dirs.git_dir)
-                .args(["checkout", "HEAD", "--"]);
-            for p in &tracked_paths {
-                cmd = cmd.arg(p);
-            }
-            cmd.run_checked()?;
+                .args([
+                    "--literal-pathspecs",
+                    "restore",
+                    "--source=HEAD",
+                    "--staged",
+                    "--worktree",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ])
+                .stdin_bytes(stdin_paths)
+                .run_checked()?;
+        }
+        if !added_revert_paths.is_empty() {
+            let stdin_paths = encode_nul_paths(added_revert_paths.iter().map(String::as_str));
+            GitCommand::in_repo(&dirs.worktree_root)
+                .anchored_git_dir(&dirs.git_dir)
+                .args([
+                    "--literal-pathspecs",
+                    "rm",
+                    "-f",
+                    "-q",
+                    "--ignore-unmatch",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ])
+                .stdin_bytes(stdin_paths)
+                .run_checked()?;
         }
         for p in &untracked_paths {
             let target = resolve_nofollow_leaf(&dirs.worktree_root, p)?;
@@ -798,19 +860,112 @@ pub fn load_shelf_file_diff(
         )));
     };
 
-    let raw_diff = if rec.is_untracked {
+    let raw_diff: Vec<u8> = if rec.is_untracked {
         let clean_rel = validate_worktree_relative_path(&rec.path)?;
         let stored = shelf_dir.join("untracked").join(&clean_rel);
-        let content = std::fs::read_to_string(&stored)
+        let bytes = std::fs::read(&stored)
             .map_err(|e| CoreError::io("reading shelved untracked file", e))?;
-        synthesize_added_file_diff(&rec.path, &content)
+        match std::str::from_utf8(&bytes) {
+            Ok(content) if !bytes.contains(&0) => {
+                synthesize_added_file_diff(&rec.path, content).into_bytes()
+            }
+            _ => format!(
+                "diff --git a/{p} b/{p}\nnew file mode 100644\nBinary files /dev/null and b/{p} differ\n",
+                p = rec.path
+            )
+            .into_bytes(),
+        }
     } else {
         let patch_path = shelf_dir.join("patches").join(format!("{idx}.patch"));
-        std::fs::read_to_string(&patch_path)
-            .map_err(|e| CoreError::io("reading shelved file patch", e))?
+        std::fs::read(&patch_path).map_err(|e| CoreError::io("reading shelved file patch", e))?
     };
 
-    Ok(parse_unified_diff(file_path, raw_diff.as_bytes(), *opts))
+    Ok(parse_unified_diff(file_path, &raw_diff, *opts))
+}
+
+/// Applies a shelf patch file via `git apply --3way`, checking for conflicts/unmerged entries
+/// before ever considering a fallback so `--3way` conflicts are never clobbered by plain `git apply`.
+fn apply_shelf_patch_file(dirs: &ResolvedGitDirs, patch_path: &Path) -> CoreResult<()> {
+    let three_way = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .args(["apply", "--3way"])
+        .arg(patch_path)
+        .output()?;
+    if three_way.success() {
+        return Ok(());
+    }
+
+    let stderr = three_way.stderr_lossy();
+    let unmerged = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only()
+        .args(["ls-files", "-u"])
+        .output()
+        .map_or_else(|_| String::new(), |o| o.stdout_lossy());
+    let in_progress_conflict = detect_in_progress_op(&dirs.worktree_root)
+        .ok()
+        .flatten()
+        .is_some_and(|op| !op.conflicted_files.is_empty());
+    let left_conflicts =
+        !unmerged.trim().is_empty() || in_progress_conflict || stderr.contains("with conflicts");
+
+    if left_conflicts {
+        return Err(CoreError::GitCommandFailed {
+            command: "git apply --3way".to_string(),
+            exit_code: three_way.exit_code,
+            stderr: format!(
+                "Shelf patch applied with merge conflicts — resolve them in Conflict Resolver (shelf was kept intact).\n{}",
+                redact_sensitive_text(stderr.trim())
+            ),
+        });
+    }
+
+    // Only fall back to plain `git apply` when `--3way` refused without modifying files due to
+    // missing index/blob context (e.g., unborn repository or missing base blobs).
+    if stderr.contains("does not exist in index") || stderr.contains("lacks necessary blobs") {
+        GitCommand::in_repo(&dirs.worktree_root)
+            .anchored_git_dir(&dirs.git_dir)
+            .args(["apply"])
+            .arg(patch_path)
+            .run_checked()?;
+        return Ok(());
+    }
+
+    Err(CoreError::GitCommandFailed {
+        command: "git apply --3way".to_string(),
+        exit_code: three_way.exit_code,
+        stderr: redact_sensitive_text(stderr.trim()),
+    })
+}
+
+/// Copies a shelved untracked file back to `dst` using atomic `create_new(true)` so existing
+/// local files or symlinks are never silently overwritten.
+fn restore_untracked_file_no_clobber(src: &Path, dst: &Path, rel_path: &str) -> CoreResult<()> {
+    if let Some(parent) = dst.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| CoreError::io("creating parent dir for restored file", e))?;
+    }
+    let mut src_file =
+        File::open(src).map_err(|e| CoreError::io("opening shelved untracked file", e))?;
+    let mut dst_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                CoreError::invalid_input(format!(
+                    "cannot restore shelved untracked file `{rel_path}` because a file already exists at that path"
+                ))
+            } else {
+                CoreError::io("creating restored untracked file", e)
+            }
+        })?;
+    if let Err(e) = io::copy(&mut src_file, &mut dst_file) {
+        drop(dst_file);
+        let _ = std::fs::remove_file(dst);
+        return Err(CoreError::io("restoring shelved untracked file", e));
+    }
+    Ok(())
 }
 
 /// Restores a Patch Shelf bundle back into the working tree (`git apply --3way` for tracked
@@ -829,10 +984,16 @@ pub fn restore_shelf(repo_root: &Path, shelf_id: &str, keep_shelf: bool) -> Core
     let entry: ShelfEntry = serde_json::from_str(&meta_raw)
         .map_err(|e| CoreError::persistence("parsing shelf meta.json", e.to_string()))?;
 
-    // Validate all untracked target paths upfront before mutating the worktree.
+    // Validate all untracked target paths and reject overwriting existing local files upfront.
     for rec in &entry.files {
         if rec.is_untracked {
-            let _ = resolve_nofollow_leaf(&dirs.worktree_root, &rec.path)?;
+            let dst = resolve_nofollow_leaf(&dirs.worktree_root, &rec.path)?;
+            if std::fs::symlink_metadata(&dst).is_ok() {
+                return Err(CoreError::invalid_input(format!(
+                    "cannot restore shelved untracked file `{}` because a file already exists at that path",
+                    rec.path
+                )));
+            }
         }
     }
 
@@ -841,18 +1002,7 @@ pub fn restore_shelf(repo_root: &Path, shelf_id: &str, keep_shelf: bool) -> Core
         let meta = std::fs::metadata(&combined_patch)
             .map_err(|e| CoreError::io("stat combined shelf patch", e))?;
         if meta.len() > 0 {
-            let three_way = GitCommand::in_repo(&dirs.worktree_root)
-                .anchored_git_dir(&dirs.git_dir)
-                .args(["apply", "--3way"])
-                .arg(&combined_patch)
-                .output()?;
-            if !three_way.success() {
-                GitCommand::in_repo(&dirs.worktree_root)
-                    .anchored_git_dir(&dirs.git_dir)
-                    .args(["apply"])
-                    .arg(&combined_patch)
-                    .run_checked()?;
-            }
+            apply_shelf_patch_file(&dirs, &combined_patch)?;
         }
     }
 
@@ -862,12 +1012,7 @@ pub fn restore_shelf(repo_root: &Path, shelf_id: &str, keep_shelf: bool) -> Core
             let src = shelf_dir.join("untracked").join(&clean_rel);
             let dst = resolve_nofollow_leaf(&dirs.worktree_root, &rec.path)?;
             if src.is_file() {
-                if let Some(parent) = dst.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| CoreError::io("creating parent dir for restored file", e))?;
-                }
-                std::fs::copy(&src, &dst)
-                    .map_err(|e| CoreError::io("restoring shelved untracked file", e))?;
+                restore_untracked_file_no_clobber(&src, &dst, &rec.path)?;
             }
         }
     }
@@ -919,10 +1064,16 @@ pub fn restore_shelf_files(
         ));
     }
 
-    // Validate all untracked destinations upfront before mutating disk.
+    // Validate all untracked destinations and ensure no existing local file will be clobbered.
     for (_, rec) in &matched {
         if rec.is_untracked {
-            let _ = resolve_nofollow_leaf(&dirs.worktree_root, &rec.path)?;
+            let dst = resolve_nofollow_leaf(&dirs.worktree_root, &rec.path)?;
+            if std::fs::symlink_metadata(&dst).is_ok() {
+                return Err(CoreError::invalid_input(format!(
+                    "cannot restore shelved untracked file `{}` because a file already exists at that path",
+                    rec.path
+                )));
+            }
         }
     }
 
@@ -933,29 +1084,13 @@ pub fn restore_shelf_files(
             let src = shelf_dir.join("untracked").join(&clean_rel);
             let dst = resolve_nofollow_leaf(&dirs.worktree_root, &rec.path)?;
             if src.is_file() {
-                if let Some(parent) = dst.parent() {
-                    std::fs::create_dir_all(parent)
-                        .map_err(|e| CoreError::io("creating parent dir for restored file", e))?;
-                }
-                std::fs::copy(&src, &dst)
-                    .map_err(|e| CoreError::io("restoring shelved untracked file", e))?;
+                restore_untracked_file_no_clobber(&src, &dst, &rec.path)?;
                 restored_count += 1;
             }
         } else {
             let patch_path = shelf_dir.join("patches").join(format!("{idx}.patch"));
             if patch_path.is_file() && std::fs::metadata(&patch_path).is_ok_and(|m| m.len() > 0) {
-                let three_way = GitCommand::in_repo(&dirs.worktree_root)
-                    .anchored_git_dir(&dirs.git_dir)
-                    .args(["apply", "--3way"])
-                    .arg(&patch_path)
-                    .output()?;
-                if !three_way.success() {
-                    GitCommand::in_repo(&dirs.worktree_root)
-                        .anchored_git_dir(&dirs.git_dir)
-                        .args(["apply"])
-                        .arg(&patch_path)
-                        .run_checked()?;
-                }
+                apply_shelf_patch_file(&dirs, &patch_path)?;
                 restored_count += 1;
             }
         }
@@ -1159,6 +1294,118 @@ mod tests {
         .unwrap();
         assert_eq!(count_all, 2);
         assert!(list_shelves(&root).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn shelf_preserves_binary_patches_reverts_added_files_detects_3way_conflicts_and_no_clobber() {
+        let root = mk_repo("binary_added_conflict");
+        let original_bin: Vec<u8> =
+            vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff];
+        let modified_bin: Vec<u8> = vec![
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xde, 0xad, 0xbe, 0xef,
+        ];
+        let latin1_orig: Vec<u8> = b"header\ncaf\xe9 \xff old\n".to_vec();
+        let latin1_mod: Vec<u8> = b"header\ncaf\xe9 \xff \x80 new\n".to_vec();
+
+        fs::write(root.join("img.bin"), &original_bin).unwrap();
+        fs::write(root.join("latin1.txt"), &latin1_orig).unwrap();
+        fs::write(root.join("conflict.txt"), "line1\nbase\nline3\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "base"]);
+
+        // 1. Binary + non-UTF-8 text + staged Added file + untracked file shelved with revert=true.
+        fs::write(root.join("img.bin"), &modified_bin).unwrap();
+        fs::write(root.join("latin1.txt"), &latin1_mod).unwrap();
+        fs::write(root.join("staged_added.txt"), "newly staged file\n").unwrap();
+        git(&root, &["add", "staged_added.txt"]);
+        fs::write(root.join("local_note.txt"), "shelved untracked\n").unwrap();
+
+        let shelf = shelve_selected_files(
+            &root,
+            "binary and added",
+            &[
+                "img.bin".to_string(),
+                "latin1.txt".to_string(),
+                "staged_added.txt".to_string(),
+                "local_note.txt".to_string(),
+            ],
+            true,
+        )
+        .expect("shelve binary + added + untracked");
+
+        // Verify revert restored tracked files and removed both staged_added and untracked.
+        assert_eq!(fs::read(root.join("img.bin")).unwrap(), original_bin);
+        assert_eq!(fs::read(root.join("latin1.txt")).unwrap(), latin1_orig);
+        assert!(!root.join("staged_added.txt").exists());
+        assert!(!root.join("local_note.txt").exists());
+        assert!(read_working_tree_status(&root).unwrap().entries.is_empty());
+
+        // Previewing a non-UTF-8 patch in shelf must succeed without UTF-8 I/O failure.
+        let _ = load_shelf_file_diff(&root, &shelf.id, "latin1.txt", &DiffOptions::default())
+            .expect("load non-UTF-8 shelf file diff");
+
+        // 2. Existing local file at untracked destination must block restore (no silent overwrite!).
+        fs::write(root.join("local_note.txt"), "precious local work\n").unwrap();
+        let clobber_err = restore_shelf(&root, &shelf.id, false);
+        assert!(
+            matches!(clobber_err, Err(CoreError::InvalidInput { .. })),
+            "restore must refuse to overwrite existing local file: {clobber_err:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("local_note.txt")).unwrap(),
+            "precious local work\n"
+        );
+        assert_eq!(list_shelves(&root).unwrap().len(), 1);
+        fs::remove_file(root.join("local_note.txt")).unwrap();
+
+        // 3. Clean restore must reproduce binary and non-UTF-8 bytes byte-for-byte.
+        restore_shelf(&root, &shelf.id, false).expect("restore binary shelf");
+        assert_eq!(fs::read(root.join("img.bin")).unwrap(), modified_bin);
+        assert_eq!(fs::read(root.join("latin1.txt")).unwrap(), latin1_mod);
+        assert_eq!(
+            fs::read_to_string(root.join("staged_added.txt")).unwrap(),
+            "newly staged file\n"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("local_note.txt")).unwrap(),
+            "shelved untracked\n"
+        );
+
+        // 4. Conflicting `--3way` restore must detect conflict, keep shelf, and leave conflict markers.
+        git(&root, &["checkout", "HEAD", "--", "img.bin", "latin1.txt"]);
+        let _ = fs::remove_file(root.join("staged_added.txt"));
+        let _ = fs::remove_file(root.join("local_note.txt"));
+        fs::write(root.join("conflict.txt"), "line1\nshelved change\nline3\n").unwrap();
+        let conflict_shelf =
+            shelve_selected_files(&root, "conflict shelf", &["conflict.txt".to_string()], true)
+                .expect("shelve conflict.txt");
+
+        // Commit a conflicting change on conflict.txt before restoring shelf.
+        fs::write(root.join("conflict.txt"), "line1\nmainline change\nline3\n").unwrap();
+        git(&root, &["add", "conflict.txt"]);
+        git(&root, &["commit", "-m", "diverging edit"]);
+
+        let conflict_res = restore_shelf(&root, &conflict_shelf.id, false);
+        let Err(CoreError::GitCommandFailed { stderr, .. }) = conflict_res else {
+            panic!("expected conflict error from restore_shelf, got {conflict_res:?}");
+        };
+        assert!(
+            stderr.contains("merge conflicts"),
+            "expected explicit merge-conflict message, got: {stderr}"
+        );
+        assert_eq!(
+            list_shelves(&root).unwrap().len(),
+            1,
+            "shelf must be preserved when --3way leaves conflicts"
+        );
+        let conflicted_text = fs::read_to_string(root.join("conflict.txt")).unwrap();
+        assert!(
+            conflicted_text.contains("<<<<<<<") && conflicted_text.contains(">>>>>>>"),
+            "conflict markers from --3way must remain intact: {conflicted_text}"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

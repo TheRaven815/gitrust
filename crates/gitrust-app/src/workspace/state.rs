@@ -147,3 +147,132 @@ pub(crate) struct UpdaterUi {
     pub(crate) state: updater_ui::AppUpdateState,
     pub(crate) auto_check_generation: u64,
 }
+
+/// Monotonic sequence counters guarding asynchronous UI requests against stale or cross-repo
+/// responses.
+#[cfg(any(feature = "gui", test))]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct AsyncRequestSeqs {
+    pub(crate) repo_list_reload: u64,
+    pub(crate) sync_op: u64,
+    pub(crate) smart_push: u64,
+    pub(crate) commit_preview: u64,
+    pub(crate) push_tag_probe: u64,
+    pub(crate) op_preview: u64,
+    pub(crate) nested_scan: u64,
+    pub(crate) batch_fetch: u64,
+    pub(crate) conflict_load: u64,
+    pub(crate) stash_preview: u64,
+    pub(crate) stash_diff: u64,
+    pub(crate) multi_commit: u64,
+    pub(crate) file_history: u64,
+    pub(crate) compare: u64,
+    pub(crate) compare_file_diff: u64,
+    pub(crate) github_context: u64,
+    pub(crate) github_pr_detail: u64,
+    pub(crate) github_cloneable: u64,
+    pub(crate) pr_template: u64,
+}
+
+#[cfg(any(feature = "gui", test))]
+impl AsyncRequestSeqs {
+    #[inline]
+    pub(crate) fn bump(slot: &mut u64) -> u64 {
+        *slot = slot.wrapping_add(1);
+        *slot
+    }
+
+    /// Invalidates every in-flight repo-scoped asynchronous request when switching repositories.
+    pub(crate) fn invalidate_repo_scoped(&mut self) {
+        Self::bump(&mut self.smart_push);
+        Self::bump(&mut self.commit_preview);
+        Self::bump(&mut self.push_tag_probe);
+        Self::bump(&mut self.op_preview);
+        Self::bump(&mut self.nested_scan);
+        Self::bump(&mut self.conflict_load);
+        Self::bump(&mut self.stash_preview);
+        Self::bump(&mut self.stash_diff);
+        Self::bump(&mut self.multi_commit);
+        Self::bump(&mut self.file_history);
+        Self::bump(&mut self.compare);
+        Self::bump(&mut self.compare_file_diff);
+        Self::bump(&mut self.github_context);
+        Self::bump(&mut self.github_pr_detail);
+        Self::bump(&mut self.pr_template);
+    }
+}
+
+/// Evaluates whether a refresh phase callback belongs to the current generation and active repo,
+/// returning `true` if it should apply its snapshot and clearing `refresh_in_flight` /
+/// `refresh_pending` on same-generation repo mismatch so coalesced refreshes never lock up.
+#[cfg(any(feature = "gui", test))]
+pub(crate) fn accept_refresh_phase(
+    current_generation: u64,
+    callback_generation: u64,
+    active_repo_matches: bool,
+    refresh_in_flight: &mut bool,
+    refresh_pending: &mut bool,
+) -> bool {
+    if current_generation != callback_generation {
+        return false;
+    }
+    if !active_repo_matches {
+        *refresh_in_flight = false;
+        *refresh_pending = false;
+        return false;
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accept_refresh_phase_clears_flight_flags_when_active_repo_vanishes_in_same_generation() {
+        let mut in_flight = true;
+        let mut pending = true;
+        let accepted = accept_refresh_phase(7, 7, false, &mut in_flight, &mut pending);
+        assert!(!accepted);
+        assert!(!in_flight);
+        assert!(!pending);
+    }
+
+    #[test]
+    fn accept_refresh_phase_keeps_newer_generation_in_flight_flags_intact() {
+        let mut in_flight = true;
+        let mut pending = true;
+        let accepted = accept_refresh_phase(8, 7, false, &mut in_flight, &mut pending);
+        assert!(!accepted);
+        assert!(in_flight);
+        assert!(pending);
+    }
+
+    #[test]
+    fn invalidate_repo_scoped_advances_all_repo_sequences_without_touching_global_ones() {
+        let mut seqs = AsyncRequestSeqs::default();
+        let before = seqs.clone();
+        seqs.invalidate_repo_scoped();
+
+        assert_eq!(seqs.repo_list_reload, before.repo_list_reload);
+        assert_eq!(seqs.sync_op, before.sync_op);
+        assert_eq!(seqs.batch_fetch, before.batch_fetch);
+        assert_eq!(seqs.github_cloneable, before.github_cloneable);
+
+        assert_ne!(seqs.smart_push, before.smart_push);
+        assert_ne!(seqs.commit_preview, before.commit_preview);
+        assert_ne!(seqs.push_tag_probe, before.push_tag_probe);
+        assert_ne!(seqs.op_preview, before.op_preview);
+        assert_ne!(seqs.nested_scan, before.nested_scan);
+        assert_ne!(seqs.conflict_load, before.conflict_load);
+        assert_ne!(seqs.stash_preview, before.stash_preview);
+        assert_ne!(seqs.stash_diff, before.stash_diff);
+        assert_ne!(seqs.multi_commit, before.multi_commit);
+        assert_ne!(seqs.file_history, before.file_history);
+        assert_ne!(seqs.compare, before.compare);
+        assert_ne!(seqs.compare_file_diff, before.compare_file_diff);
+        assert_ne!(seqs.github_context, before.github_context);
+        assert_ne!(seqs.github_pr_detail, before.github_pr_detail);
+        assert_ne!(seqs.pr_template, before.pr_template);
+    }
+}

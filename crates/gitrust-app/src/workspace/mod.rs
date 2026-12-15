@@ -41,12 +41,12 @@ use gitrust_core::{
     AutoFetchScheduler, BlameLine, BlockUndoStack, CancellationToken, CheckoutDirtyStrategy,
     CiStatusSummary, CommitDraftStore, CommitRecord, CompareSummary, ComputedDiff, CoreRuntime,
     DetailedStashEntry, DetectedEditor, DetectedTerminal, DiffOptions, FileGutterDiff,
-    FocusRefreshGuard, GitHubRemoteId,
-    GitHubRepoInfo, HighlightedDiff, HistoryScope, InProgressOpState, LfsStatus, Locale,
-    LocalePreference, NestedRepoRecord, PrFilter, PreferencesStore, ProjectFileEntry,
-    PullRequestDetail, PullRequestSummary, RecentCommitMessage, RegistryHandle, RemoteInfo,
-    RepoFileWatcher, RepoGroup, ShelfEntry, StagingMode, StashLayerKind, StashLayerPreview,
-    SubmoduleInfo, ThemeMode, ThreeWayConflict, UnifiedSelection, WorktreeId, active_locale,
+    FocusRefreshGuard, GitHubRemoteId, GitHubRepoInfo, HighlightedDiff, HistoryScope,
+    InProgressOpState, LfsStatus, Locale, LocalePreference, NestedRepoRecord, PrFilter,
+    PreferencesStore, ProjectFileEntry, PullRequestDetail, PullRequestSummary, RecentCommitMessage,
+    RegistryHandle, RemoteInfo, RepoFileWatcher, RepoGroup, ShelfEntry, StagingMode,
+    StashLayerKind, StashLayerPreview, SubmoduleInfo, ThemeMode, ThreeWayConflict,
+    UnifiedSelection, WorktreeId, active_locale,
 };
 
 #[cfg(feature = "gui")]
@@ -90,7 +90,9 @@ use crate::workspace::model::{
     RefKind, RepoSummary, SidebarTab, StashItem, SyncActivity, WorkspaceLayoutState,
 };
 #[cfg(feature = "gui")]
-use crate::workspace::state::{ChangesUi, EditorUi, HistoryUi, SidebarUi, UpdaterUi, WorktreesUi};
+use crate::workspace::state::{
+    AsyncRequestSeqs, ChangesUi, EditorUi, HistoryUi, SidebarUi, UpdaterUi, WorktreesUi,
+};
 
 /// Active pointer drag target for resizing cockpit panels.
 #[cfg(feature = "gui")]
@@ -118,6 +120,8 @@ pub struct CockpitWorkspace {
     pub(crate) watch_dirty: Arc<AtomicBool>,
     pub(crate) auto_fetch: Option<AutoFetchScheduler>,
     pub(crate) active_cancel: Option<CancellationToken>,
+    pub(crate) active_sync_id: Option<u64>,
+    pub(crate) async_seqs: AsyncRequestSeqs,
     pub(crate) refresh_generation: u64,
     pub(crate) refresh_in_flight: bool,
     pub(crate) refresh_pending: bool,
@@ -190,7 +194,7 @@ pub struct CockpitWorkspace {
     pub(crate) active_pr_detail: Option<PullRequestDetail>,
     pub(crate) selected_pr_file_idx: usize,
     pub(crate) ci_by_ref: HashMap<String, CiStatusSummary>,
-    pub(crate) github_loading: bool,
+    pub(crate) github_loading_count: usize,
     pub(crate) github_error: Option<String>,
 
     // Multi-Repo Groups, Nested Repos, Conflicts, Stash/Shelf, Analysis & Repo Mgmt
@@ -477,32 +481,32 @@ impl CockpitWorkspace {
                 cx.notify();
             }
         }));
+        subscriptions.push(cx.subscribe(
+            &editor_buffer_input,
+            |this, field, event, cx| match event {
+                TextFieldEvent::Changed(_) => {
+                    let dirty = this.editor.edit_mode
+                        && this.editor.file_path.is_some()
+                        && field.read(cx).text() != this.editor.file_content.as_str();
+                    this.editor.dirty = dirty;
+                    this.schedule_editor_preview(cx);
+                    this.refresh_editor_matches(cx);
+                    cx.notify();
+                }
+                TextFieldEvent::GutterMarkerClicked(line) => {
+                    this.preview_editor_hunk_for_line(*line, cx);
+                }
+                TextFieldEvent::Submitted(_) => {}
+            },
+        ));
         subscriptions.push(
-            cx.subscribe(
-                &editor_buffer_input,
-                |this, field, event, cx| match event {
-                    TextFieldEvent::Changed(_) => {
-                        let dirty = this.editor.edit_mode
-                            && this.editor.file_path.is_some()
-                            && field.read(cx).text() != this.editor.file_content.as_str();
-                        this.editor.dirty = dirty;
-                        this.schedule_editor_preview(cx);
-                        this.refresh_editor_matches(cx);
-                        cx.notify();
-                    }
-                    TextFieldEvent::GutterMarkerClicked(line) => {
-                        this.preview_editor_hunk_for_line(*line, cx);
-                    }
-                    TextFieldEvent::Submitted(_) => {}
-                },
-            ),
+            cx.subscribe(&project_search_input, |this, field, event, cx| {
+                if matches!(event, TextFieldEvent::Changed(_)) {
+                    let query = field.read(cx).text().to_string();
+                    this.search_project_tree(&query, cx);
+                }
+            }),
         );
-        subscriptions.push(cx.subscribe(&project_search_input, |this, field, event, cx| {
-            if matches!(event, TextFieldEvent::Changed(_)) {
-                let query = field.read(cx).text().to_string();
-                this.search_project_tree(&query, cx);
-            }
-        }));
         subscriptions.push(cx.subscribe(&repo_filter_input, |_, _, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe(&worktree_filter_input, |_, _, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe_in(
@@ -643,6 +647,8 @@ impl CockpitWorkspace {
             watch_dirty,
             auto_fetch,
             active_cancel: None,
+            active_sync_id: None,
+            async_seqs: AsyncRequestSeqs::default(),
             refresh_generation: 0,
             refresh_in_flight: false,
             refresh_pending: false,
@@ -795,7 +801,7 @@ impl CockpitWorkspace {
             active_pr_detail: None,
             selected_pr_file_idx: 0,
             ci_by_ref: HashMap::new(),
-            github_loading: false,
+            github_loading_count: 0,
             github_error: None,
             repo_groups: Vec::new(),
             group_memberships: HashMap::new(),
@@ -961,11 +967,71 @@ impl CockpitWorkspace {
         self.switch_repo_unchecked(index, cx);
     }
 
+    pub(crate) fn is_github_loading(&self) -> bool {
+        self.github_loading_count > 0
+    }
+
     pub(crate) fn switch_repo_unchecked(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.repos.len() {
             self.persist_active_commit_draft(cx);
             self.active_repo_idx = index;
             self.worktrees.active_override = None;
+            self.async_seqs.invalidate_repo_scoped();
+            self.diff_load_seq = self.diff_load_seq.wrapping_add(1);
+            self.history.load_seq = self.history.load_seq.wrapping_add(1);
+            self.history.detail_seq = self.history.detail_seq.wrapping_add(1);
+            self.active_working_diff = None;
+            self.active_commit_diff = None;
+            self.active_diff_highlight = None;
+            self.active_github_remote = None;
+            self.active_github_repo_info = None;
+            self.pull_requests.clear();
+            self.selected_pr_number = None;
+            self.active_pr_detail = None;
+            self.ci_by_ref.clear();
+            self.github_error = None;
+            self.active_conflict_path = None;
+            self.active_conflict = None;
+            self.selected_stash_preview = None;
+            self.selected_stash_file = None;
+            self.selected_shelf_id = None;
+            self.selected_shelf_files.clear();
+            self.active_stash_diff = None;
+            self.file_history_path = None;
+            self.file_history_commits.clear();
+            self.file_blame_lines.clear();
+            self.compare_summary = None;
+            self.compare_selected_file = None;
+            self.compare_file_diff = None;
+            if matches!(
+                self.overlay,
+                Some(
+                    ActiveOverlay::SmartPushDialog { .. }
+                        | ActiveOverlay::CommitReviewDialog { .. }
+                        | ActiveOverlay::MergeDialog { .. }
+                        | ActiveOverlay::RebaseDialog { .. }
+                        | ActiveOverlay::InteractiveRebaseDialog { .. }
+                        | ActiveOverlay::CherryPickDialog { .. }
+                        | ActiveOverlay::ResetDialog { .. }
+                        | ActiveOverlay::WorktreeSyncDialog { .. }
+                        | ActiveOverlay::CreateWorktreeDialog { .. }
+                        | ActiveOverlay::RemoveWorktreeDialog { .. }
+                        | ActiveOverlay::BranchDialog { .. }
+                        | ActiveOverlay::PushTagDialog { .. }
+                        | ActiveOverlay::RemoteDialog { .. }
+                        | ActiveOverlay::SaveStashDialog { .. }
+                        | ActiveOverlay::StashBranchDialog { .. }
+                        | ActiveOverlay::ShelveFilesDialog { .. }
+                        | ActiveOverlay::ExtractCommitFileDialog { .. }
+                        | ActiveOverlay::PublishGitHubDialog { .. }
+                        | ActiveOverlay::CreatePrDialog { .. }
+                        | ActiveOverlay::ForkSyncConflictDialog { .. }
+                        | ActiveOverlay::NestedReposConfirmDialog { .. }
+                )
+            ) {
+                self.overlay = None;
+                self.modal_subscriptions.clear();
+            }
             self.history.selected_commit_indices.clear();
             self.history.multi_commit_summary = None;
             self.project_files.clear();
@@ -2591,8 +2657,12 @@ impl CockpitWorkspace {
                 let is_tr = active_locale() == Locale::Tr;
                 let tracked_count = entries.iter().filter(|e| !e.is_untracked).count();
                 let untracked_count = entries.iter().filter(|e| e.is_untracked).count();
-                let effective_count =
-                    tracked_count + if include_untracked { untracked_count } else { 0 };
+                let effective_count = tracked_count
+                    + if include_untracked {
+                        untracked_count
+                    } else {
+                        0
+                    };
                 let can_confirm = effective_count > 0;
                 let accent = palette.danger.gpui();
 
@@ -2600,7 +2670,9 @@ impl CockpitWorkspace {
                     if scope_is_selected {
                         format!("Seçili Değişiklikleri Geri Al ({effective_count} dosya)")
                     } else {
-                        format!("Tüm Çalışma Ağacı Değişikliklerini Geri Al ({effective_count} dosya)")
+                        format!(
+                            "Tüm Çalışma Ağacı Değişikliklerini Geri Al ({effective_count} dosya)"
+                        )
                     }
                 } else if scope_is_selected {
                     format!("Discard Selected Changes ({effective_count} file(s))")
@@ -3113,49 +3185,43 @@ impl CockpitWorkspace {
             .cloned()
             .collect();
 
-        let filter_pill = |id: &'static str,
-                           target: NoticeLogFilter,
-                           label: String,
-                           accent: gpui::Rgba| {
-            let active = filter == target;
-            div()
-                .id(id)
-                .px(px(8.0))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .bg(if active {
-                    palette.active.gpui()
-                } else {
-                    palette.card.gpui()
-                })
-                .border_1()
-                .border_color(if active {
-                    accent
-                } else {
-                    palette.border.gpui()
-                })
-                .text_size(px(11.0))
-                .font_weight(if active {
-                    gpui::FontWeight::SEMIBOLD
-                } else {
-                    gpui::FontWeight::NORMAL
-                })
-                .text_color(if active {
-                    accent
-                } else {
-                    palette.muted.gpui()
-                })
-                .cursor_pointer()
-                .hover(|s| s.bg(palette.hover.gpui()))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _, _, cx| {
-                        this.overlay = Some(ActiveOverlay::NoticeLogDialog { filter: target });
-                        cx.notify();
-                    }),
-                )
-                .child(label)
-        };
+        let filter_pill =
+            |id: &'static str, target: NoticeLogFilter, label: String, accent: gpui::Rgba| {
+                let active = filter == target;
+                div()
+                    .id(id)
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(5.0))
+                    .bg(if active {
+                        palette.active.gpui()
+                    } else {
+                        palette.card.gpui()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        accent
+                    } else {
+                        palette.border.gpui()
+                    })
+                    .text_size(px(11.0))
+                    .font_weight(if active {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(if active { accent } else { palette.muted.gpui() })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.hover.gpui()))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            this.overlay = Some(ActiveOverlay::NoticeLogDialog { filter: target });
+                            cx.notify();
+                        }),
+                    )
+                    .child(label)
+            };
 
         let mut list = div()
             .id("notice-log-list")
@@ -3516,9 +3582,12 @@ impl CockpitWorkspace {
                                                     .on_mouse_down(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
-                                                            this.status_bar.update(cx, |bar, cx| {
-                                                                bar.clear_errors(cx);
-                                                            });
+                                                            this.status_bar.update(
+                                                                cx,
+                                                                |bar, cx| {
+                                                                    bar.clear_errors(cx);
+                                                                },
+                                                            );
                                                             cx.notify();
                                                         }),
                                                     )

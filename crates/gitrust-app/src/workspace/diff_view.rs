@@ -1268,11 +1268,7 @@ impl CockpitWorkspace {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn render_diff_empty_state(
-        &self,
-        is_commit_diff: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    fn render_diff_empty_state(&self, is_commit_diff: bool, cx: &mut Context<Self>) -> gpui::Div {
         let palette = active_palette();
         let is_tr = active_locale() == Locale::Tr;
         let is_dark = palette.resolved.is_dark();
@@ -1332,17 +1328,14 @@ impl CockpitWorkspace {
                 );
 
                 if files.is_empty() {
-                    card = card
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.muted.gpui())
-                                .child(if is_tr {
-                                    "Bu commit'te değişen dosya bulunmuyor."
-                                } else {
-                                    "This commit has no changed files to display."
-                                }),
-                        )
+                    card =
+                        card.child(div().text_xs().text_color(palette.muted.gpui()).child(
+                            if is_tr {
+                                "Bu commit'te değişen dosya bulunmuyor."
+                            } else {
+                                "This commit has no changed files to display."
+                            },
+                        ))
                         .child(
                             div().flex().gap(px(6.0)).child(
                                 div()
@@ -1788,13 +1781,14 @@ impl CockpitWorkspace {
         let mode = self.diff_options.mode;
         let dark = palette.resolved.is_dark();
         let hl = if !diff.is_binary && diff.split_rows.len() <= 1_500 {
-            let key_matches = self.readonly_diff_highlight_key.as_ref().is_some_and(
-                |(fp, is_dark, path)| {
-                    *fp == diff.raw_diff_fingerprint
-                        && *is_dark == dark
-                        && path.as_str() == diff.path.as_str()
-                },
-            );
+            let key_matches =
+                self.readonly_diff_highlight_key
+                    .as_ref()
+                    .is_some_and(|(fp, is_dark, path)| {
+                        *fp == diff.raw_diff_fingerprint
+                            && *is_dark == dark
+                            && path.as_str() == diff.path.as_str()
+                    });
             if key_matches {
                 self.readonly_diff_highlight.clone()
             } else {

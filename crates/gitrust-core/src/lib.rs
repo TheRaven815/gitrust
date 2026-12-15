@@ -207,7 +207,8 @@ pub use updater::{
 };
 pub use watcher::{
     AutoFetchScheduler, AutoFetchScope, FocusRefreshDecision, FocusRefreshGuard, RepoFileWatcher,
-    WatchEventKind, classify_watch_path, should_ignore_watch_path,
+    WatchEventKind, classify_watch_path, classify_watch_path_in_repo, should_ignore_watch_path,
+    should_ignore_watch_path_in_repo,
 };
 pub use worktree::{
     PathRevision, ResolvedGitDirs, SyncCounts, SyncSnapshot, SyncStatus, UpstreamStatus,

@@ -330,8 +330,10 @@ pub fn checkout_branch(
     strategy: CheckoutDirtyStrategy,
 ) -> CoreResult<CheckoutOutcome> {
     let target = branch_name.trim();
-    if target.is_empty() {
-        return Err(CoreError::invalid_input("target branch name is empty"));
+    if target.is_empty() || target.starts_with('-') {
+        return Err(CoreError::invalid_input(
+            "target branch name cannot be empty or start with '-'",
+        ));
     }
     let dirs = resolve_git_dirs(repo_root)?;
     let lock = repo_write_lock(&dirs.common_dir);
@@ -343,6 +345,7 @@ pub fn checkout_branch(
     // branch via DWIM guessing or detaches HEAD on a remote ref/tag.
     let local_ref = format!("refs/heads/{target}");
     let exists = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(["show-ref", "--verify", "--quiet", &local_ref])
         .run_checked()
@@ -392,6 +395,7 @@ pub fn checkout_branch(
     }
 
     GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
         .args(["checkout", "--no-guess", target])
         .run_checked()?;
 
@@ -401,14 +405,15 @@ pub fn checkout_branch(
     })
 }
 
-/// Checks out a remote tracking branch (e.g., `origin/feature/x`) into a tracking local branch.
+/// Checks out a remote tracking branch (e.g., `origin/feature/x` or `team/origin/feature/x`)
+/// into a tracking local branch.
 pub fn checkout_remote_branch(
     repo_root: &Path,
     remote_ref: &str,
     local_name: Option<&str>,
 ) -> CoreResult<String> {
     let remote_ref = remote_ref.trim();
-    if remote_ref.is_empty() || !remote_ref.contains('/') || remote_ref.ends_with("/HEAD") {
+    if remote_ref.is_empty() || remote_ref.starts_with('-') || !remote_ref.contains('/') {
         return Err(CoreError::invalid_input(format!(
             "invalid remote branch reference `{remote_ref}`"
         )));
@@ -419,21 +424,39 @@ pub fn checkout_remote_branch(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+    let remotes = configured_remotes(&dirs.worktree_root);
+    let Some((remote_name, remote_branch)) = split_remote_ref_with_remotes(remote_ref, &remotes)
+    else {
+        return Err(CoreError::invalid_input(format!(
+            "invalid remote branch reference `{remote_ref}`"
+        )));
+    };
+    if remote_name.starts_with('-') || remote_branch == "HEAD" {
+        return Err(CoreError::invalid_input(format!(
+            "invalid remote branch reference `{remote_ref}`"
+        )));
+    }
+
     let derived_local = local_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map_or_else(
-            || {
-                remote_ref
-                    .split_once('/')
-                    .map_or(remote_ref, |(_, b)| b)
-                    .to_string()
-            },
-            str::to_string,
-        );
+        .map_or_else(|| remote_branch.to_string(), str::to_string);
+    if derived_local.is_empty() || derived_local.starts_with('-') {
+        return Err(CoreError::invalid_input(
+            "local branch name cannot be empty or start with '-'",
+        ));
+    }
 
+    let full_remote_ref = format!("refs/remotes/{remote_name}/{remote_branch}");
     GitCommand::in_repo(&dirs.worktree_root)
-        .args(["checkout", "--track", "-b", &derived_local, remote_ref])
+        .anchored_git_dir(&dirs.git_dir)
+        .args([
+            "checkout",
+            "--track",
+            "-b",
+            &derived_local,
+            &full_remote_ref,
+        ])
         .run_checked()?;
     Ok(derived_local)
 }
@@ -551,6 +574,48 @@ pub fn split_remote_ref_with_remotes<'a>(
         .filter(|(r, b)| !r.is_empty() && !b.is_empty())
 }
 
+fn normalize_linux_worktree_path(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() { "/" } else { trimmed }
+}
+
+fn worktree_holder_if_elsewhere_wsl(
+    wsl: &crate::wsl::WslPath,
+    worktree_root: &Path,
+    wt_path: &str,
+) -> Option<String> {
+    if normalize_linux_worktree_path(&wsl.linux_path) == normalize_linux_worktree_path(wt_path) {
+        return None;
+    }
+    let holder_unc = wsl.repository_path(wt_path);
+    if let (Ok(current), Ok(holder)) = (
+        std::fs::canonicalize(worktree_root),
+        std::fs::canonicalize(&holder_unc),
+    ) && current == holder
+    {
+        return None;
+    }
+    Some(holder_unc.to_string_lossy().into_owned())
+}
+
+fn worktree_holder_if_elsewhere(worktree_root: &Path, wt_path: &str) -> Option<String> {
+    if wt_path.is_empty() {
+        return None;
+    }
+    if let Some(wsl) = crate::wsl::for_repo(worktree_root) {
+        return worktree_holder_if_elsewhere_wsl(&wsl, worktree_root, wt_path);
+    }
+    let current =
+        std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
+    let holder = std::fs::canonicalize(Path::new(wt_path))
+        .unwrap_or_else(|_| Path::new(wt_path).to_path_buf());
+    if current == holder {
+        None
+    } else {
+        Some(wt_path.to_string())
+    }
+}
+
 fn branch_checked_out_elsewhere(
     worktree_root: &Path,
     git_dir: &Path,
@@ -564,18 +629,7 @@ fn branch_checked_out_elsewhere(
         .run_stdout_string()
         .ok()?;
     let wt_path = out.lines().next().map_or("", str::trim);
-    if wt_path.is_empty() {
-        return None;
-    }
-    let current =
-        std::fs::canonicalize(worktree_root).unwrap_or_else(|_| worktree_root.to_path_buf());
-    let holder = std::fs::canonicalize(Path::new(wt_path))
-        .unwrap_or_else(|_| Path::new(wt_path).to_path_buf());
-    if current == holder {
-        None
-    } else {
-        Some(wt_path.to_string())
-    }
+    worktree_holder_if_elsewhere(worktree_root, wt_path)
 }
 
 /// Sets or unsets the upstream tracking branch for a local branch (`--set-upstream-to` / `--unset-upstream`).
@@ -1987,6 +2041,120 @@ mod tests {
             .find(|b| b.name == "topic")
             .expect("topic ref2");
         assert!(topic_ref2.upstream.is_none());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wsl_worktree_holder_matches_current_repo_and_flags_other_worktrees() {
+        for unc in [
+            r"\\wsl.localhost\Ubuntu\home\user\repo",
+            r"\\wsl$\Ubuntu\home\user\repo",
+            r"\\?\UNC\wsl.localhost\Ubuntu\home\user\repo",
+        ] {
+            let root = Path::new(unc);
+            let wsl = crate::wsl::WslPath::from_windows(root).expect("parse wsl unc");
+            assert_eq!(
+                worktree_holder_if_elsewhere_wsl(&wsl, root, "/home/user/repo"),
+                None,
+                "active WSL worktree must not be flagged as elsewhere for {unc}"
+            );
+            assert_eq!(
+                worktree_holder_if_elsewhere_wsl(&wsl, root, "/home/user/repo/"),
+                None,
+                "trailing slash on active WSL worktree must still match for {unc}"
+            );
+            assert_eq!(
+                worktree_holder_if_elsewhere_wsl(&wsl, root, "/home/user/other-wt"),
+                Some(r"\\wsl.localhost\Ubuntu\home\user\other-wt".to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn checkout_remote_branch_handles_slashed_remotes_feat_head_and_rejects_flags() {
+        let (root, bare, work) = setup_repo_with_bare_remote("checkout_remote_slashed");
+
+        // Add a remote whose name itself contains `/`.
+        GitCommand::in_repo(&work)
+            .args(["remote", "add", "team/origin", bare.to_str().unwrap()])
+            .run_checked()
+            .expect("add slashed remote");
+
+        // Push `feat/login` and `feat/HEAD` to bare remote, then delete local copies.
+        for br in ["feat/login", "feat/HEAD"] {
+            GitCommand::in_repo(&work)
+                .args(["checkout", "-b", br])
+                .run_checked()
+                .expect("create br");
+            std::fs::write(work.join("branch.txt"), format!("{br}\n")).expect("write");
+            GitCommand::in_repo(&work)
+                .args(["add", "branch.txt"])
+                .run_checked()
+                .expect("add");
+            GitCommand::in_repo(&work)
+                .args(["commit", "-m", &format!("commit on {br}")])
+                .run_checked()
+                .expect("commit");
+            GitCommand::in_repo(&work)
+                .args(["push", "origin", br])
+                .run_checked()
+                .expect("push");
+            GitCommand::in_repo(&work)
+                .args(["checkout", "main"])
+                .run_checked()
+                .expect("back to main");
+            GitCommand::in_repo(&work)
+                .args(["branch", "-D", br])
+                .run_checked()
+                .expect("delete local");
+        }
+        GitCommand::in_repo(&work)
+            .args(["fetch", "--all"])
+            .run_checked()
+            .expect("fetch all");
+
+        // Slashed remote `team/origin/feat/login` must derive local `feat/login` (not `origin/feat/login`).
+        let local1 = checkout_remote_branch(&work, "team/origin/feat/login", None)
+            .expect("checkout slashed remote branch");
+        assert_eq!(local1, "feat/login");
+        let cur1 = GitCommand::in_repo(&work)
+            .args(["symbolic-ref", "--short", "HEAD"])
+            .run_stdout_string()
+            .expect("cur1");
+        assert_eq!(cur1.trim(), "feat/login");
+        let tracked_remote = GitCommand::in_repo(&work)
+            .args(["config", "--get", "branch.feat/login.remote"])
+            .run_stdout_string()
+            .expect("tracked remote");
+        assert_eq!(tracked_remote.trim(), "team/origin");
+
+        // Remote branch ending with `/HEAD` (`origin/feat/HEAD`) must NOT be confused with `origin/HEAD`.
+        let local2 = checkout_remote_branch(&work, "origin/feat/HEAD", None)
+            .expect("checkout origin/feat/HEAD");
+        assert_eq!(local2, "feat/HEAD");
+
+        // True remote HEAD symrefs and leading `-` flag injections must be rejected.
+        assert!(matches!(
+            checkout_remote_branch(&work, "origin/HEAD", None),
+            Err(CoreError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            checkout_remote_branch(&work, "team/origin/HEAD", None),
+            Err(CoreError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            checkout_remote_branch(&work, "--track/main", None),
+            Err(CoreError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            checkout_remote_branch(&work, "origin/main", Some("--orphan")),
+            Err(CoreError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            checkout_branch(&work, "--help", CheckoutDirtyStrategy::FailIfDirty),
+            Err(CoreError::InvalidInput { .. })
+        ));
 
         let _ = std::fs::remove_dir_all(&root);
     }

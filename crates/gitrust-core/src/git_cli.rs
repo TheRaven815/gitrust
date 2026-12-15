@@ -1,12 +1,14 @@
 //! Hardened native Git CLI runner that never hangs on terminal prompts or flashes Windows
 //! console windows.
 
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,6 +27,148 @@ const PROGRESS_MAX_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Minimum interval between progress UI notifications for the same phase.
 const PROGRESS_THROTTLE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Maximum time to wait for pipe-draining threads after killing a cancelled subprocess tree.
+const CANCEL_IO_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Bounded stderr collector for [`GitCommand::run_with_progress`] that filters pure progress
+/// lines out of error retention and keeps the *tail* (final 64 KiB) so late `fatal:` diagnostics
+/// are never dropped after long progress streams.
+struct ProgressStderrCollector {
+    non_progress_tail: VecDeque<u8>,
+    raw_tail: VecDeque<u8>,
+    line_buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl ProgressStderrCollector {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            non_progress_tail: VecDeque::new(),
+            raw_tail: VecDeque::new(),
+            line_buf: Vec::new(),
+            max_bytes,
+        }
+    }
+
+    fn push_tail(deque: &mut VecDeque<u8>, data: &[u8], max_bytes: usize) {
+        if max_bytes == 0 || data.is_empty() {
+            return;
+        }
+        if data.len() >= max_bytes {
+            deque.clear();
+            deque.extend(&data[data.len() - max_bytes..]);
+            return;
+        }
+        let overflow = (deque.len() + data.len()).saturating_sub(max_bytes);
+        if overflow > 0 {
+            deque.drain(..overflow);
+        }
+        deque.extend(data);
+    }
+
+    fn push_chunk<F>(&mut self, slice: &[u8], mut on_progress: F)
+    where
+        F: FnMut(GitProgress),
+    {
+        Self::push_tail(&mut self.raw_tail, slice, self.max_bytes);
+        for &b in slice {
+            if b == b'\r' || b == b'\n' {
+                self.flush_line(&mut on_progress);
+            } else if self.line_buf.len() < 4096 {
+                self.line_buf.push(b);
+            }
+        }
+    }
+
+    fn flush_line<F>(&mut self, on_progress: &mut F)
+    where
+        F: FnMut(GitProgress),
+    {
+        if self.line_buf.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(&self.line_buf);
+        if let Some(progress) = parse_git_progress_line(&text) {
+            on_progress(progress);
+        } else if !text.trim().is_empty() {
+            Self::push_tail(&mut self.non_progress_tail, &self.line_buf, self.max_bytes);
+            Self::push_tail(&mut self.non_progress_tail, b"\n", self.max_bytes);
+        }
+        self.line_buf.clear();
+    }
+
+    fn finish<F>(mut self, mut on_final_progress: F) -> Vec<u8>
+    where
+        F: FnMut(GitProgress),
+    {
+        self.flush_line(&mut on_final_progress);
+        let chosen = if self.non_progress_tail.is_empty() {
+            self.raw_tail
+        } else {
+            self.non_progress_tail
+        };
+        let mut bytes: Vec<u8> = chosen.into_iter().collect();
+        trim_leading_broken_utf8(&mut bytes);
+        truncate_utf8_cap(&mut bytes, self.max_bytes);
+        bytes
+    }
+}
+
+/// Drops any incomplete leading UTF-8 byte sequence left over after trimming from the front of a
+/// bounded tail buffer.
+fn trim_leading_broken_utf8(bytes: &mut Vec<u8>) {
+    let mut start = 0;
+    while start < bytes.len() && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+        start += 1;
+    }
+    if start > 0 {
+        bytes.drain(..start);
+    }
+}
+
+/// Terminates a spawned subprocess and all of its descendant processes (e.g., `ssh`,
+/// `git-remote-https`, credential helpers, or hooks) so inherited stdout/stderr pipes close.
+fn kill_process_tree(child: &mut Child) {
+    let pid = child.id();
+    #[cfg(windows)]
+    {
+        let taskkill = std::env::var_os("SystemRoot")
+            .map(|root| PathBuf::from(root).join("System32").join("taskkill.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("taskkill.exe"));
+        let mut tk = Command::new(taskkill);
+        tk.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_background_command(&mut tk);
+        let _ = tk.status();
+    }
+    #[cfg(unix)]
+    {
+        let mut killer = Command::new("kill");
+        killer
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let _ = killer.status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn wait_io_thread_bounded<T>(
+    rx: &mpsc::Receiver<T>,
+    handle: thread::JoinHandle<()>,
+    deadline: Instant,
+) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if rx.recv_timeout(remaining).is_ok() {
+        let _ = handle.join();
+    }
+}
 
 /// Inherited `GIT_*` environment variables scrubbed from every child process so external hooks,
 /// shells, or parent repos can never redirect Git operations to the wrong repository or index.
@@ -730,33 +874,43 @@ impl GitCommand {
         }
 
         let mut cmd = self.build_std_command();
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let mut child = cmd.spawn().map_err(|e| self.map_spawn_error(&e))?;
 
-        let stdin_handle = if let Some(payload) = self.stdin_payload.clone() {
+        let stdin_worker = if let Some(payload) = self.stdin_payload.clone() {
             let stdin_pipe = child.stdin.take();
-            Some(thread::spawn(move || {
+            let (tx, rx) = mpsc::sync_channel(1);
+            let handle = thread::spawn(move || {
                 if let Some(mut pipe) = stdin_pipe {
                     let _ = pipe.write_all(&payload);
                 }
-            }))
+                let _ = tx.send(());
+            });
+            Some((handle, rx))
         } else {
             None
         };
 
         let mut stdout_pipe = child.stdout.take();
+        let (stdout_tx, stdout_rx) = mpsc::sync_channel(1);
         let stdout_handle = thread::spawn(move || {
-            if let Some(ref mut pipe) = stdout_pipe {
+            let buf = if let Some(ref mut pipe) = stdout_pipe {
                 let (buf, _, _, _) = read_capped_with_fingerprint(pipe, PROGRESS_MAX_STDOUT_BYTES);
                 buf
             } else {
                 Vec::new()
-            }
+            };
+            let _ = stdout_tx.send(buf);
         });
 
         let mut stderr_pipe = child.stderr.take();
+        let (stderr_tx, stderr_rx) = mpsc::sync_channel(1);
         let stderr_handle = thread::spawn(move || {
-            let mut full = Vec::new();
-            let mut line_buf = Vec::new();
+            let mut collector = ProgressStderrCollector::new(DEFAULT_MAX_STDERR_BYTES);
             let mut last_emit: Option<Instant> = None;
             let mut last_phase: Option<ProgressPhase> = None;
 
@@ -780,47 +934,24 @@ impl GitCommand {
                     match pipe.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
-                            let slice = &chunk[..n];
-                            if full.len() < DEFAULT_MAX_STDERR_BYTES {
-                                let take = n.min(DEFAULT_MAX_STDERR_BYTES - full.len());
-                                full.extend_from_slice(&slice[..take]);
-                            }
-                            for &b in slice {
-                                if b == b'\r' || b == b'\n' {
-                                    if !line_buf.is_empty() {
-                                        let text = String::from_utf8_lossy(&line_buf);
-                                        if let Some(progress) = parse_git_progress_line(&text) {
-                                            emit(progress);
-                                        }
-                                        line_buf.clear();
-                                    }
-                                } else if line_buf.len() < 4096 {
-                                    line_buf.push(b);
-                                }
-                            }
+                            collector.push_chunk(&chunk[..n], &mut emit);
                         }
                     }
                 }
-                if !line_buf.is_empty() {
-                    let text = String::from_utf8_lossy(&line_buf);
-                    if let Some(progress) = parse_git_progress_line(&text) {
-                        on_progress(progress);
-                    }
-                }
             }
-            truncate_utf8_cap(&mut full, DEFAULT_MAX_STDERR_BYTES);
-            full
+            let captured = collector.finish(&on_progress);
+            let _ = stderr_tx.send(captured);
         });
 
         let exit_status = loop {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = stdin_handle {
-                    let _ = h.join();
+                kill_process_tree(&mut child);
+                let deadline = Instant::now() + CANCEL_IO_DRAIN_TIMEOUT;
+                if let Some((handle, rx)) = stdin_worker {
+                    wait_io_thread_bounded(&rx, handle, deadline);
                 }
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
+                wait_io_thread_bounded(&stdout_rx, stdout_handle, deadline);
+                wait_io_thread_bounded(&stderr_rx, stderr_handle, deadline);
                 return Err(CoreError::Cancelled {
                     reason: format!("user cancelled `{}`", self.summary_label()),
                 });
@@ -835,11 +966,14 @@ impl GitCommand {
             }
         };
 
-        if let Some(h) = stdin_handle {
-            let _ = h.join();
+        if let Some((handle, rx)) = stdin_worker {
+            let _ = rx.recv();
+            let _ = handle.join();
         }
-        let stdout = stdout_handle.join().unwrap_or_default();
-        let stderr = stderr_handle.join().unwrap_or_default();
+        let stdout = stdout_rx.recv().unwrap_or_default();
+        let _ = stdout_handle.join();
+        let stderr = stderr_rx.recv().unwrap_or_default();
+        let _ = stderr_handle.join();
         let out = GitOutput {
             exit_code: exit_status.code(),
             stdout,
@@ -999,7 +1133,73 @@ mod tests {
         let parsed = parse_git_progress_line("remote: Türkçe hook: 42%").expect("progress");
         assert_eq!(parsed.percent, Some(42));
 
-        let cleaned = clean_progress_stderr("remote: Counting objects: 100%\nfatal: dosyaş%20 bulunamadı\n".as_bytes());
+        let cleaned = clean_progress_stderr(
+            "remote: Counting objects: 100%\nfatal: dosyaş%20 bulunamadı\n".as_bytes(),
+        );
         assert_eq!(cleaned, "fatal: dosyaş%20 bulunamadı");
+    }
+
+    #[test]
+    fn progress_stderr_collector_retains_tail_fatal_after_large_progress_stream() {
+        // 1. Over 100 KiB of `\r` progress lines followed by a late `fatal:` error must keep the error.
+        let mut collector = ProgressStderrCollector::new(DEFAULT_MAX_STDERR_BYTES);
+        let mut progress_count = 0usize;
+        let progress_chunk =
+            "Receiving objects:  50% (1000/2000), 12.00 MiB | 4.00 MiB/s\r".repeat(2000);
+        assert!(progress_chunk.len() > DEFAULT_MAX_STDERR_BYTES);
+        collector.push_chunk(progress_chunk.as_bytes(), |_| progress_count += 1);
+        collector.push_chunk(b"fatal: early EOF\nfatal: index-pack failed\n", |_| {
+            progress_count += 1
+        });
+        assert!(progress_count > 1000);
+        let captured = collector.finish(|_| {});
+        let cleaned = clean_progress_stderr(&captured);
+        assert!(
+            cleaned.contains("fatal: early EOF") && cleaned.contains("fatal: index-pack failed"),
+            "late fatal lines were lost: {cleaned}"
+        );
+
+        // 2. Over 100 KiB of non-progress lines must keep the *tail* (final 64 KiB) with valid UTF-8.
+        let mut noisy = ProgressStderrCollector::new(DEFAULT_MAX_STDERR_BYTES);
+        let warning_line = "remote: uyarı satırı — detaylı günlük kaydı\n";
+        let repeated = warning_line.repeat(2500);
+        assert!(repeated.len() > DEFAULT_MAX_STDERR_BYTES);
+        noisy.push_chunk(repeated.as_bytes(), |_| {});
+        noisy.push_chunk(b"fatal: pre-receive hook declined\n", |_| {});
+        let tail_bytes = noisy.finish(|_| {});
+        assert!(tail_bytes.len() <= DEFAULT_MAX_STDERR_BYTES);
+        let tail_text = std::str::from_utf8(&tail_bytes).expect("tail must be valid UTF-8");
+        assert!(
+            tail_text.ends_with("fatal: pre-receive hook declined\n"),
+            "tail lost final fatal error: {}",
+            &tail_text[tail_text.len().saturating_sub(120)..]
+        );
+    }
+
+    #[test]
+    fn run_with_progress_cancel_kills_process_tree_without_hanging() {
+        let cancel = CancellationToken::new();
+        let cancel_trigger = cancel.clone();
+        let trigger_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(150));
+            cancel_trigger.cancel();
+        });
+
+        // Spawn a Git shell alias that launches a child `sleep 20` holding inherited stdio pipes.
+        let started = Instant::now();
+        let res = GitCommand::new(None)
+            .args(["-c", "alias.hangtest=!sh -c 'sleep 20'", "hangtest"])
+            .run_with_progress(Some(&cancel), |_| {});
+        let elapsed = started.elapsed();
+        let _ = trigger_thread.join();
+
+        assert!(
+            matches!(res, Err(CoreError::Cancelled { .. })),
+            "expected Cancelled error, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "cancellation hung waiting on descendant process ({elapsed:?})"
+        );
     }
 }

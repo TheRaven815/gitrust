@@ -1,6 +1,7 @@
 //! Internationalization (`tr` + `en`) primitives with OS locale detection and live switching.
 
 use std::fmt;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -159,16 +160,24 @@ pub fn apply_locale_preference(pref: LocalePreference) -> Locale {
     resolved
 }
 
+/// Process-wide cached OS locale so repeated `LocalePreference::Auto` resolutions never spawn
+/// external OS queries (such as `reg.exe` on Windows or `defaults` on macOS) on the UI thread.
+static CACHED_OS_LOCALE: OnceLock<Locale> = OnceLock::new();
+
 /// Best-effort OS locale detection without pulling heavy external crates.
 ///
-/// Checks standard locale environment variables (`GITRUST_LANG`, `LC_ALL`, `LC_MESSAGES`, `LANG`)
-/// first, then platform-specific defaults (Windows PowerShell/Registry environment hints or
-/// fallback to English).
+/// Checks explicit override variables (`GITRUST_LANG`, `GITRUST_LOCALE`) first, then returns a
+/// process-wide cached probe of standard locale environment variables (`LC_ALL`, `LC_MESSAGES`,
+/// `LANG`, `LANGUAGE`) and platform user locale settings (Windows Registry / macOS `defaults`),
+/// falling back to English.
 pub fn detect_system_locale() -> Locale {
     if let Some(overridden) = env_locale_override() {
         return overridden;
     }
+    *CACHED_OS_LOCALE.get_or_init(detect_os_locale_uncached)
+}
 
+fn detect_os_locale_uncached() -> Locale {
     for key in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
         if let Ok(val) = std::env::var(key) {
             for candidate in val.split(':') {
@@ -186,7 +195,27 @@ pub fn detect_system_locale() -> Locale {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(locale) = detect_macos_user_locale() {
+            return locale;
+        }
+    }
+
     Locale::En
+}
+
+#[cfg(any(windows, test))]
+fn parse_windows_reg_locale(stdout: &str) -> Option<Locale> {
+    for line in stdout.lines() {
+        if line.contains("LocaleName")
+            && let Some(tag) = line.split_whitespace().last()
+            && let Some(locale) = Locale::from_tag(tag)
+        {
+            return Some(locale);
+        }
+    }
+    None
 }
 
 #[cfg(windows)]
@@ -216,11 +245,46 @@ fn detect_windows_user_locale() -> Option<Locale> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        if line.contains("LocaleName")
-            && let Some(tag) = line.split_whitespace().last()
-            && let Some(locale) = Locale::from_tag(tag)
-        {
+    parse_windows_reg_locale(&stdout)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_defaults_locale(stdout: &str) -> Option<Locale> {
+    for raw_line in stdout.lines() {
+        let token = raw_line
+            .trim()
+            .trim_matches(|c| matches!(c, '(' | ')' | ',' | '"' | '\''))
+            .trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some(locale) = Locale::from_tag(token) {
+            return Some(locale);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_user_locale() -> Option<Locale> {
+    use std::process::{Command, Stdio};
+
+    // macOS GUI apps launched from Finder/Spotlight do not inherit shell `LANG`/`LC_ALL`.
+    for key in ["AppleLanguages", "AppleLocale"] {
+        let Ok(output) = Command::new("defaults")
+            .args(["read", "-g", key])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !output.status.success() {
+            continue;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if let Some(locale) = parse_macos_defaults_locale(&stdout) {
             return Some(locale);
         }
     }
@@ -257,5 +321,36 @@ mod tests {
         let text = LocalizedText::new("Hello", "Merhaba");
         assert_eq!(text.for_locale(Locale::En), "Hello");
         assert_eq!(text.for_locale(Locale::Tr), "Merhaba");
+    }
+
+    #[test]
+    fn parses_windows_and_macos_os_locale_outputs() {
+        let win_reg = "\nHKEY_CURRENT_USER\\Control Panel\\International\n    LocaleName    REG_SZ    tr-TR\n";
+        assert_eq!(parse_windows_reg_locale(win_reg), Some(Locale::Tr));
+        let win_en = "    LocaleName    REG_SZ    en-US\n";
+        assert_eq!(parse_windows_reg_locale(win_en), Some(Locale::En));
+        assert_eq!(
+            parse_windows_reg_locale("    LocaleName    REG_SZ    de-DE\n"),
+            None
+        );
+
+        let mac_langs = "(\n    \"fr-FR\",\n    \"tr-TR\",\n    \"en-US\"\n)\n";
+        assert_eq!(parse_macos_defaults_locale(mac_langs), Some(Locale::Tr));
+        assert_eq!(parse_macos_defaults_locale("en_US\n"), Some(Locale::En));
+        assert_eq!(parse_macos_defaults_locale("(\n    \"ja-JP\"\n)\n"), None);
+    }
+
+    #[test]
+    fn detect_system_locale_uses_process_cache() {
+        // Warm cache once, then assert repeated lookups stay fast without spawning subprocesses.
+        let first = detect_system_locale();
+        let started = std::time::Instant::now();
+        for _ in 0..200 {
+            assert_eq!(detect_system_locale(), first);
+        }
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(250),
+            "cached detect_system_locale should not spawn OS queries per call"
+        );
     }
 }

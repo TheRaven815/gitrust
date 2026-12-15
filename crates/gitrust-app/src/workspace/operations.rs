@@ -59,6 +59,8 @@ use crate::theme::active_palette;
 use crate::workspace::CockpitWorkspace;
 #[cfg(feature = "gui")]
 use crate::workspace::model::{ActivityRailTab, CenterTab};
+#[cfg(feature = "gui")]
+use crate::workspace::state::AsyncRequestSeqs;
 
 /// Background extended repository snapshot loaded asynchronously alongside `refresh_active_repo`.
 #[cfg(feature = "gui")]
@@ -598,17 +600,36 @@ impl CockpitWorkspace {
             } => {
                 if let Some(main_root) = self.active_main_repo_path() {
                     let wt = PathBuf::from(&path);
-                    let res = if currently_locked {
-                        unlock_worktree(&main_root, &wt)
+                    let expected_main = main_root.clone();
+                    let label = if currently_locked {
+                        "Unlocking worktree..."
                     } else {
-                        lock_worktree(&main_root, &wt, Some("Locked in GitRust"))
+                        "Locking worktree..."
                     };
-                    self.finish_simple_op(
-                        res,
-                        if currently_locked {
-                            "Worktree unlocked"
-                        } else {
-                            "Worktree locked"
+                    let ok_msg = if currently_locked {
+                        "Worktree unlocked"
+                    } else {
+                        "Worktree locked"
+                    };
+                    self.spawn_repo_write(
+                        label,
+                        move || {
+                            if currently_locked {
+                                unlock_worktree(&main_root, &wt)
+                            } else {
+                                lock_worktree(&main_root, &wt, Some("Locked in GitRust"))
+                            }
+                        },
+                        move |ws, res, cx| match res {
+                            Ok(()) => {
+                                ws.push_ok_notice(ok_msg, cx);
+                                if ws.active_main_repo_path().as_deref()
+                                    == Some(expected_main.as_path())
+                                {
+                                    ws.refresh_active_repo(cx);
+                                }
+                            }
+                            Err(err) => ws.push_error_notice(err.to_string(), cx),
                         },
                         cx,
                     );
@@ -616,8 +637,23 @@ impl CockpitWorkspace {
             }
             CommandId::PruneWorktrees => {
                 if let Some(main_root) = self.active_main_repo_path() {
-                    let res = prune_worktrees(&main_root);
-                    self.finish_simple_op(res, "Stale worktrees pruned", cx);
+                    let expected_main = main_root.clone();
+                    self.spawn_repo_write(
+                        "Pruning stale worktrees...",
+                        move || prune_worktrees(&main_root),
+                        move |ws, res, cx| match res {
+                            Ok(()) => {
+                                ws.push_ok_notice("Stale worktrees pruned", cx);
+                                if ws.active_main_repo_path().as_deref()
+                                    == Some(expected_main.as_path())
+                                {
+                                    ws.refresh_active_repo(cx);
+                                }
+                            }
+                            Err(err) => ws.push_error_notice(err.to_string(), cx),
+                        },
+                        cx,
+                    );
                 }
             }
             CommandId::RemoveWorktreeConfirm { path, branch } => {
@@ -838,38 +874,77 @@ impl CockpitWorkspace {
                             })
                             .map_or_else(|| "main".to_string(), |b| b.name.clone())
                     });
-                    match preview_merge(&repo_path, &source) {
-                        Ok(preview) => {
-                            let message_input = Self::new_modal_input(
-                                "Custom merge commit message (optional)...",
-                                "",
-                                false,
-                                cx,
-                            );
-                            let default_mode = if preview.can_fast_forward {
-                                MergeMode::Default
-                            } else {
-                                MergeMode::NoFf
-                            };
-                            self.overlay = Some(ActiveOverlay::MergeDialog {
-                                preview,
-                                mode: default_mode,
-                                message_input,
-                            });
-                        }
-                        Err(err) => self.push_error_notice(err.to_string(), cx),
-                    }
+                    let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.op_preview);
+                    let repo_for_check = repo_path.clone();
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move { preview_merge(&repo_path, &source) })
+                            .await;
+                        let _ = this.update(cx, |ws, cx| {
+                            if ws.async_seqs.op_preview != seq
+                                || ws.active_real_repo_path().as_deref()
+                                    != Some(repo_for_check.as_path())
+                            {
+                                return;
+                            }
+                            match res {
+                                Ok(preview) => {
+                                    let message_input = Self::new_modal_input(
+                                        "Custom merge commit message (optional)...",
+                                        "",
+                                        false,
+                                        cx,
+                                    );
+                                    let default_mode = if preview.can_fast_forward {
+                                        MergeMode::Default
+                                    } else {
+                                        MergeMode::NoFf
+                                    };
+                                    ws.overlay = Some(ActiveOverlay::MergeDialog {
+                                        preview,
+                                        mode: default_mode,
+                                        message_input,
+                                    });
+                                    cx.notify();
+                                }
+                                Err(err) => ws.push_error_notice(err.to_string(), cx),
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }
             CommandId::OpenStandardRebaseDialog(onto_ref) => {
                 if let Some(repo_path) = self.active_real_repo_path() {
-                    match gitrust_core::preview_rebase(&repo_path, &onto_ref) {
-                        Ok(preview) => {
-                            let autostash = preview.dirty_working_files > 0;
-                            self.overlay = Some(ActiveOverlay::RebaseDialog { preview, autostash });
-                        }
-                        Err(err) => self.push_error_notice(err.to_string(), cx),
-                    }
+                    let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.op_preview);
+                    let repo_for_check = repo_path.clone();
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(
+                                async move { gitrust_core::preview_rebase(&repo_path, &onto_ref) },
+                            )
+                            .await;
+                        let _ = this.update(cx, |ws, cx| {
+                            if ws.async_seqs.op_preview != seq
+                                || ws.active_real_repo_path().as_deref()
+                                    != Some(repo_for_check.as_path())
+                            {
+                                return;
+                            }
+                            match res {
+                                Ok(preview) => {
+                                    let autostash = preview.dirty_working_files > 0;
+                                    ws.overlay =
+                                        Some(ActiveOverlay::RebaseDialog { preview, autostash });
+                                    cx.notify();
+                                }
+                                Err(err) => ws.push_error_notice(err.to_string(), cx),
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }
             CommandId::CheckoutAndRebaseOntoCurrent(branch) => {
@@ -902,33 +977,53 @@ impl CockpitWorkspace {
                 if let Some(repo_path) = self.active_real_repo_path() {
                     let looks_like_sha = (7..=40).contains(&base_ref.len())
                         && base_ref.bytes().all(|b| b.is_ascii_hexdigit());
-                    match gitrust_core::load_interactive_rebase_plan(
-                        &repo_path,
-                        &base_ref,
-                        looks_like_sha,
-                    ) {
-                        Ok(plan) if plan.entries.is_empty() => {
-                            self.push_warn_notice(
-                                "No commits between selected base and HEAD to rebase",
-                                cx,
-                            );
-                        }
-                        Ok(plan) => {
-                            let message_input = Self::new_modal_input(
-                                "New commit message for Reword / Squash...",
-                                "",
-                                true,
-                                cx,
-                            );
-                            self.overlay = Some(ActiveOverlay::InteractiveRebaseDialog {
-                                base_ref: plan.base_ref,
-                                entries: plan.entries,
-                                editing_msg_idx: None,
-                                message_input,
-                            });
-                        }
-                        Err(err) => self.push_error_notice(err.to_string(), cx),
-                    }
+                    let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.op_preview);
+                    let repo_for_check = repo_path.clone();
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                gitrust_core::load_interactive_rebase_plan(
+                                    &repo_path,
+                                    &base_ref,
+                                    looks_like_sha,
+                                )
+                            })
+                            .await;
+                        let _ = this.update(cx, |ws, cx| {
+                            if ws.async_seqs.op_preview != seq
+                                || ws.active_real_repo_path().as_deref()
+                                    != Some(repo_for_check.as_path())
+                            {
+                                return;
+                            }
+                            match res {
+                                Ok(plan) if plan.entries.is_empty() => {
+                                    ws.push_warn_notice(
+                                        "No commits between selected base and HEAD to rebase",
+                                        cx,
+                                    );
+                                }
+                                Ok(plan) => {
+                                    let message_input = Self::new_modal_input(
+                                        "New commit message for Reword / Squash...",
+                                        "",
+                                        true,
+                                        cx,
+                                    );
+                                    ws.overlay = Some(ActiveOverlay::InteractiveRebaseDialog {
+                                        base_ref: plan.base_ref,
+                                        entries: plan.entries,
+                                        editing_msg_idx: None,
+                                        message_input,
+                                    });
+                                    cx.notify();
+                                }
+                                Err(err) => ws.push_error_notice(err.to_string(), cx),
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }
             CommandId::OpenCherryPickDialog(shas) => {
@@ -970,15 +1065,33 @@ impl CockpitWorkspace {
             }
             CommandId::OpenResetDialog(target_sha) => {
                 if let Some(repo_path) = self.active_real_repo_path() {
-                    match preview_reset(&repo_path, &target_sha) {
-                        Ok(preview) => {
-                            self.overlay = Some(ActiveOverlay::ResetDialog {
-                                preview,
-                                mode: ResetMode::Mixed,
-                            });
-                        }
-                        Err(err) => self.push_error_notice(err.to_string(), cx),
-                    }
+                    let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.op_preview);
+                    let repo_for_check = repo_path.clone();
+                    cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move { preview_reset(&repo_path, &target_sha) })
+                            .await;
+                        let _ = this.update(cx, |ws, cx| {
+                            if ws.async_seqs.op_preview != seq
+                                || ws.active_real_repo_path().as_deref()
+                                    != Some(repo_for_check.as_path())
+                            {
+                                return;
+                            }
+                            match res {
+                                Ok(preview) => {
+                                    ws.overlay = Some(ActiveOverlay::ResetDialog {
+                                        preview,
+                                        mode: ResetMode::Mixed,
+                                    });
+                                    cx.notify();
+                                }
+                                Err(err) => ws.push_error_notice(err.to_string(), cx),
+                            }
+                        });
+                    })
+                    .detach();
                 }
             }
 
@@ -1412,6 +1525,9 @@ impl CockpitWorkspace {
                 if let Some(repo) = self.active_real_repo_path() {
                     let opts = self.diff_options;
                     let dark_mode = crate::theme::active_palette().resolved.is_dark();
+                    self.diff_load_seq = self.diff_load_seq.wrapping_add(1);
+                    let load_seq = self.diff_load_seq;
+                    let repo_for_check = repo.clone();
                     cx.spawn(async move |this, cx| {
                         let res = cx
                             .background_executor()
@@ -1433,17 +1549,27 @@ impl CockpitWorkspace {
                                 Ok::<_, gitrust_core::CoreError>((diff, hl))
                             })
                             .await;
-                        let _ = this.update(cx, |ws, cx| match res {
-                            Ok((diff, hl)) => {
-                                ws.center_tab = CenterTab::CommitDiff;
-                                ws.active_commit_diff = Some(diff);
-                                ws.active_diff_highlight = hl;
-                                ws.diff_list_state.selected_index = Some(0);
-                                ws.diff_scroll_x = 0.0;
-                                cx.notify();
+                        let _ = this.update(cx, |ws, cx| {
+                            if ws.diff_load_seq != load_seq
+                                || ws.active_real_repo_path().as_deref()
+                                    != Some(repo_for_check.as_path())
+                            {
+                                return;
                             }
-                            Err(err) => {
-                                ws.push_error_notice(err.to_string(), cx);
+                            match res {
+                                Ok((diff, hl)) => {
+                                    ws.center_tab = CenterTab::CommitDiff;
+                                    ws.active_commit_diff = Some(diff);
+                                    ws.active_diff_highlight = hl;
+                                    ws.diff_list_state.selected_index = Some(0);
+                                    ws.diff_scroll_x = 0.0;
+                                    cx.notify();
+                                }
+                                Err(err) => {
+                                    ws.active_commit_diff = None;
+                                    ws.active_diff_highlight = None;
+                                    ws.push_error_notice(err.to_string(), cx);
+                                }
                             }
                         });
                     })
@@ -1568,8 +1694,24 @@ impl CockpitWorkspace {
             }
             CommandId::ExecuteRemoveRemote(name) => {
                 if let Some(repo_path) = self.active_real_repo_path() {
-                    let res = remove_remote(&repo_path, &name);
-                    self.finish_simple_op(res, &format!("Removed remote '{name}'"), cx);
+                    let repo_for_check = repo_path.clone();
+                    let ok_msg = format!("Removed remote '{name}'");
+                    self.spawn_repo_write(
+                        format!("Removing remote '{name}'..."),
+                        move || remove_remote(&repo_path, &name),
+                        move |ws, res, cx| match res {
+                            Ok(()) => {
+                                ws.push_ok_notice(ok_msg, cx);
+                                if ws.active_real_repo_path().as_deref()
+                                    == Some(repo_for_check.as_path())
+                                {
+                                    ws.refresh_active_repo(cx);
+                                }
+                            }
+                            Err(err) => ws.push_error_notice(err.to_string(), cx),
+                        },
+                        cx,
+                    );
                 }
             }
             CommandId::RunLfsPull => self.run_repo_mgmt_async("git lfs pull", lfs_pull, cx),
@@ -1603,7 +1745,7 @@ impl CockpitWorkspace {
             return None;
         }
         let p = PathBuf::from(&repo.path);
-        p.exists().then_some(p)
+        (gitrust_core::wsl::is_wsl_repository_path(&p) || p.exists()).then_some(p)
     }
 
     pub(crate) fn push_ok_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -1652,20 +1794,21 @@ impl CockpitWorkspace {
     ) where
         F: FnOnce() -> gitrust_core::CoreResult<String> + Send + 'static,
     {
-        self.status_bar.update(cx, |bar, cx| {
-            bar.push_notice(NoticeLevel::Info, format!("Running {label}..."), cx);
-        });
-        cx.spawn(async move |this, cx| {
-            let res = cx.background_executor().spawn(async move { op() }).await;
-            let _ = this.update(cx, |ws, cx| match res {
+        let expected_repo = self.active_real_repo_path();
+        self.spawn_repo_write(
+            format!("Running {label}..."),
+            op,
+            move |ws, res, cx| match res {
                 Ok(msg) => {
                     ws.push_ok_notice(msg, cx);
-                    ws.refresh_active_repo(cx);
+                    if ws.active_real_repo_path() == expected_repo {
+                        ws.refresh_active_repo(cx);
+                    }
                 }
                 Err(err) => ws.push_error_notice(err.to_string(), cx),
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     fn run_repo_mgmt_async(
@@ -1677,23 +1820,21 @@ impl CockpitWorkspace {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
-        self.status_bar.update(cx, |bar, cx| {
-            bar.push_notice(NoticeLevel::Info, format!("Running {label}..."), cx);
-        });
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { op(&repo_path) })
-                .await;
-            let _ = this.update(cx, |ws, cx| match res {
+        let repo_for_check = repo_path.clone();
+        self.spawn_repo_write(
+            format!("Running {label}..."),
+            move || op(&repo_path),
+            move |ws, res, cx| match res {
                 Ok(_) => {
                     ws.push_ok_notice(format!("Completed: {label}"), cx);
-                    ws.refresh_active_repo(cx);
+                    if ws.active_real_repo_path().as_deref() == Some(repo_for_check.as_path()) {
+                        ws.refresh_active_repo(cx);
+                    }
                 }
                 Err(err) => ws.push_error_notice(err.to_string(), cx),
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     /// Asynchronously scans the active repository for nested sub-repositories with pruning.
@@ -1706,6 +1847,8 @@ impl CockpitWorkspace {
         };
         let parent_name = repo.name.clone();
         let root = PathBuf::from(&repo.path);
+        let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.nested_scan);
+        let root_for_check = root.clone();
         self.status_bar.update(cx, |bar, cx| {
             bar.push_notice(
                 NoticeLevel::Info,
@@ -1720,28 +1863,35 @@ impl CockpitWorkspace {
                     async move { discover_nested_repos_pruned(&root, NestedScanLimits::default()) },
                 )
                 .await;
-            let _ = this.update(cx, |ws, cx| match scan {
-                Ok(report) if report.discovered.is_empty() => {
-                    ws.push_ok_notice(
-                        format!(
-                            "No nested repositories found ({} dirs scanned)",
-                            report.dirs_visited
-                        ),
-                        cx,
-                    );
+            let _ = this.update(cx, |ws, cx| {
+                if ws.async_seqs.nested_scan != seq
+                    || ws.active_main_repo_path().as_deref() != Some(root_for_check.as_path())
+                {
+                    return;
                 }
-                Ok(report) => {
-                    let count = report.discovered.len();
-                    ws.overlay = Some(ActiveOverlay::NestedReposConfirmDialog {
-                        parent_worktree_id: parent_id,
-                        parent_name,
-                        discovered: report.discovered,
-                        selected: vec![true; count],
-                        truncated: report.truncated,
-                    });
-                    cx.notify();
+                match scan {
+                    Ok(report) if report.discovered.is_empty() => {
+                        ws.push_ok_notice(
+                            format!(
+                                "No nested repositories found ({} dirs scanned)",
+                                report.dirs_visited
+                            ),
+                            cx,
+                        );
+                    }
+                    Ok(report) => {
+                        let count = report.discovered.len();
+                        ws.overlay = Some(ActiveOverlay::NestedReposConfirmDialog {
+                            parent_worktree_id: parent_id,
+                            parent_name,
+                            discovered: report.discovered,
+                            selected: vec![true; count],
+                            truncated: report.truncated,
+                        });
+                        cx.notify();
+                    }
+                    Err(err) => ws.push_error_notice(err.to_string(), cx),
                 }
-                Err(err) => ws.push_error_notice(err.to_string(), cx),
             });
         })
         .detach();
@@ -1757,6 +1907,7 @@ impl CockpitWorkspace {
             self.push_warn_notice("No repositories in target set", cx);
             return;
         }
+        let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.batch_fetch);
         self.overlay = Some(ActiveOverlay::BatchFetchDialog {
             title: title.clone(),
             running: true,
@@ -1790,6 +1941,9 @@ impl CockpitWorkspace {
                 };
                 if !additions.is_empty() {
                     let _ = this.update(cx, |ws, cx| {
+                        if ws.async_seqs.batch_fetch != seq {
+                            return;
+                        }
                         if let Some(ActiveOverlay::BatchFetchDialog {
                             running: true,
                             results,
@@ -1807,6 +1961,9 @@ impl CockpitWorkspace {
             }
             let results = task.await;
             let _ = this.update(cx, |ws, cx| {
+                if ws.async_seqs.batch_fetch != seq {
+                    return;
+                }
                 let ok_cnt = results
                     .iter()
                     .filter(|r| {
@@ -1850,6 +2007,8 @@ impl CockpitWorkspace {
         let Some(item) = results.get(idx).cloned() else {
             return;
         };
+        let seq = self.async_seqs.batch_fetch;
+        let expected_path = item.path.clone();
         let target = BatchFetchTarget {
             worktree_id: item.worktree_id,
             display_name: item.display_name,
@@ -1862,8 +2021,12 @@ impl CockpitWorkspace {
                 .await;
             if let Some(updated) = single.pop() {
                 let _ = this.update(cx, |ws, cx| {
+                    if ws.async_seqs.batch_fetch != seq {
+                        return;
+                    }
                     if let Some(ActiveOverlay::BatchFetchDialog { results, .. }) = &mut ws.overlay
                         && let Some(slot) = results.get_mut(idx)
+                        && slot.path == expected_path
                     {
                         *slot = updated;
                     }
@@ -1879,60 +2042,128 @@ impl CockpitWorkspace {
             return;
         };
         let op_kind = self.in_progress_op.as_ref().map(|op| op.kind);
-        self.active_conflict_path = Some(rel_path.to_string());
-        match load_three_way_conflict(&repo_path, rel_path, op_kind) {
-            Ok(conflict) => {
-                let initial_text = conflict
-                    .working_content
-                    .clone()
-                    .or_else(|| conflict.ours_content.clone())
-                    .or_else(|| conflict.theirs_content.clone())
-                    .unwrap_or_default();
-                self.conflict_editor_input
-                    .update(cx, |f, cx| f.set_text(initial_text, cx));
-                self.active_conflict = Some(conflict);
-                cx.notify();
-            }
-            Err(err) => self.push_error_notice(err.to_string(), cx),
-        }
+        let rel_owned = rel_path.to_string();
+        let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.conflict_load);
+        self.active_conflict_path = Some(rel_owned.clone());
+        let repo_for_check = repo_path.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { load_three_way_conflict(&repo_path, &rel_owned, op_kind) })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.async_seqs.conflict_load != seq
+                    || ws.active_real_repo_path().as_deref() != Some(repo_for_check.as_path())
+                {
+                    return;
+                }
+                match res {
+                    Ok(conflict) => {
+                        let initial_text = conflict
+                            .working_content
+                            .clone()
+                            .or_else(|| conflict.ours_content.clone())
+                            .or_else(|| conflict.theirs_content.clone())
+                            .unwrap_or_default();
+                        ws.conflict_editor_input
+                            .update(cx, |f, cx| f.set_text(initial_text, cx));
+                        ws.active_conflict = Some(conflict);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        ws.active_conflict = None;
+                        ws.push_error_notice(err.to_string(), cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn select_stash_for_preview(&mut self, stash_ref: &str, cx: &mut Context<Self>) {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
+        let stash_ref_owned = stash_ref.to_string();
+        let diff_options = self.diff_options;
+        let preview_seq = AsyncRequestSeqs::bump(&mut self.async_seqs.stash_preview);
+        let diff_seq = AsyncRequestSeqs::bump(&mut self.async_seqs.stash_diff);
+        let repo_for_check = repo_path.clone();
         self.selected_shelf_id = None;
         self.center_tab = CenterTab::StashDiff;
         self.rail_tab = ActivityRailTab::Git;
-        match inspect_stash_layers(&repo_path, stash_ref) {
-            Ok(preview) => {
-                let first_layer = if !preview.unstaged_files.is_empty() {
-                    StashLayerKind::Unstaged
-                } else if !preview.staged_files.is_empty() {
-                    StashLayerKind::Staged
-                } else {
-                    StashLayerKind::Untracked
-                };
-                self.selected_stash_layer = first_layer;
-                let first_file = match first_layer {
-                    StashLayerKind::Staged => preview.staged_files.first().map(|f| f.path.clone()),
-                    StashLayerKind::Unstaged => {
-                        preview.unstaged_files.first().map(|f| f.path.clone())
-                    }
-                    StashLayerKind::Untracked => {
-                        preview.untracked_files.first().map(|f| f.path.clone())
-                    }
-                };
-                self.selected_stash_preview = Some(preview);
-                if let Some(path) = first_file {
-                    self.load_stash_layer_diff_for_file(stash_ref, first_layer, &path, cx);
-                } else {
-                    self.active_stash_diff = None;
-                    cx.notify();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let preview = inspect_stash_layers(&repo_path, &stash_ref_owned)?;
+                    let first_layer = if !preview.unstaged_files.is_empty() {
+                        StashLayerKind::Unstaged
+                    } else if !preview.staged_files.is_empty() {
+                        StashLayerKind::Staged
+                    } else {
+                        StashLayerKind::Untracked
+                    };
+                    let first_file = match first_layer {
+                        StashLayerKind::Staged => {
+                            preview.staged_files.first().map(|f| f.path.clone())
+                        }
+                        StashLayerKind::Unstaged => {
+                            preview.unstaged_files.first().map(|f| f.path.clone())
+                        }
+                        StashLayerKind::Untracked => {
+                            preview.untracked_files.first().map(|f| f.path.clone())
+                        }
+                    };
+                    let first_diff = first_file.as_deref().map(|path| {
+                        load_stash_layer_file_diff(
+                            &repo_path,
+                            &stash_ref_owned,
+                            first_layer,
+                            path,
+                            &diff_options,
+                        )
+                    });
+                    Ok::<_, gitrust_core::CoreError>((preview, first_layer, first_file, first_diff))
+                })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.async_seqs.stash_preview != preview_seq
+                    || ws.active_real_repo_path().as_deref() != Some(repo_for_check.as_path())
+                {
+                    return;
                 }
-            }
-            Err(err) => self.push_error_notice(err.to_string(), cx),
-        }
+                match res {
+                    Ok((preview, first_layer, first_file, first_diff)) => {
+                        ws.selected_stash_layer = first_layer;
+                        ws.selected_stash_preview = Some(preview);
+                        if ws.async_seqs.stash_diff == diff_seq {
+                            ws.selected_stash_file = first_file;
+                            match first_diff {
+                                Some(Ok(diff)) => ws.active_stash_diff = Some(Arc::new(diff)),
+                                Some(Err(err)) => {
+                                    ws.active_stash_diff = None;
+                                    ws.push_error_notice(err.to_string(), cx);
+                                }
+                                None => ws.active_stash_diff = None,
+                            }
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        ws.selected_stash_preview = None;
+                        ws.selected_stash_file = None;
+                        ws.active_stash_diff = None;
+                        ws.push_error_notice(err.to_string(), cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn load_stash_layer_diff_for_file(
@@ -1945,27 +2176,54 @@ impl CockpitWorkspace {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
+        let stash_ref_owned = stash_ref.to_string();
+        let file_owned = file_path.to_string();
+        let diff_options = self.diff_options;
+        let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.stash_diff);
+        let repo_for_check = repo_path.clone();
         self.selected_stash_layer = layer;
-        self.selected_stash_file = Some(file_path.to_string());
-        match load_stash_layer_file_diff(
-            &repo_path,
-            stash_ref,
-            layer,
-            file_path,
-            &self.diff_options,
-        ) {
-            Ok(diff) => {
-                self.active_stash_diff = Some(Arc::new(diff));
-                cx.notify();
-            }
-            Err(err) => self.push_error_notice(err.to_string(), cx),
-        }
+        self.selected_stash_file = Some(file_owned.clone());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    load_stash_layer_file_diff(
+                        &repo_path,
+                        &stash_ref_owned,
+                        layer,
+                        &file_owned,
+                        &diff_options,
+                    )
+                })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.async_seqs.stash_diff != seq
+                    || ws.active_real_repo_path().as_deref() != Some(repo_for_check.as_path())
+                {
+                    return;
+                }
+                match res {
+                    Ok(diff) => {
+                        ws.active_stash_diff = Some(Arc::new(diff));
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        ws.active_stash_diff = None;
+                        ws.push_error_notice(err.to_string(), cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn select_shelf_for_preview(&mut self, shelf_id: &str, cx: &mut Context<Self>) {
         if self.active_real_repo_path().is_none() {
             return;
         }
+        AsyncRequestSeqs::bump(&mut self.async_seqs.stash_preview);
         self.selected_stash_preview = None;
         self.selected_shelf_id = Some(shelf_id.to_string());
         self.selected_shelf_files.clear();
@@ -1980,6 +2238,7 @@ impl CockpitWorkspace {
         if let Some(path) = first_file {
             self.load_shelf_diff_for_file(shelf_id, &path, cx);
         } else {
+            AsyncRequestSeqs::bump(&mut self.async_seqs.stash_diff);
             self.active_stash_diff = None;
             cx.notify();
         }
@@ -1994,20 +2253,47 @@ impl CockpitWorkspace {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
-        self.selected_stash_file = Some(file_path.to_string());
-        match load_shelf_file_diff(&repo_path, shelf_id, file_path, &self.diff_options) {
-            Ok(diff) => {
-                self.active_stash_diff = Some(Arc::new(diff));
-                cx.notify();
-            }
-            Err(err) => self.push_error_notice(err.to_string(), cx),
-        }
+        let shelf_owned = shelf_id.to_string();
+        let file_owned = file_path.to_string();
+        let diff_options = self.diff_options;
+        let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.stash_diff);
+        let repo_for_check = repo_path.clone();
+        self.selected_stash_file = Some(file_owned.clone());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    load_shelf_file_diff(&repo_path, &shelf_owned, &file_owned, &diff_options)
+                })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.async_seqs.stash_diff != seq
+                    || ws.active_real_repo_path().as_deref() != Some(repo_for_check.as_path())
+                {
+                    return;
+                }
+                match res {
+                    Ok(diff) => {
+                        ws.active_stash_diff = Some(Arc::new(diff));
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        ws.active_stash_diff = None;
+                        ws.push_error_notice(err.to_string(), cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn refresh_multi_commit_summary(&mut self, cx: &mut Context<Self>) {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
+        let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.multi_commit);
         if self.history.selected_commit_indices.len() < 2 {
             self.history.multi_commit_summary = None;
             cx.notify();
@@ -2019,14 +2305,22 @@ impl CockpitWorkspace {
             .iter()
             .filter_map(|&idx| self.history.commits.get(idx).map(|c| c.sha.clone()))
             .collect();
+        let repo_for_check = repo_path.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { load_multi_commit_summary(&repo_path, &shas) })
                 .await;
             let _ = this.update(cx, |ws, cx| {
+                if ws.async_seqs.multi_commit != seq
+                    || ws.active_real_repo_path().as_deref() != Some(repo_for_check.as_path())
+                {
+                    return;
+                }
                 if let Ok(summary) = res {
                     ws.history.multi_commit_summary = Some(summary);
+                } else {
+                    ws.history.multi_commit_summary = None;
                 }
                 cx.notify();
             });
@@ -2047,14 +2341,55 @@ impl CockpitWorkspace {
         if shas.is_empty() {
             return;
         }
-        match load_multi_commit_file_diff(&repo_path, &shas, file_path, &self.diff_options) {
-            Ok(diff) => {
-                self.active_commit_diff = Some(diff);
-                self.center_tab = CenterTab::CommitDiff;
-                cx.notify();
-            }
-            Err(err) => self.push_error_notice(err.to_string(), cx),
-        }
+        let file_owned = file_path.to_string();
+        let diff_options = self.diff_options;
+        let dark_mode = crate::theme::active_palette().resolved.is_dark();
+        self.diff_load_seq = self.diff_load_seq.wrapping_add(1);
+        let load_seq = self.diff_load_seq;
+        let repo_for_check = repo_path.clone();
+        self.center_tab = CenterTab::CommitDiff;
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let diff =
+                        load_multi_commit_file_diff(&repo_path, &shas, &file_owned, &diff_options)?;
+                    let hl = (!diff.is_binary).then(|| {
+                        gitrust_core::highlight_computed_diff(
+                            &diff,
+                            dark_mode,
+                            gitrust_core::SyntaxHighlightConfig::default(),
+                        )
+                    });
+                    Ok::<_, gitrust_core::CoreError>((diff, hl))
+                })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.diff_load_seq != load_seq
+                    || ws.active_real_repo_path().as_deref() != Some(repo_for_check.as_path())
+                {
+                    return;
+                }
+                match res {
+                    Ok((diff, hl)) => {
+                        ws.active_commit_diff = Some(diff);
+                        ws.active_diff_highlight = hl;
+                        ws.diff_list_state.selected_index = Some(0);
+                        ws.diff_scroll_x = 0.0;
+                        ws.center_tab = CenterTab::CommitDiff;
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        ws.active_commit_diff = None;
+                        ws.active_diff_highlight = None;
+                        ws.push_error_notice(err.to_string(), cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn open_file_history_or_blame(
@@ -2066,6 +2401,8 @@ impl CockpitWorkspace {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
+        let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.file_history);
+        let repo_for_check = repo_path.clone();
         self.rail_tab = ActivityRailTab::Git;
         self.center_tab = CenterTab::FileHistory;
         self.file_history_path = Some(file_path.to_string());
@@ -2081,6 +2418,11 @@ impl CockpitWorkspace {
                 })
                 .await;
             let _ = this.update(cx, |ws, cx| {
+                if ws.async_seqs.file_history != seq
+                    || ws.active_real_repo_path().as_deref() != Some(repo_for_check.as_path())
+                {
+                    return;
+                }
                 ws.file_history_commits = hist;
                 ws.file_blame_lines = blame;
                 cx.notify();
@@ -2109,6 +2451,9 @@ impl CockpitWorkspace {
             CompareTarget::Ref(right_raw)
         };
         let opts = self.diff_options;
+        let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.compare);
+        let file_seq = AsyncRequestSeqs::bump(&mut self.async_seqs.compare_file_diff);
+        let repo_for_check = repo_path.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -2120,14 +2465,23 @@ impl CockpitWorkspace {
                     Ok::<_, gitrust_core::CoreError>((summary, first_diff))
                 })
                 .await;
-            let _ = this.update(cx, |ws, cx| match res {
-                Ok((summary, first_diff)) => {
-                    ws.compare_selected_file = summary.files.first().map(|f| f.path.clone());
-                    ws.compare_summary = Some(summary);
-                    ws.compare_file_diff = first_diff.map(Arc::new);
-                    cx.notify();
+            let _ = this.update(cx, |ws, cx| {
+                if ws.async_seqs.compare != seq
+                    || ws.active_real_repo_path().as_deref() != Some(repo_for_check.as_path())
+                {
+                    return;
                 }
-                Err(err) => ws.push_error_notice(err.to_string(), cx),
+                match res {
+                    Ok((summary, first_diff)) => {
+                        ws.compare_selected_file = summary.files.first().map(|f| f.path.clone());
+                        ws.compare_summary = Some(summary);
+                        if ws.async_seqs.compare_file_diff == file_seq {
+                            ws.compare_file_diff = first_diff.map(Arc::new);
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => ws.push_error_notice(err.to_string(), cx),
+                }
             });
         })
         .detach();
@@ -2140,20 +2494,41 @@ impl CockpitWorkspace {
         let Some(ref summary) = self.compare_summary else {
             return;
         };
-        self.compare_selected_file = Some(file_path.to_string());
-        match load_compare_file_diff(
-            &repo_path,
-            &summary.left,
-            &summary.right,
-            file_path,
-            &self.diff_options,
-        ) {
-            Ok(diff) => {
-                self.compare_file_diff = Some(Arc::new(diff));
-                cx.notify();
-            }
-            Err(err) => self.push_error_notice(err.to_string(), cx),
-        }
+        let left = summary.left.clone();
+        let right = summary.right.clone();
+        let file_owned = file_path.to_string();
+        let diff_options = self.diff_options;
+        let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.compare_file_diff);
+        let repo_for_check = repo_path.clone();
+        self.compare_selected_file = Some(file_owned.clone());
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    load_compare_file_diff(&repo_path, &left, &right, &file_owned, &diff_options)
+                })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                if ws.async_seqs.compare_file_diff != seq
+                    || ws.active_real_repo_path().as_deref() != Some(repo_for_check.as_path())
+                {
+                    return;
+                }
+                match res {
+                    Ok(diff) => {
+                        ws.compare_file_diff = Some(Arc::new(diff));
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        ws.compare_file_diff = None;
+                        ws.push_error_notice(err.to_string(), cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn reload_project_files(&mut self, cx: &mut Context<Self>) {
@@ -2415,8 +2790,8 @@ impl CockpitWorkspace {
                         dark,
                         gitrust_core::SyntaxHighlightConfig::default(),
                     );
-                    let markdown_doc = gitrust_core::markdown::is_markdown_path(&rel_owned)
-                        .then(|| {
+                    let markdown_doc =
+                        gitrust_core::markdown::is_markdown_path(&rel_owned).then(|| {
                             gitrust_core::markdown::load_document(
                                 &repo_for_bg,
                                 &rel_owned,
@@ -3361,18 +3736,32 @@ impl CockpitWorkspace {
                                     let path = path_submit.read(cx).text().trim().to_string();
                                     let branch = branch_submit.read(cx).text().trim().to_string();
                                     let sp = base_submit.read(cx).text().trim().to_string();
+                                    let expected_main = main_root.clone();
+                                    let ok_msg = format!("Created worktree ({branch})");
                                     this.overlay = None;
-                                    let res = create_worktree(
-                                        &main_root,
-                                        Path::new(&path),
-                                        &branch,
-                                        create_new_branch,
-                                        (!sp.is_empty()).then_some(sp.as_str()),
-                                    )
-                                    .map(|_| ());
-                                    this.finish_simple_op(
-                                        res,
-                                        &format!("Created worktree ({branch})"),
+                                    this.spawn_repo_write(
+                                        format!("Creating worktree ({branch})..."),
+                                        move || {
+                                            create_worktree(
+                                                &main_root,
+                                                Path::new(&path),
+                                                &branch,
+                                                create_new_branch,
+                                                (!sp.is_empty()).then_some(sp.as_str()),
+                                            )
+                                            .map(|_| ())
+                                        },
+                                        move |ws, res, cx| match res {
+                                            Ok(()) => {
+                                                ws.push_ok_notice(ok_msg, cx);
+                                                if ws.active_main_repo_path().as_deref()
+                                                    == Some(expected_main.as_path())
+                                                {
+                                                    ws.refresh_active_repo(cx);
+                                                }
+                                            }
+                                            Err(err) => ws.push_error_notice(err.to_string(), cx),
+                                        },
                                         cx,
                                     );
                                 }),
@@ -3583,6 +3972,7 @@ impl CockpitWorkspace {
                             if is_tr { "Senkronize Et" } else { "Sync Now" },
                             cx.listener(move |this, _, _, cx| {
                                 this.overlay = None;
+                                let expected_main = this.active_main_repo_path();
                                 let wt_for_bg = wt_path.clone();
                                 let wt_for_cb = wt_path.clone();
                                 let target_for_bg = target_ref.clone();
@@ -3604,18 +3994,14 @@ impl CockpitWorkspace {
                                                 format!("Synced worktree with {target_ref}"),
                                                 cx,
                                             );
-                                            ws.refresh_active_repo(cx);
+                                            if ws.active_main_repo_path() == expected_main {
+                                                ws.refresh_active_repo(cx);
+                                            }
                                         }
                                         Ok(WorktreeSyncOutcome::Conflicts {
                                             conflicted_files,
                                             ..
                                         }) => {
-                                            let name = wt_for_cb.file_name().map_or_else(
-                                                || "worktree".to_string(),
-                                                |s| s.to_string_lossy().into_owned(),
-                                            );
-                                            ws.worktrees.active_override = Some((name, wt_for_cb));
-                                            ws.center_tab = CenterTab::Conflicts;
                                             ws.push_warn_notice(
                                                 format!(
                                                     "Sync paused with {} conflict(s) — opening 3-Way Resolver",
@@ -3623,7 +4009,16 @@ impl CockpitWorkspace {
                                                 ),
                                                 cx,
                                             );
-                                            ws.refresh_active_repo(cx);
+                                            if ws.active_main_repo_path() == expected_main {
+                                                let name = wt_for_cb.file_name().map_or_else(
+                                                    || "worktree".to_string(),
+                                                    |s| s.to_string_lossy().into_owned(),
+                                                );
+                                                ws.worktrees.active_override =
+                                                    Some((name, wt_for_cb));
+                                                ws.center_tab = CenterTab::Conflicts;
+                                                ws.refresh_active_repo(cx);
+                                            }
                                         }
                                         Err(err) => ws.push_error_notice(err.to_string(), cx),
                                     },
@@ -4859,23 +5254,41 @@ impl CockpitWorkspace {
                                     let name = name_submit.read(cx).text().trim().to_string();
                                     let fetch = fetch_submit.read(cx).text().trim().to_string();
                                     let push = push_submit.read(cx).text().trim().to_string();
-                                    let push_opt = (!push.is_empty()).then_some(push.as_str());
+                                    let editing = editing_name.clone();
+                                    let repo_for_check = repo_path.clone();
+                                    let ok_msg = format!("Saved remote '{name}'");
                                     this.overlay = None;
-                                    let res = if let Some(ref old_name) = editing_name {
-                                        let r1 = if old_name == &name {
-                                            Ok(())
-                                        } else {
-                                            rename_remote(&repo_path, old_name, &name)
-                                        };
-                                        r1.and_then(|()| {
-                                            set_remote_urls(&repo_path, &name, &fetch, push_opt)
-                                        })
-                                    } else {
-                                        add_remote(&repo_path, &name, &fetch, push_opt)
-                                    };
-                                    this.finish_simple_op(
-                                        res,
-                                        &format!("Saved remote '{name}'"),
+                                    this.spawn_repo_write(
+                                        format!("Saving remote '{name}'..."),
+                                        move || {
+                                            let push_opt =
+                                                (!push.is_empty()).then_some(push.as_str());
+                                            if let Some(ref old_name) = editing {
+                                                let r1 = if old_name == &name {
+                                                    Ok(())
+                                                } else {
+                                                    rename_remote(&repo_path, old_name, &name)
+                                                };
+                                                r1.and_then(|()| {
+                                                    set_remote_urls(
+                                                        &repo_path, &name, &fetch, push_opt,
+                                                    )
+                                                })
+                                            } else {
+                                                add_remote(&repo_path, &name, &fetch, push_opt)
+                                            }
+                                        },
+                                        move |ws, res, cx| match res {
+                                            Ok(()) => {
+                                                ws.push_ok_notice(ok_msg, cx);
+                                                if ws.active_real_repo_path().as_deref()
+                                                    == Some(repo_for_check.as_path())
+                                                {
+                                                    ws.refresh_active_repo(cx);
+                                                }
+                                            }
+                                            Err(err) => ws.push_error_notice(err.to_string(), cx),
+                                        },
                                         cx,
                                     );
                                 }),

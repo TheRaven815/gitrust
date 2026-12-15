@@ -317,10 +317,18 @@ impl PreferencesStore {
         };
 
         prefs.sanitize();
-        prefs.apply_to_runtime();
         // Allow `GITRUST_LANG` environment override on startup without mutating saved preferences.
         if let Some(env_locale) = env_locale_override() {
             set_active_locale(env_locale);
+            set_global_git_executable(prefs.custom_git_path.as_deref().map(PathBuf::from));
+            set_repo_git_overrides(
+                prefs
+                    .repo_git_paths
+                    .iter()
+                    .map(|(repo, git)| (Path::new(repo), Path::new(git))),
+            );
+        } else {
+            prefs.apply_to_runtime();
         }
 
         let current = Arc::new(RwLock::new(prefs));
@@ -376,9 +384,29 @@ impl PreferencesStore {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
+            let prev_locale = guard.locale;
+            let prev_custom_git = guard.custom_git_path.clone();
+            let prev_repo_git = guard.repo_git_paths.clone();
+
             mutate(&mut guard);
             guard.sanitize();
-            guard.apply_to_runtime();
+
+            // Only push changed runtime fields so unrelated updates (like dragging panel borders)
+            // never re-run locale/Git routing setup or clobber a startup `GITRUST_LANG` override.
+            if guard.locale != prev_locale {
+                let _ = apply_locale_preference(guard.locale);
+            }
+            if guard.custom_git_path != prev_custom_git {
+                set_global_git_executable(guard.custom_git_path.as_deref().map(PathBuf::from));
+            }
+            if guard.repo_git_paths != prev_repo_git {
+                set_repo_git_overrides(
+                    guard
+                        .repo_git_paths
+                        .iter()
+                        .map(|(repo, git)| (Path::new(repo), Path::new(git))),
+                );
+            }
             guard.clone()
         };
 
@@ -559,6 +587,39 @@ mod tests {
         assert_eq!(snap.auto_fetch, AutoFetchInterval::Every15Min);
 
         // Reset global locale/git routing cleanly for other tests
+        crate::git_env::reset_git_routing();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unrelated_update_does_not_overwrite_active_locale() {
+        let dir =
+            std::env::temp_dir().join(format!("gitrust_prefs_selective_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let prefs_path = dir.join("preferences.toml");
+        let original_locale = crate::i18n::active_locale();
+
+        {
+            let store =
+                PreferencesStore::open_with_coalesce(&prefs_path, Duration::from_millis(20))
+                    .expect("open prefs store");
+            // Simulate a startup `GITRUST_LANG=tr` override while saved preference stays `Auto`.
+            set_active_locale(crate::i18n::Locale::Tr);
+
+            // Unrelated preference update (e.g. dragging sidebar width) must NOT overwrite locale.
+            store.update(|p| {
+                p.sidebar_width = 290.0;
+            });
+            assert_eq!(crate::i18n::active_locale(), crate::i18n::Locale::Tr);
+
+            // Explicitly changing the locale preference DOES update the runtime locale.
+            store.update(|p| {
+                p.locale = LocalePreference::En;
+            });
+            assert_eq!(crate::i18n::active_locale(), crate::i18n::Locale::En);
+        }
+
+        set_active_locale(original_locale);
         crate::git_env::reset_git_routing();
         let _ = std::fs::remove_dir_all(&dir);
     }

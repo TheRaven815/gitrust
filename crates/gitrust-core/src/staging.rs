@@ -170,11 +170,22 @@ pub struct MergeFileSplitResult {
     pub had_conflicts: bool,
 }
 
+/// Computes a fast FNV-1a fingerprint of `.git/index` (or `None` if absent) for TOCTOU checks.
+pub(crate) fn index_file_fingerprint(index_path: &Path) -> CoreResult<Option<u64>> {
+    if !index_path.is_file() {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(index_path).map_err(|e| CoreError::io("reading .git/index", e))?;
+    Ok(Some(fingerprint_bytes(&bytes)))
+}
+
 /// RAII guard owning a temporary scratch index copy (`GIT_INDEX_FILE`) AND a real
 /// `.git/index.lock` (`GitIndexLock`). Automatically removes the scratch file and lock on drop
 /// if not committed.
 struct ScratchIndexSession {
     index_lock: Option<GitIndexLock>,
+    real_index: PathBuf,
+    initial_index_fingerprint: Option<u64>,
     scratch_index: PathBuf,
 }
 
@@ -182,6 +193,7 @@ impl ScratchIndexSession {
     fn open(dirs: &ResolvedGitDirs) -> CoreResult<Self> {
         let index_lock = GitIndexLock::acquire(dirs)?;
         let real_index = dirs.git_dir.join("index");
+        let initial_index_fingerprint = index_file_fingerprint(&real_index)?;
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
         let scratch_index = dirs.git_dir.join(format!(
             "gitrust-scratch-index.{}.{seq}",
@@ -194,6 +206,8 @@ impl ScratchIndexSession {
 
         Ok(Self {
             index_lock: Some(index_lock),
+            real_index,
+            initial_index_fingerprint,
             scratch_index,
         })
     }
@@ -202,8 +216,21 @@ impl ScratchIndexSession {
         &self.scratch_index
     }
 
-    /// Publishes the scratch index into `.git/index` via the held `.git/index.lock`.
+    fn verify_real_index_unchanged(&self) -> CoreResult<()> {
+        let current = index_file_fingerprint(&self.real_index)?;
+        if current != self.initial_index_fingerprint {
+            return Err(CoreError::StaleOwnership {
+                expected: self.initial_index_fingerprint.unwrap_or(0),
+                actual: current.unwrap_or(0),
+            });
+        }
+        Ok(())
+    }
+
+    /// Publishes the scratch index into `.git/index` via the held `.git/index.lock` after
+    /// verifying that `.git/index` was not concurrently modified while locked.
     fn commit(mut self) -> CoreResult<()> {
+        self.verify_real_index_unchanged()?;
         let lock = self
             .index_lock
             .take()
@@ -259,11 +286,22 @@ pub fn load_raw_file_patch(
     staged: bool,
 ) -> CoreResult<Option<RawFilePatch>> {
     let dirs = resolve_git_dirs(repo_root)?;
+    load_raw_file_patch_in_dirs(&dirs, None, path, staged)
+}
+
+fn load_raw_file_patch_in_dirs(
+    dirs: &ResolvedGitDirs,
+    index_file: Option<&Path>,
+    path: &str,
+    staged: bool,
+) -> CoreResult<Option<RawFilePatch>> {
     let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
         .anchored_git_dir(&dirs.git_dir)
-        .read_only()
-        .args(DETERMINISTIC_WORKING_DIFF_ARGS)
-        .arg("-U3");
+        .read_only();
+    if let Some(idx_path) = index_file {
+        cmd = cmd.index_file(idx_path);
+    }
+    cmd = cmd.args(DETERMINISTIC_WORKING_DIFF_ARGS).arg("-U3");
     if staged {
         cmd = cmd.arg("--cached");
     }
@@ -633,9 +671,12 @@ pub fn discard_hunk_with_snapshot(
     hunk_index: usize,
     expected_diff_fingerprint: Option<u64>,
 ) -> CoreResult<Option<Vec<u8>>> {
-    apply_worktree_reverse_patch_with_snapshot(repo_root, path, expected_diff_fingerprint, |patch| {
-        build_hunk_patch(patch, hunk_index)
-    })
+    apply_worktree_reverse_patch_with_snapshot(
+        repo_root,
+        path,
+        expected_diff_fingerprint,
+        |patch| build_hunk_patch(patch, hunk_index),
+    )
 }
 
 /// Discards a single change block (line group) from the working tree (`git apply -R`).
@@ -666,15 +707,20 @@ pub fn stage_partial_with_merge_file(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+    // Acquire `.git/index.lock` and snapshot `.git/index` BEFORE reading index OIDs so external
+    // git processes cannot race between read and commit (eliminating TOCTOU).
+    let scratch = ScratchIndexSession::open(&dirs)?;
+
     let head_before = current_head_oid(&dirs.worktree_root)?;
     verify_expected_head(head_before.as_deref(), expected_head_oid)?;
 
-    // Resolve base (HEAD) and current staged (:0) blob OIDs plus file mode.
-    let base_oid = resolve_blob_oid(&dirs.worktree_root, &format!("HEAD:{path}"))?;
-    let (mode, staged_oid) = resolve_index_mode_and_oid(&dirs.worktree_root, path)?;
+    // Resolve base (HEAD) and current staged (:0) blob OIDs plus file mode from the locked snapshot.
+    let base_oid = resolve_blob_oid(&dirs, &format!("HEAD:{path}"))?;
+    let (mode, staged_oid) = resolve_index_mode_and_oid(&dirs, scratch.path(), path)?;
 
     // Write the desired target partial content as a loose blob object.
     let target_oid = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
         .args(["hash-object", "-w", "--stdin"])
         .stdin_bytes(selected_target_bytes.to_vec())
         .run_stdout_string()?
@@ -683,6 +729,7 @@ pub fn stage_partial_with_merge_file(
 
     // Perform 3-way object-id merge: current(staged) + base(HEAD) + other(target).
     let merge_out = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
         .args([
             "merge-file",
             "--object-id",
@@ -703,8 +750,8 @@ pub fn stage_partial_with_merge_file(
     let had_conflicts = !merge_out.success();
 
     if !had_conflicts {
-        let scratch = ScratchIndexSession::open(&dirs)?;
         GitCommand::in_repo(&dirs.worktree_root)
+            .anchored_git_dir(&dirs.git_dir)
             .index_file(scratch.path())
             .args([
                 "update-index",
@@ -746,10 +793,14 @@ where
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+    // Acquire `.git/index.lock` and snapshot `.git/index` BEFORE diffing so concurrent external
+    // modifications to `.git/index` can never be silently overwritten.
+    let scratch = ScratchIndexSession::open(&dirs)?;
+
     let head_before = current_head_oid(&dirs.worktree_root)?;
     verify_expected_head(head_before.as_deref(), expected_head_oid)?;
 
-    let raw_diff = load_raw_file_patch(&dirs.worktree_root, path, reverse_staged)?
+    let raw_diff = load_raw_file_patch_in_dirs(&dirs, Some(scratch.path()), path, reverse_staged)?
         .ok_or_else(|| CoreError::invalid_input(format!("no diff available for `{path}`")))?;
 
     if let Some(expected_fp) = expected_diff_fingerprint
@@ -762,9 +813,9 @@ where
     }
 
     let patch_bytes = build_patch(&raw_diff)?;
-    let scratch = ScratchIndexSession::open(&dirs)?;
 
     let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
         .index_file(scratch.path())
         .args(["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn"]);
     if reverse_staged {
@@ -873,15 +924,24 @@ fn verify_expected_head(actual: Option<&str>, expected: Option<&str>) -> CoreRes
     Ok(())
 }
 
-fn resolve_blob_oid(worktree_root: &Path, spec: &str) -> CoreResult<String> {
-    let out = GitCommand::in_repo(worktree_root)
+fn resolve_blob_oid(dirs: &ResolvedGitDirs, spec: &str) -> CoreResult<String> {
+    let out = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only()
         .args(["rev-parse", "--verify", spec])
         .run_stdout_string()?;
     Ok(out.trim().to_string())
 }
 
-fn resolve_index_mode_and_oid(worktree_root: &Path, path: &str) -> CoreResult<(String, String)> {
-    let out = GitCommand::in_repo(worktree_root)
+fn resolve_index_mode_and_oid(
+    dirs: &ResolvedGitDirs,
+    index_file: &Path,
+    path: &str,
+) -> CoreResult<(String, String)> {
+    let out = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .index_file(index_file)
+        .read_only()
         .args(["ls-files", "--stage", "--", path])
         .run_stdout_string()?;
     let first = out
@@ -1146,10 +1206,9 @@ mod tests {
             .expect("patch present");
         assert_eq!(raw.hunks.len(), 2);
 
-        let snapshot =
-            discard_hunk_with_snapshot(&repo, "file.txt", 0, Some(raw.diff_fingerprint))
-                .expect("discard hunk 0")
-                .expect("snapshot must be captured");
+        let snapshot = discard_hunk_with_snapshot(&repo, "file.txt", 0, Some(raw.diff_fingerprint))
+            .expect("discard hunk 0")
+            .expect("snapshot must be captured");
         assert_eq!(snapshot, modified);
 
         let after_discard = std::fs::read(repo.join("file.txt")).expect("read after discard");
@@ -1162,6 +1221,34 @@ mod tests {
         assert_eq!(
             std::fs::read(repo.join("file.txt")).expect("read restored"),
             modified
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn scratch_index_session_detects_concurrent_index_change_before_commit() {
+        let repo = create_repo("toctou_detect", b"hello\n");
+        let dirs = resolve_git_dirs(&repo).expect("dirs");
+        let real_index = dirs.git_dir.join("index");
+        let original_bytes = std::fs::read(&real_index).expect("read original index");
+
+        let session = ScratchIndexSession::open(&dirs).expect("open scratch session");
+        // Simulate an external rogue process replacing `.git/index` while locked.
+        let mut tampered = original_bytes.clone();
+        tampered.push(0x42);
+        std::fs::write(&real_index, &tampered).expect("tamper index");
+
+        let err = session
+            .commit()
+            .expect_err("commit must reject externally modified .git/index");
+        assert!(
+            matches!(err, CoreError::StaleOwnership { .. }),
+            "expected StaleOwnership, got {err:?}"
+        );
+        assert!(
+            !dirs.git_dir.join("index.lock").exists(),
+            "index.lock must be cleaned up on rejected commit"
         );
 
         let _ = std::fs::remove_dir_all(&repo);

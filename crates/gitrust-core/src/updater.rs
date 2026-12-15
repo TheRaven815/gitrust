@@ -757,8 +757,7 @@ pub fn download_and_verify_release_asset_with_progress(
 
     // Reuse an existing verified cached package when its size and SHA-256 match.
     if final_path.is_file() {
-        let within_cap = std::fs::metadata(&final_path)
-            .is_ok_and(|m| m.len() <= MAX_UPDATE_BYTES);
+        let within_cap = std::fs::metadata(&final_path).is_ok_and(|m| m.len() <= MAX_UPDATE_BYTES);
         on_progress(UpdateDownloadProgress {
             downloaded_bytes: asset.size_bytes,
             total_bytes: total_hint,
@@ -1080,7 +1079,7 @@ fn cleanup_old_update_dirs(root: &Path, keep_version: &str) {
     }
 }
 
-#[allow(unused_variables, clippy::unnecessary_wraps)]
+#[allow(unused_variables)]
 fn prepare_platform_staging(
     package_path: &Path,
     version_dir: &Path,
@@ -1088,6 +1087,12 @@ fn prepare_platform_staging(
     cancel: Option<&CancellationToken>,
     on_progress: &mut impl FnMut(UpdateDownloadProgress),
 ) -> CoreResult<(Option<PathBuf>, Option<PathBuf>)> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(CoreError::Cancelled {
+            reason: "update staging cancelled".to_string(),
+        });
+    }
+
     #[cfg(windows)]
     {
         let is_zip = package_path
@@ -1243,9 +1248,7 @@ fn read_u32_le(bytes: &[u8], off: usize) -> CoreResult<u32> {
     let slice = bytes
         .get(off..off + 4)
         .ok_or_else(|| CoreError::invalid_input("truncated ZIP header"))?;
-    Ok(u32::from_le_bytes([
-        slice[0], slice[1], slice[2], slice[3],
-    ]))
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1581,7 +1584,9 @@ fn extract_zip_safely_with_limit(
         }
         let Some(parent) = dest_path.parent() else {
             let _ = std::fs::remove_dir_all(extract_dir);
-            return Err(CoreError::invalid_input("ZIP entry has no parent directory"));
+            return Err(CoreError::invalid_input(
+                "ZIP entry has no parent directory",
+            ));
         };
         std::fs::create_dir_all(parent)
             .map_err(|e| CoreError::io("creating parent directory for ZIP entry", e))?;
@@ -1726,6 +1731,54 @@ fn verify_windows_authenticode_signature(staged_exe: &Path) -> CoreResult<()> {
     validate_windows_authenticode_match(current.as_ref(), &candidate)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+const WINDOWS_PORTABLE_UPDATE_SCRIPT: &str = r#"
+param([int]$ParentPid, [string]$SourceExe, [string]$TargetExe)
+for ($i = 0; $i -lt 120; $i++) {
+    if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 250
+}
+if (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue) {
+    exit 0
+}
+function Invoke-WithRetry([scriptblock]$Action, [int]$MaxAttempts = 10) {
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        try {
+            & $Action
+            return
+        } catch {
+            if ($attempt -ge $MaxAttempts) { throw }
+            $delayMs = [Math]::Min(1500, 200 * $attempt)
+            Start-Sleep -Milliseconds $delayMs
+        }
+    }
+}
+$Backup = "$TargetExe.old"
+try {
+    if (Test-Path -LiteralPath $Backup) {
+        Invoke-WithRetry { Remove-Item -LiteralPath $Backup -Force -ErrorAction Stop } 5
+    }
+    if (Test-Path -LiteralPath $TargetExe) {
+        Invoke-WithRetry { Move-Item -LiteralPath $TargetExe -Destination $Backup -Force -ErrorAction Stop } 10
+    }
+    Invoke-WithRetry { Copy-Item -LiteralPath $SourceExe -Destination $TargetExe -Force -ErrorAction Stop } 10
+    Start-Process -FilePath $TargetExe
+    Start-Sleep -Seconds 2
+    if (Test-Path -LiteralPath $Backup) {
+        Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue
+    }
+} catch {
+    if (-not (Test-Path -LiteralPath $TargetExe) -and (Test-Path -LiteralPath $Backup)) {
+        try {
+            Invoke-WithRetry { Move-Item -LiteralPath $Backup -Destination $TargetExe -Force -ErrorAction Stop } 5
+        } catch {
+            # Best-effort rollback on exit.
+        }
+    }
+    exit 1
+}
+"#;
+
 #[cfg(windows)]
 fn spawn_windows_portable_replace_and_relaunch(
     staged_exe: &Path,
@@ -1735,27 +1788,7 @@ fn spawn_windows_portable_replace_and_relaunch(
         .parent()
         .unwrap_or_else(|| Path::new("."))
         .join("apply_gitrust_update.ps1");
-    let script = r#"
-param([int]$ParentPid, [string]$SourceExe, [string]$TargetExe)
-for ($i = 0; $i -lt 120; $i++) {
-    if (-not (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue)) { break }
-    Start-Sleep -Milliseconds 250
-}
-$Backup = "$TargetExe.old"
-try {
-    if (Test-Path -LiteralPath $Backup) { Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue }
-    if (Test-Path -LiteralPath $TargetExe) { Move-Item -LiteralPath $TargetExe -Destination $Backup -Force }
-    Copy-Item -LiteralPath $SourceExe -Destination $TargetExe -Force
-    Start-Process -FilePath $TargetExe
-    Start-Sleep -Seconds 2
-    if (Test-Path -LiteralPath $Backup) { Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue }
-} catch {
-    if (-not (Test-Path -LiteralPath $TargetExe) -and (Test-Path -LiteralPath $Backup)) {
-        Move-Item -LiteralPath $Backup -Destination $TargetExe -Force -ErrorAction SilentlyContinue
-    }
-}
-"#;
-    std::fs::write(&script_path, script)
+    std::fs::write(&script_path, WINDOWS_PORTABLE_UPDATE_SCRIPT)
         .map_err(|e| CoreError::io("writing Windows update relaunch script", e))?;
 
     let mut cmd = std::process::Command::new("powershell.exe");
@@ -2017,13 +2050,8 @@ fn detect_writable_macos_app_bundle() -> Option<PathBuf> {
     None
 }
 
-#[cfg(target_os = "macos")]
-fn spawn_macos_replace_and_relaunch(
-    staged_app: &Path,
-    target_app: &Path,
-    dmg_path: &Path,
-) -> CoreResult<()> {
-    let script = r#"
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_REPLACE_UPDATE_SCRIPT: &str = r#"
 PID="$1"; STAGED="$2"; TARGET="$3"; DMG="$4"
 BACKUP="${TARGET}.old.$$"
 i=0
@@ -2031,6 +2059,9 @@ while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 120 ]; do
   sleep 0.25
   i=$((i + 1))
 done
+if kill -0 "$PID" 2>/dev/null; then
+  exit 0
+fi
 if mv "$TARGET" "$BACKUP" && ditto "$STAGED" "$TARGET"; then
   rm -rf "$BACKUP" "$STAGED" "$DMG"
   open -n "$TARGET"
@@ -2039,9 +2070,16 @@ else
   exit 1
 fi
 "#;
+
+#[cfg(target_os = "macos")]
+fn spawn_macos_replace_and_relaunch(
+    staged_app: &Path,
+    target_app: &Path,
+    dmg_path: &Path,
+) -> CoreResult<()> {
     std::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg(script)
+        .arg(MACOS_REPLACE_UPDATE_SCRIPT)
         .arg("gitrust-updater")
         .arg(std::process::id().to_string())
         .arg(staged_app)
@@ -2998,10 +3036,8 @@ mod tests {
             let crc_val = crc.sum();
 
             let compressed = if method == 8 {
-                let mut enc = flate2::write::DeflateEncoder::new(
-                    Vec::new(),
-                    flate2::Compression::default(),
-                );
+                let mut enc =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
                 enc.write_all(raw_data).expect("deflate");
                 enc.finish().expect("finish deflate")
             } else {
@@ -3071,7 +3107,9 @@ mod tests {
         use std::io::BufRead;
         use std::net::TcpListener;
 
-        assert!(validate_update_url("https://github.com/org/repo/releases/download/v1/app.zip").is_ok());
+        assert!(
+            validate_update_url("https://github.com/org/repo/releases/download/v1/app.zip").is_ok()
+        );
         assert!(validate_update_url("http://127.0.0.1:8080/app.zip").is_ok());
         for bad in [
             "http://example.com/app.zip",
@@ -3145,7 +3183,13 @@ mod tests {
         // Valid archive with stored + deflated entries
         let valid_zip = build_test_zip(&[
             ("gitrust.exe", b"MZ-valid-stored", 0, 20, 0),
-            ("sub/readme.txt", b"deflated-hello-world-repeated-repeated", 8, 20, 0),
+            (
+                "sub/readme.txt",
+                b"deflated-hello-world-repeated-repeated",
+                8,
+                20,
+                0,
+            ),
         ]);
         let valid_path = tmp.join("valid.zip");
         let valid_out = tmp.join("out_valid");
@@ -3182,17 +3226,23 @@ mod tests {
         }
 
         // Unix symlink entry (`version_made_by` Unix=3, `S_IFLNK = 0o120000`) must be rejected
-        let symlink_zip = build_test_zip(&[("link.exe", b"/etc/passwd", 0, 3 << 8, 0o120_777 << 16)]);
+        let symlink_zip =
+            build_test_zip(&[("link.exe", b"/etc/passwd", 0, 3 << 8, 0o120_777 << 16)]);
         let sym_path = tmp.join("sym.zip");
         std::fs::write(&sym_path, &symlink_zip).expect("write sym zip");
-        assert!(extract_zip_safely_with_limit(&sym_path, &tmp.join("out_sym"), 1024 * 1024, None).is_err());
+        assert!(
+            extract_zip_safely_with_limit(&sym_path, &tmp.join("out_sym"), 1024 * 1024, None)
+                .is_err()
+        );
 
         // Zip bomb exceeding total uncompressed byte limit must be rejected
         let bomb_payload = vec![b'0'; 8192];
         let bomb_zip = build_test_zip(&[("gitrust.exe", &bomb_payload, 8, 20, 0)]);
         let bomb_path = tmp.join("bomb.zip");
         std::fs::write(&bomb_path, &bomb_zip).expect("write bomb zip");
-        assert!(extract_zip_safely_with_limit(&bomb_path, &tmp.join("out_bomb"), 1024, None).is_err());
+        assert!(
+            extract_zip_safely_with_limit(&bomb_path, &tmp.join("out_bomb"), 1024, None).is_err()
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -3240,10 +3290,42 @@ mod tests {
 
         assert!(validate_windows_authenticode_match(Some(&win_official), &win_official).is_ok());
         assert!(validate_windows_authenticode_match(Some(&win_official), &win_unsigned).is_err());
-        assert!(validate_windows_authenticode_match(Some(&win_official), &win_other_signer).is_err());
+        assert!(
+            validate_windows_authenticode_match(Some(&win_official), &win_other_signer).is_err()
+        );
         assert!(validate_windows_authenticode_match(Some(&win_official), &win_tampered).is_err());
         assert!(validate_windows_authenticode_match(Some(&win_unsigned), &win_tampered).is_err());
         assert!(validate_windows_authenticode_match(Some(&win_unsigned), &win_unsigned).is_ok());
         assert!(validate_windows_authenticode_match(Some(&win_unsigned), &win_official).is_ok());
+    }
+
+    #[test]
+    fn prepare_platform_staging_propagates_cancel_and_replace_scripts_guard_live_parent_and_retry()
+    {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = prepare_platform_staging(
+            Path::new("dummy.zip"),
+            Path::new("."),
+            0,
+            Some(&cancel),
+            &mut |_| {},
+        )
+        .expect_err("cancelled token must not be swallowed");
+        assert!(matches!(err, CoreError::Cancelled { .. }));
+
+        // Windows script must exit cleanly if parent PID is still alive and retry Move-Item/Copy-Item.
+        assert!(WINDOWS_PORTABLE_UPDATE_SCRIPT.contains("Invoke-WithRetry"));
+        assert!(WINDOWS_PORTABLE_UPDATE_SCRIPT.contains(
+            "if (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue) {\n    exit 0\n}"
+        ));
+        assert!(WINDOWS_PORTABLE_UPDATE_SCRIPT.contains("Move-Item -LiteralPath $TargetExe"));
+        assert!(WINDOWS_PORTABLE_UPDATE_SCRIPT.contains("Copy-Item -LiteralPath $SourceExe"));
+
+        // macOS script must exit cleanly if parent PID is still alive before running `mv`.
+        assert!(
+            MACOS_REPLACE_UPDATE_SCRIPT
+                .contains("if kill -0 \"$PID\" 2>/dev/null; then\n  exit 0\nfi")
+        );
     }
 }

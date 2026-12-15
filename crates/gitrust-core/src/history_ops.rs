@@ -708,14 +708,14 @@ pub fn apply_commit_file_changes(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     ensure_ordinary_commit(&dirs.worktree_root)?;
 
-    let patch = create_patch_from_commit_files_inner(
+    let patch_bytes = create_patch_from_commit_files_inner(
         &dirs.worktree_root,
         &dirs.git_dir,
         commit_sha,
         paths,
         explicit_parent,
     )?;
-    if patch.trim().is_empty() {
+    if patch_bytes.iter().all(u8::is_ascii_whitespace) {
         return Err(CoreError::invalid_input(
             "Selected files have no applicable diff in this commit",
         ));
@@ -727,7 +727,7 @@ pub fn apply_commit_file_changes(
     if reverse {
         cmd = cmd.arg("--reverse");
     }
-    let out = cmd.stdin_bytes(patch.into_bytes()).output()?;
+    let out = cmd.stdin_bytes(patch_bytes).output()?;
     if out.success() {
         let verb = if reverse { "Reverted" } else { "Cherry-picked" };
         return Ok(ApplyCommitFilesOutcome {
@@ -843,7 +843,7 @@ fn create_patch_from_commit_files_inner(
     commit_sha: &str,
     paths: &[String],
     explicit_parent: Option<&str>,
-) -> CoreResult<String> {
+) -> CoreResult<Vec<u8>> {
     let base = resolve_base_ref_for_commit(worktree_root, git_dir, commit_sha, explicit_parent)?;
     let mut args = vec![
         "diff".to_string(),
@@ -856,11 +856,12 @@ fn create_patch_from_commit_files_inner(
         "--".to_string(),
     ];
     args.extend(paths.iter().cloned());
-    GitCommand::in_repo(worktree_root)
+    Ok(GitCommand::in_repo(worktree_root)
         .anchored_git_dir(git_dir)
         .read_only()
         .args(args)
-        .run_stdout_string()
+        .run_checked()?
+        .stdout)
 }
 
 /// 7. Generates a binary-safe unified patch for selected files of `commit_sha`.
@@ -879,13 +880,14 @@ pub fn create_patch_from_commit_files(
         validate_rel_path(p)?;
     }
     let dirs = resolve_git_dirs(repo_root)?;
-    create_patch_from_commit_files_inner(
+    let bytes = create_patch_from_commit_files_inner(
         &dirs.worktree_root,
         &dirs.git_dir,
         commit_sha,
         paths,
         explicit_parent,
-    )
+    )?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// 8. Reads a file's repository version at revision `rev` (capped at `max_bytes`).
@@ -1065,7 +1067,14 @@ mod tests {
         git(&root, &["commit", "-m", "add later"]);
 
         // Invalid, misspelled, empty, or flag-like revisions must fail AND preserve local files.
-        for bad_rev in ["", "   ", "not-a-real-rev", "deadbeef00000000", "--staged", "-n"] {
+        for bad_rev in [
+            "",
+            "   ",
+            "not-a-real-rev",
+            "deadbeef00000000",
+            "--staged",
+            "-n",
+        ] {
             let err = checkout_file_from_revision(&root, bad_rev, "later.txt");
             assert!(err.is_err(), "expected error for invalid rev `{bad_rev}`");
             assert_eq!(
@@ -1079,6 +1088,30 @@ mod tests {
         checkout_file_from_revision(&root, &first_oid, "later.txt")
             .expect("valid commit without file should succeed");
         assert!(!root.join("later.txt").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_commit_file_changes_preserves_non_utf8_binary_bytes() {
+        let root = mk_temp_repo();
+        let base_bytes = b"prefix\ncaf\xe9 \x80 v1\n".to_vec();
+        let v2_bytes = b"prefix\ncaf\xe9 \xff \xfe v2\n".to_vec();
+        fs::write(root.join("raw.dat"), &base_bytes).unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "v1"]);
+
+        fs::write(root.join("raw.dat"), &v2_bytes).unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "v2"]);
+        let c2 = git(&root, &["rev-parse", "HEAD"]);
+
+        // Revert v2 back into working tree -> must match exact non-UTF-8 base_bytes (no U+FFFD!).
+        let rev_outcome =
+            apply_commit_file_changes(&root, &c2, &["raw.dat".to_string()], true, None)
+                .expect("reverse apply non-UTF-8 patch");
+        assert!(!rev_outcome.had_conflicts);
+        assert_eq!(fs::read(root.join("raw.dat")).unwrap(), base_bytes);
 
         let _ = fs::remove_dir_all(&root);
     }

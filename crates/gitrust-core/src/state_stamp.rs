@@ -1,7 +1,8 @@
 //! Lightweight filesystem fingerprint (`RepoStateStamp`) for `.git` metadata.
 //!
-//! Allows the runtime to skip spawning `git` subprocesses completely when `HEAD`, `packed-refs`,
-//! `config`, `config.worktree`, active branch ref, and tracking upstream ref have not changed.
+//! Allows the runtime to skip spawning `git` subprocesses completely when `HEAD`, `index`,
+//! `packed-refs`, `refs/stash`, `config`, `config.worktree`, in-progress operation markers,
+//! active branch ref, and tracking upstream ref have not changed.
 //! Automatically detects `reftable` repositories and signals callers to fall back to native Git.
 
 use std::fs::File;
@@ -73,14 +74,27 @@ pub enum StampProbe {
     ComplexConfig,
 }
 
-/// Fingerprint of the core Git metadata files that govern branch, HEAD, and upstream sync state.
+/// Fingerprint of the core Git metadata files that govern branch, HEAD, index, stash,
+/// in-progress operations, and upstream sync state.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RepoStateStamp {
     pub head: FileFingerprint,
+    pub index: FileFingerprint,
     pub packed_refs: FileFingerprint,
+    pub stash_ref: FileFingerprint,
+    pub stash_log: FileFingerprint,
     pub config: FileFingerprint,
     pub config_worktree: FileFingerprint,
     pub worktrees_dir: FileFingerprint,
+    pub merge_head: FileFingerprint,
+    pub cherry_pick_head: FileFingerprint,
+    pub revert_head: FileFingerprint,
+    pub squash_msg: FileFingerprint,
+    pub rebase_merge: FileFingerprint,
+    pub rebase_merge_msgnum: FileFingerprint,
+    pub rebase_apply: FileFingerprint,
+    pub rebase_apply_next: FileFingerprint,
+    pub sequencer_todo: FileFingerprint,
     pub active_branch_ref: Option<(String, FileFingerprint)>,
     pub tracking_ref: Option<(String, FileFingerprint)>,
 }
@@ -124,12 +138,38 @@ impl RepoStateStamp {
         }
 
         let head_path = dirs.git_dir.join("HEAD");
+        let index_path = dirs.git_dir.join("index");
         let packed_refs_path = dirs.common_dir.join("packed-refs");
+        let stash_ref_path = dirs.common_dir.join("refs").join("stash");
+        let stash_log_path = dirs.common_dir.join("logs").join("refs").join("stash");
+        let rebase_merge_dir = dirs.git_dir.join("rebase-merge");
+        let rebase_apply_dir = dirs.git_dir.join("rebase-apply");
 
         let head = FileFingerprint::from_path(&head_path);
+        let index = FileFingerprint::from_path(&index_path);
         let packed_refs = FileFingerprint::from_path(&packed_refs_path);
+        let stash_ref = FileFingerprint::from_path(&stash_ref_path);
+        let stash_log = FileFingerprint::from_path(&stash_log_path);
         let config = FileFingerprint::from_path(&config_path);
         let config_worktree = FileFingerprint::from_path(&config_worktree_path);
+        let merge_head = FileFingerprint::from_path(&dirs.git_dir.join("MERGE_HEAD"));
+        let cherry_pick_head = FileFingerprint::from_path(&dirs.git_dir.join("CHERRY_PICK_HEAD"));
+        let revert_head = FileFingerprint::from_path(&dirs.git_dir.join("REVERT_HEAD"));
+        let squash_msg = FileFingerprint::from_path(&dirs.git_dir.join("SQUASH_MSG"));
+        let rebase_merge = FileFingerprint::from_path(&rebase_merge_dir);
+        let rebase_merge_msgnum = if rebase_merge.exists {
+            FileFingerprint::from_path(&rebase_merge_dir.join("msgnum"))
+        } else {
+            FileFingerprint::MISSING
+        };
+        let rebase_apply = FileFingerprint::from_path(&rebase_apply_dir);
+        let rebase_apply_next = if rebase_apply.exists {
+            FileFingerprint::from_path(&rebase_apply_dir.join("next"))
+        } else {
+            FileFingerprint::MISSING
+        };
+        let sequencer_todo =
+            FileFingerprint::from_path(&dirs.git_dir.join("sequencer").join("todo"));
 
         let head_text = std::fs::read_to_string(&head_path).unwrap_or_default();
         let active_ref_name = parse_symbolic_head(&head_text).filter(|name| safe_ref_path(name));
@@ -157,10 +197,22 @@ impl RepoStateStamp {
 
         Ok(StampProbe::Ready(Box::new(Self {
             head,
+            index,
             packed_refs,
+            stash_ref,
+            stash_log,
             config,
             config_worktree,
             worktrees_dir: FileFingerprint::from_path(&dirs.common_dir.join("worktrees")),
+            merge_head,
+            cherry_pick_head,
+            revert_head,
+            squash_msg,
+            rebase_merge,
+            rebase_merge_msgnum,
+            rebase_apply,
+            rebase_apply_next,
+            sequencer_todo,
             active_branch_ref,
             tracking_ref,
         })))
@@ -397,6 +449,138 @@ mod tests {
         let dirs = resolve_git_dirs_fast(&dir).expect("resolve dirs");
         let probe = RepoStateStamp::probe(&dirs).expect("probe");
         assert_eq!(probe, StampProbe::UnsupportedReftable);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn stamp_detects_index_stash_and_in_progress_op_markers() {
+        let dir = std::env::temp_dir().join(format!("gitrust_stamp_ops_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create repo dir");
+
+        GitCommand::in_repo(&dir)
+            .args(["init", "-b", "main"])
+            .run_checked()
+            .expect("init");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.email", "test@gitrust.dev"])
+            .run_checked()
+            .expect("email");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.name", "GitRust Test"])
+            .run_checked()
+            .expect("name");
+        std::fs::write(dir.join("a.txt"), "v1\n").expect("write a.txt");
+        GitCommand::in_repo(&dir)
+            .args(["add", "."])
+            .run_checked()
+            .expect("add");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "first"])
+            .run_checked()
+            .expect("commit 1");
+
+        let dirs = resolve_git_dirs_fast(&dir).expect("resolve dirs");
+        let probe = || match RepoStateStamp::probe(&dirs).expect("probe") {
+            StampProbe::Ready(s) => *s,
+            other => panic!("expected Ready stamp, got {other:?}"),
+        };
+
+        let s_initial = probe();
+
+        // 1. `git add` modifies `.git/index` without touching HEAD/refs.
+        std::fs::write(dir.join("a.txt"), "v2-staged\n").expect("modify a.txt");
+        GitCommand::in_repo(&dir)
+            .args(["add", "a.txt"])
+            .run_checked()
+            .expect("git add");
+        let s_staged = probe();
+        assert!(
+            !s_staged.is_unchanged_since(&s_initial),
+            "stamp must change on git add (.git/index)"
+        );
+
+        // 2. `git reset` restores `.git/index`.
+        GitCommand::in_repo(&dir)
+            .args(["reset", "HEAD", "a.txt"])
+            .run_checked()
+            .expect("git reset");
+        let s_reset = probe();
+        assert!(
+            !s_reset.is_unchanged_since(&s_staged),
+            "stamp must change on git reset (.git/index)"
+        );
+
+        // 3. `git stash push` updates `refs/stash` + `logs/refs/stash`.
+        GitCommand::in_repo(&dir)
+            .args(["stash", "push", "-m", "s1"])
+            .run_checked()
+            .expect("stash 1");
+        let s_stash1 = probe();
+        assert!(
+            !s_stash1.is_unchanged_since(&s_reset),
+            "stamp must change on git stash push"
+        );
+        assert!(s_stash1.stash_ref.exists);
+
+        // Second stash then dropping older stash@{1} keeps `refs/stash` OID equal but changes `logs/refs/stash`.
+        std::fs::write(dir.join("a.txt"), "v3-stash\n").expect("modify for stash 2");
+        GitCommand::in_repo(&dir)
+            .args(["stash", "push", "-m", "s2"])
+            .run_checked()
+            .expect("stash 2");
+        let s_stash2 = probe();
+        assert!(!s_stash2.is_unchanged_since(&s_stash1));
+
+        GitCommand::in_repo(&dir)
+            .args(["stash", "drop", "stash@{1}"])
+            .run_checked()
+            .expect("drop older stash");
+        let s_stash_dropped = probe();
+        assert!(
+            !s_stash_dropped.is_unchanged_since(&s_stash2),
+            "stamp must change when non-top stash is dropped"
+        );
+
+        // 4. In-progress operation markers (`MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`,
+        //    `SQUASH_MSG`, `rebase-merge/msgnum`, `rebase-apply/next`, `sequencer/todo`).
+        let mut prev = s_stash_dropped;
+        for marker in [
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "SQUASH_MSG",
+        ] {
+            let p = dirs.git_dir.join(marker);
+            std::fs::write(&p, "0123456789abcdef0123456789abcdef01234567\n").expect("write marker");
+            let next = probe();
+            assert!(
+                !next.is_unchanged_since(&prev),
+                "stamp must change when {marker} appears"
+            );
+            std::fs::remove_file(&p).expect("remove marker");
+            let cleared = probe();
+            assert!(
+                !cleared.is_unchanged_since(&next),
+                "stamp must change when {marker} is removed"
+            );
+            prev = cleared;
+        }
+
+        let rm_dir = dirs.git_dir.join("rebase-merge");
+        std::fs::create_dir_all(&rm_dir).expect("mkdir rebase-merge");
+        std::fs::write(rm_dir.join("msgnum"), "1\n").expect("write msgnum 1");
+        let s_rb1 = probe();
+        assert!(!s_rb1.is_unchanged_since(&prev));
+        std::fs::write(rm_dir.join("msgnum"), "2\n").expect("write msgnum 2");
+        let s_rb2 = probe();
+        assert!(
+            !s_rb2.is_unchanged_since(&s_rb1),
+            "stamp must detect rebase-merge step progression"
+        );
+        std::fs::remove_dir_all(&rm_dir).expect("rm rebase-merge");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

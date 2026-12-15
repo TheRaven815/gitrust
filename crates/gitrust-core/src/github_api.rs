@@ -10,8 +10,22 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+/// RFC 3986 unreserved characters stay literal; every other byte (including `/`, `#`, `?`, `%`,
+/// `&`, whitespace, and control characters) is percent-encoded so a single URL path segment or
+/// query parameter value cannot inject extra path segments, query strings, or fragments.
+const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+fn encode_url_segment(segment: &str) -> String {
+    utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string()
+}
 
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
@@ -414,7 +428,9 @@ impl GitHubClient {
 
     /// Fetches repository metadata (including `fork` flag and `parent` upstream repository).
     pub fn get_repository(&self, owner: &str, repo: &str) -> CoreResult<GitHubRepoInfo> {
-        let val = self.get_json(&format!("/repos/{owner}/{repo}"))?;
+        let owner_enc = encode_url_segment(owner);
+        let repo_enc = encode_url_segment(repo);
+        let val = self.get_json(&format!("/repos/{owner_enc}/{repo_enc}"))?;
         parse_repo_json(&val, GitHubRepoCategory::Owned).ok_or_else(|| CoreError::Serialization {
             context: "parsing repository info".to_string(),
             detail: "missing required fields in GitHub repo JSON".to_string(),
@@ -434,7 +450,7 @@ impl GitHubClient {
             .filter(|s| !s.is_empty())
             .map_or_else(
                 || "/user/repos".to_string(),
-                |org| format!("/orgs/{org}/repos"),
+                |org| format!("/orgs/{}/repos", encode_url_segment(org)),
             );
         let payload = json!({
             "name": name,
@@ -452,8 +468,13 @@ impl GitHubClient {
     /// Syncs a fork branch with its upstream parent repository via GitHub's
     /// `POST /repos/{owner}/{repo}/merge-upstream` endpoint.
     pub fn sync_fork(&self, owner: &str, repo: &str, branch: &str) -> CoreResult<SyncForkResult> {
+        let owner_enc = encode_url_segment(owner);
+        let repo_enc = encode_url_segment(repo);
         let payload = json!({ "branch": branch.trim() });
-        let val = self.post_json(&format!("/repos/{owner}/{repo}/merge-upstream"), &payload)?;
+        let val = self.post_json(
+            &format!("/repos/{owner_enc}/{repo_enc}/merge-upstream"),
+            &payload,
+        )?;
         Ok(SyncForkResult {
             message: val
                 .get("message")
@@ -480,8 +501,11 @@ impl GitHubClient {
         repo: &str,
         state: &str,
     ) -> CoreResult<Vec<PullRequestSummary>> {
+        let owner_enc = encode_url_segment(owner);
+        let repo_enc = encode_url_segment(repo);
+        let state_enc = encode_url_segment(state);
         let val = self.get_json(&format!(
-            "/repos/{owner}/{repo}/pulls?state={state}&sort=updated&direction=desc&per_page=50"
+            "/repos/{owner_enc}/{repo_enc}/pulls?state={state_enc}&sort=updated&direction=desc&per_page=50"
         ))?;
         let arr = val.as_array().ok_or_else(|| CoreError::Serialization {
             context: "parsing pull requests list".to_string(),
@@ -500,7 +524,9 @@ impl GitHubClient {
         repo: &str,
         number: u64,
     ) -> CoreResult<PullRequestDetail> {
-        let pr_val = self.get_json(&format!("/repos/{owner}/{repo}/pulls/{number}"))?;
+        let owner_enc = encode_url_segment(owner);
+        let repo_enc = encode_url_segment(repo);
+        let pr_val = self.get_json(&format!("/repos/{owner_enc}/{repo_enc}/pulls/{number}"))?;
         let mut summary =
             parse_pr_summary(&pr_val, owner, repo).ok_or_else(|| CoreError::Serialization {
                 context: format!("parsing PR #{number}"),
@@ -509,7 +535,7 @@ impl GitHubClient {
 
         let files = self
             .get_json(&format!(
-                "/repos/{owner}/{repo}/pulls/{number}/files?per_page=100"
+                "/repos/{owner_enc}/{repo_enc}/pulls/{number}/files?per_page=100"
             ))
             .ok()
             .and_then(|v| v.as_array().cloned())
@@ -517,7 +543,7 @@ impl GitHubClient {
 
         let reviews: Vec<PrReviewEntry> = self
             .get_json(&format!(
-                "/repos/{owner}/{repo}/pulls/{number}/reviews?per_page=50"
+                "/repos/{owner_enc}/{repo_enc}/pulls/{number}/reviews?per_page=50"
             ))
             .ok()
             .and_then(|v| v.as_array().cloned())
@@ -556,6 +582,8 @@ impl GitHubClient {
                 "Pull Request title cannot be empty",
             ));
         }
+        let owner_enc = encode_url_segment(owner);
+        let repo_enc = encode_url_segment(repo);
         let payload = json!({
             "title": title,
             "body": req.body,
@@ -563,7 +591,7 @@ impl GitHubClient {
             "base": req.base.trim(),
             "draft": req.draft,
         });
-        let val = self.post_json(&format!("/repos/{owner}/{repo}/pulls"), &payload)?;
+        let val = self.post_json(&format!("/repos/{owner_enc}/{repo_enc}/pulls"), &payload)?;
         parse_pr_summary(&val, owner, repo).ok_or_else(|| CoreError::Serialization {
             context: "parsing created Pull Request".to_string(),
             detail: "missing required fields in PR response".to_string(),
@@ -578,15 +606,18 @@ impl GitHubClient {
         git_ref: &str,
     ) -> CoreResult<CiStatusSummary> {
         let trimmed = git_ref.trim();
+        let owner_enc = encode_url_segment(owner);
+        let repo_enc = encode_url_segment(repo);
+        let ref_enc = encode_url_segment(trimmed);
         let val = self.get_json(&format!(
-            "/repos/{owner}/{repo}/commits/{trimmed}/check-runs?per_page=50"
+            "/repos/{owner_enc}/{repo_enc}/commits/{ref_enc}/check-runs?per_page=50"
         ))?;
         let runs: Vec<CheckRunInfo> = val
             .get("check_runs")
             .and_then(serde_json::Value::as_array)
             .map_or_default(|arr| arr.iter().filter_map(parse_check_run).collect());
 
-        let actions_url = format!("{}/{owner}/{repo}/actions", self.web_base);
+        let actions_url = format!("{}/{owner_enc}/{repo_enc}/actions", self.web_base);
         Ok(aggregate_ci_status(trimmed, runs, actions_url))
     }
 }
@@ -1519,5 +1550,69 @@ mod tests {
             }
         }
         String::from_utf8_lossy(&data).into_owned()
+    }
+
+    #[test]
+    fn percent_encodes_special_chars_in_github_api_url_segments() {
+        assert_eq!(
+            encode_url_segment("feat/ci#1?x=1%20a b"),
+            "feat%2Fci%231%3Fx%3D1%2520a%20b"
+        );
+        assert_eq!(encode_url_segment("my-org_1.2~ok"), "my-org_1.2~ok");
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        let seen_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen_server = std::sync::Arc::clone(&seen_paths);
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let req = read_http_request(&mut stream);
+                let first_line = req.lines().next().unwrap_or("").to_string();
+                let body = if first_line.contains("/check-runs") {
+                    r#"{"total_count":0,"check_runs":[]}"#
+                } else {
+                    r#"{"id":1,"full_name":"org/repo","name":"repo","owner":{"login":"org"},"private":false,"fork":false,"default_branch":"main","clone_url":"https://github.com/org/repo.git","ssh_url":"git@github.com:org/repo.git","html_url":"https://github.com/org/repo","stargazers_count":0,"updated_at":"2026-01-01T00:00:00Z"}"#
+                };
+                seen_server.lock().unwrap().push(first_line);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).expect("write resp");
+            }
+        });
+
+        let client = GitHubClient::with_api_base(format!("http://{addr}"), None);
+        let ci = client
+            .get_commit_ci_status("my org", "repo#1", "feat/ci#1?q=1%20")
+            .expect("ci status");
+        assert!(ci.actions_url.ends_with("/my%20org/repo%231/actions"));
+
+        let _ = client
+            .create_repository(&CreateGitHubRepoRequest {
+                name: "demo".to_string(),
+                description: None,
+                private: true,
+                organization: Some("evil/../../user".to_string()),
+            })
+            .expect("create repo");
+
+        server.join().expect("server");
+        let lines = seen_paths.lock().unwrap();
+        assert!(
+            lines[0].starts_with(
+                "GET /repos/my%20org/repo%231/commits/feat%2Fci%231%3Fq%3D1%2520/check-runs?per_page=50 "
+            ),
+            "unexpected CI request line: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with("POST /orgs/evil%2F..%2F..%2Fuser/repos "),
+            "unexpected org request line: {}",
+            lines[1]
+        );
     }
 }

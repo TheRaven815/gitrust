@@ -4,6 +4,8 @@
 //! - Right-click **Context Menu**
 //! - **Confirmation Dialog** framework for destructive and remote Git operations
 
+use std::path::PathBuf;
+
 use gitrust_core::{
     BatchFetchItemResult, CiStatusSummary, CommitPreview, CommitRequest, DiscoveredRepo,
     GitHubRepoCategory, HistoryScope, Locale, MergeMode, MergePreview, PullStrategy, PushPlan,
@@ -146,6 +148,7 @@ pub enum CommandId {
     ExecutePull(PullStrategy),
     OpenSmartPushDialog(Option<String>),
     ExecuteSmartPush {
+        repo_path: PathBuf,
         plan: Box<PushPlan>,
         force_with_lease: bool,
         up_to_commit: Option<String>,
@@ -651,6 +654,7 @@ pub enum ActiveOverlay {
         branch: String,
     },
     SmartPushDialog {
+        repo_path: PathBuf,
         plan: PushPlan,
         force_with_lease: bool,
         up_to_commit: Option<String>,
@@ -783,6 +787,7 @@ pub enum ActiveOverlay {
         pending: PendingDirtyAction,
     },
     CommitReviewDialog {
+        repo_path: PathBuf,
         preview: CommitPreview,
         request: Box<CommitRequest>,
         and_push: bool,
@@ -1681,7 +1686,11 @@ mod tests {
         let classic_paths: Vec<&str> = classic_targets.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(
             classic_paths,
-            vec!["tracked_selected.rs", "tracked_unselected.rs", "untracked.tmp"]
+            vec![
+                "tracked_selected.rs",
+                "tracked_unselected.rs",
+                "untracked.tmp"
+            ]
         );
     }
 

@@ -93,6 +93,13 @@ fn theme_set() -> &'static ThemeSet {
     THEME_SET.get_or_init(ThemeSet::load_defaults)
 }
 
+/// Ensures the global `syntect` syntax and theme tables are initialized once so cold-start
+/// loading does not consume per-document highlighting budgets.
+pub(crate) fn warm_syntax_assets() {
+    let _ = syntax_set();
+    let _ = theme_set();
+}
+
 fn select_theme(dark_mode: bool) -> &'static Theme {
     let ts = theme_set();
     if dark_mode {

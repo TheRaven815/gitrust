@@ -675,7 +675,10 @@ mod tests {
         assert!(!safe_json.contains("tok_live_abc"), "{safe_json}");
         assert!(!safe_json.contains("ref_xyz"), "{safe_json}");
         assert!(!safe_json.contains("cs_999"), "{safe_json}");
-        assert!(safe_json.contains(r#""access_token": "[REDACTED]""#), "{safe_json}");
+        assert!(
+            safe_json.contains(r#""access_token": "[REDACTED]""#),
+            "{safe_json}"
+        );
         assert!(safe_json.contains(r#""ok": true"#), "{safe_json}");
 
         // Uppercase BEARER / BASIC, quoted Bearer, and GitHub `Authorization: token ...` scheme
@@ -685,7 +688,10 @@ mod tests {
         assert!(!safe_hdr.contains("quoted_bearer_99"), "{safe_hdr}");
         assert!(!safe_hdr.contains("dXNlcjpwYXNz"), "{safe_hdr}");
         assert!(!safe_hdr.contains("upper_tok_77"), "{safe_hdr}");
-        assert!(safe_hdr.contains("Authorization: token [REDACTED]"), "{safe_hdr}");
+        assert!(
+            safe_hdr.contains("Authorization: token [REDACTED]"),
+            "{safe_hdr}"
+        );
         assert!(safe_hdr.contains(r#"BEARER "[REDACTED]""#), "{safe_hdr}");
         assert!(safe_hdr.contains("BASIC [REDACTED]"), "{safe_hdr}");
 
@@ -695,7 +701,10 @@ mod tests {
         assert!(!safe_scp.contains("leakpass123"), "{safe_scp}");
         assert!(safe_scp.contains("github.com:org/repo.git"), "{safe_scp}");
         assert!(safe_scp.contains("alice@example.com"), "{safe_scp}");
-        assert!(safe_scp.contains("git@github.com:org/repo.git"), "{safe_scp}");
+        assert!(
+            safe_scp.contains("git@github.com:org/repo.git"),
+            "{safe_scp}"
+        );
 
         // Idempotency check (must never produce `[REDACTED]]`)
         let twice = redact_sensitive_text(&safe_hdr);

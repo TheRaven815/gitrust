@@ -196,7 +196,10 @@ fn is_valid_github_hostname(candidate: &str) -> bool {
     let (host, port_opt) = match candidate.split_once(':') {
         Some((h, p)) => {
             // Reject multiple colons (e.g. IPv6 or extra separators).
-            if p.contains(':') || p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit())
+            if p.contains(':')
+                || p.is_empty()
+                || p.len() > 5
+                || !p.bytes().all(|b| b.is_ascii_digit())
             {
                 return false;
             }
@@ -248,10 +251,7 @@ fn parse_strict_loopback_http(raw: &str) -> Option<String> {
         return None;
     }
     let (host, port_str) = trimmed.split_once(':')?;
-    if port_str.is_empty()
-        || port_str.len() > 5
-        || !port_str.bytes().all(|b| b.is_ascii_digit())
-    {
+    if port_str.is_empty() || port_str.len() > 5 || !port_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let port: u16 = port_str.parse().ok()?;

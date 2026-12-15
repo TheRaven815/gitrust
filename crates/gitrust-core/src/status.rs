@@ -621,7 +621,140 @@ const fn combine_states(
     }
 }
 
-/// Stages one or more paths into the Git index (`git add -- <paths>`).
+/// Encodes relative paths as a NUL-separated byte buffer for `--pathspec-from-file=- --pathspec-file-nul`.
+pub(crate) fn encode_nul_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for path in paths {
+        buf.extend_from_slice(path.as_bytes());
+        buf.push(0);
+    }
+    buf
+}
+
+fn repo_has_head(worktree_root: &Path, git_dir: &Path) -> CoreResult<bool> {
+    Ok(GitCommand::in_repo(worktree_root)
+        .anchored_git_dir(git_dir)
+        .read_only()
+        .args(["rev-parse", "--verify", "HEAD"])
+        .output()?
+        .success())
+}
+
+/// Maps staged renamed new paths -> their original `HEAD` paths so unstaging a rename also
+/// unstages the paired deletion of `orig_path`.
+fn collect_staged_rename_orig_paths(
+    worktree_root: &Path,
+    git_dir: &Path,
+) -> CoreResult<BTreeMap<String, String>> {
+    let out = GitCommand::in_repo(worktree_root)
+        .anchored_git_dir(git_dir)
+        .read_only()
+        .args([
+            "diff",
+            "--cached",
+            "--name-status",
+            "-z",
+            "-M",
+            "--diff-filter=R",
+        ])
+        .output()?;
+    if !out.success() || out.stdout.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let mut map = BTreeMap::new();
+    let mut tokens = out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty());
+    while let Some(status_tok) = tokens.next() {
+        if !status_tok.starts_with(b"R") {
+            continue;
+        }
+        let Some(old_bytes) = tokens.next() else {
+            break;
+        };
+        let Some(new_bytes) = tokens.next() else {
+            break;
+        };
+        let old_path = String::from_utf8_lossy(old_bytes).into_owned();
+        let new_path = String::from_utf8_lossy(new_bytes).into_owned();
+        map.insert(new_path, old_path);
+    }
+    Ok(map)
+}
+
+/// Checks via a single stdin-driven `git cat-file --batch-check` which `paths` exist in `HEAD`.
+fn paths_existing_in_head(
+    worktree_root: &Path,
+    git_dir: &Path,
+    paths: &[String],
+) -> CoreResult<BTreeSet<String>> {
+    let mut batch_paths = Vec::with_capacity(paths.len());
+    let mut stdin_buf = Vec::new();
+    for path in paths {
+        if path.contains('\n') || path.contains('\r') {
+            continue;
+        }
+        batch_paths.push(path);
+        stdin_buf.extend_from_slice(b"HEAD:");
+        stdin_buf.extend_from_slice(path.as_bytes());
+        stdin_buf.push(b'\n');
+    }
+
+    let mut present = BTreeSet::new();
+    if batch_paths.is_empty() {
+        return Ok(present);
+    }
+
+    let out = GitCommand::in_repo(worktree_root)
+        .anchored_git_dir(git_dir)
+        .read_only()
+        .args(["cat-file", "--batch-check=%(objecttype)"])
+        .stdin_bytes(stdin_buf)
+        .run_checked()?;
+
+    let text = out.stdout_lossy();
+    for (path, line) in batch_paths.into_iter().zip(text.lines()) {
+        if !line.trim().ends_with("missing") {
+            present.insert(path.clone());
+        }
+    }
+    Ok(present)
+}
+
+fn remove_worktree_path_safely(worktree_root: &Path, rel: &str) -> CoreResult<()> {
+    let full = resolve_path_no_symlink_ancestors(worktree_root, rel)?;
+    let Ok(meta) = std::fs::symlink_metadata(&full) else {
+        return Ok(());
+    };
+    if is_reparse_or_symlink_dir(&full) {
+        // Unlink the directory symlink/junction itself without recursing into its target.
+        #[cfg(windows)]
+        {
+            std::fs::remove_dir(&full)
+                .map_err(|e| CoreError::io(format!("removing untracked symlink {rel}"), e))?;
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::remove_file(&full)
+                .map_err(|e| CoreError::io(format!("removing untracked symlink {rel}"), e))?;
+        }
+    } else if meta.file_type().is_symlink() {
+        std::fs::remove_file(&full)
+            .map_err(|e| CoreError::io(format!("removing untracked symlink {rel}"), e))?;
+    } else if meta.is_dir() {
+        if contains_nested_git(&full) {
+            return Err(CoreError::invalid_input(format!(
+                "refusing to delete untracked directory `{rel}` because it contains a nested `.git` repository"
+            )));
+        }
+        std::fs::remove_dir_all(&full)
+            .map_err(|e| CoreError::io(format!("removing untracked dir {rel}"), e))?;
+    } else if meta.is_file() {
+        std::fs::remove_file(&full)
+            .map_err(|e| CoreError::io(format!("removing untracked file {rel}"), e))?;
+    }
+    Ok(())
+}
+
+/// Stages one or more paths into the Git index (`git add --all --pathspec-from-file=-`).
 pub fn stage_paths(repo_root: &Path, paths: &[String]) -> CoreResult<()> {
     if paths.is_empty() {
         return Ok(());
@@ -632,14 +765,23 @@ pub fn stage_paths(repo_root: &Path, paths: &[String]) -> CoreResult<()> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+    let stdin_paths = encode_nul_paths(paths.iter().map(String::as_str));
     GitCommand::in_repo(&dirs.worktree_root)
-        .args(["add", "--all", "--"])
-        .args(paths)
+        .anchored_git_dir(&dirs.git_dir)
+        .args([
+            "--literal-pathspecs",
+            "add",
+            "--all",
+            "--pathspec-from-file=-",
+            "--pathspec-file-nul",
+        ])
+        .stdin_bytes(stdin_paths)
         .run_checked()?;
     Ok(())
 }
 
-/// Unstages one or more paths from the Git index (handles unborn `HEAD` safely via `git rm --cached`).
+/// Unstages one or more paths from the Git index (handles unborn `HEAD` safely via `git rm --cached`
+/// and automatically includes paired `orig_path` entries for staged renames).
 pub fn unstage_paths(repo_root: &Path, paths: &[String]) -> CoreResult<()> {
     if paths.is_empty() {
         return Ok(());
@@ -650,29 +792,56 @@ pub fn unstage_paths(repo_root: &Path, paths: &[String]) -> CoreResult<()> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let has_head = GitCommand::in_repo(&dirs.worktree_root)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output()?
-        .success();
+    let has_head = repo_has_head(&dirs.worktree_root, &dirs.git_dir)?;
 
+    let mut expanded: BTreeSet<String> = paths.iter().cloned().collect();
+    if has_head {
+        let renames = collect_staged_rename_orig_paths(&dirs.worktree_root, &dirs.git_dir)?;
+        for path in paths {
+            if let Some(orig_path) = renames.get(path) {
+                expanded.insert(orig_path.clone());
+            }
+        }
+    }
+
+    let stdin_paths = encode_nul_paths(expanded.iter().map(String::as_str));
     if has_head {
         GitCommand::in_repo(&dirs.worktree_root)
-            .args(["reset", "-q", "HEAD", "--"])
-            .args(paths)
+            .anchored_git_dir(&dirs.git_dir)
+            .args([
+                "--literal-pathspecs",
+                "reset",
+                "-q",
+                "HEAD",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ])
+            .stdin_bytes(stdin_paths)
             .run_checked()?;
     } else {
         GitCommand::in_repo(&dirs.worktree_root)
-            .args(["rm", "--cached", "-q", "--ignore-unmatch", "--"])
-            .args(paths)
+            .anchored_git_dir(&dirs.git_dir)
+            .args([
+                "--literal-pathspecs",
+                "rm",
+                "--cached",
+                "-q",
+                "--ignore-unmatch",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ])
+            .stdin_bytes(stdin_paths)
             .run_checked()?;
     }
     Ok(())
 }
 
-/// Discards working-tree changes for the given paths.
+/// Discards working-tree and staged changes for the given paths.
 ///
-/// Tracked files are restored from the index (`git checkout -- <path>`); untracked files are
-/// deleted from disk only when `remove_untracked` is `true`.
+/// Files present in `HEAD` (including staged modifications, staged deletions, and rename sources)
+/// are restored in both index and worktree via `git restore --source=HEAD --staged --worktree`;
+/// newly staged files absent from `HEAD` are removed from the index and working tree; untracked
+/// files are deleted from disk only when `remove_untracked` is `true`.
 pub fn discard_paths(
     repo_root: &Path,
     entries: &[StatusEntry],
@@ -687,60 +856,95 @@ pub fn discard_paths(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let mut tracked_paths = Vec::new();
+    let has_head = repo_has_head(&dirs.worktree_root, &dirs.git_dir)?;
+
+    let mut tracked_candidates = BTreeSet::new();
+    let mut fallback_not_in_head = BTreeSet::new();
     let mut untracked_paths = Vec::new();
 
     for entry in entries {
         if entry.is_untracked {
             untracked_paths.push(entry.path.clone());
         } else {
-            tracked_paths.push(entry.path.clone());
+            tracked_candidates.insert(entry.path.clone());
+            if entry.index_status == Some(FileStatusKind::Added) {
+                fallback_not_in_head.insert(entry.path.clone());
+            }
+            if let Some(orig) = &entry.orig_path {
+                tracked_candidates.insert(orig.clone());
+            }
         }
     }
 
-    if !tracked_paths.is_empty() {
-        // Restore working tree files from index (or HEAD if newly added in index).
-        GitCommand::in_repo(&dirs.worktree_root)
-            .args(["checkout", "--"])
-            .args(&tracked_paths)
-            .run_checked()?;
+    if !tracked_candidates.is_empty() {
+        let candidate_vec: Vec<String> = tracked_candidates.into_iter().collect();
+        let in_head = if has_head {
+            paths_existing_in_head(&dirs.worktree_root, &dirs.git_dir, &candidate_vec)?
+        } else {
+            BTreeSet::new()
+        };
+
+        let mut restore_from_head = Vec::new();
+        let mut staged_only_paths = Vec::new();
+
+        for path in candidate_vec {
+            let exists_in_head = if !has_head {
+                false
+            } else if path.contains('\n') || path.contains('\r') {
+                !fallback_not_in_head.contains(&path)
+            } else {
+                in_head.contains(&path)
+            };
+
+            if exists_in_head {
+                restore_from_head.push(path);
+            } else {
+                staged_only_paths.push(path);
+            }
+        }
+
+        if !restore_from_head.is_empty() {
+            let stdin_paths = encode_nul_paths(restore_from_head.iter().map(String::as_str));
+            GitCommand::in_repo(&dirs.worktree_root)
+                .anchored_git_dir(&dirs.git_dir)
+                .args([
+                    "--literal-pathspecs",
+                    "restore",
+                    "--source=HEAD",
+                    "--staged",
+                    "--worktree",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ])
+                .stdin_bytes(stdin_paths)
+                .run_checked()?;
+        }
+
+        if !staged_only_paths.is_empty() {
+            let stdin_paths = encode_nul_paths(staged_only_paths.iter().map(String::as_str));
+            GitCommand::in_repo(&dirs.worktree_root)
+                .anchored_git_dir(&dirs.git_dir)
+                .args([
+                    "--literal-pathspecs",
+                    "rm",
+                    "--cached",
+                    "-f",
+                    "-q",
+                    "--ignore-unmatch",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ])
+                .stdin_bytes(stdin_paths)
+                .run_checked()?;
+            for rel in &staged_only_paths {
+                remove_worktree_path_safely(&dirs.worktree_root, rel)?;
+            }
+        }
     }
 
     if remove_untracked {
         for rel in untracked_paths {
-            let full = resolve_path_no_symlink_ancestors(&dirs.worktree_root, &rel)?;
-            let Ok(meta) = std::fs::symlink_metadata(&full) else {
-                continue;
-            };
-            if is_reparse_or_symlink_dir(&full) {
-                // Unlink the directory symlink/junction itself without recursing into its target.
-                #[cfg(windows)]
-                {
-                    std::fs::remove_dir(&full).map_err(|e| {
-                        CoreError::io(format!("removing untracked symlink {rel}"), e)
-                    })?;
-                }
-                #[cfg(not(windows))]
-                {
-                    std::fs::remove_file(&full).map_err(|e| {
-                        CoreError::io(format!("removing untracked symlink {rel}"), e)
-                    })?;
-                }
-            } else if meta.file_type().is_symlink() {
-                std::fs::remove_file(&full)
-                    .map_err(|e| CoreError::io(format!("removing untracked symlink {rel}"), e))?;
-            } else if meta.is_dir() {
-                if contains_nested_git(&full) {
-                    return Err(CoreError::invalid_input(format!(
-                        "refusing to delete untracked directory `{rel}` because it contains a nested `.git` repository"
-                    )));
-                }
-                std::fs::remove_dir_all(&full)
-                    .map_err(|e| CoreError::io(format!("removing untracked dir {rel}"), e))?;
-            } else if meta.is_file() {
-                std::fs::remove_file(&full)
-                    .map_err(|e| CoreError::io(format!("removing untracked file {rel}"), e))?;
-            }
+            remove_worktree_path_safely(&dirs.worktree_root, &rel)?;
         }
     }
 
@@ -959,5 +1163,111 @@ mod tests {
         assert_eq!(sel.len(), 2);
         sel.toggle_directory("src", &entries);
         assert!(sel.is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn discard_and_unstage_handle_staged_deletes_adds_renames_and_large_batches() {
+        let repo = create_test_repo("discard_unstage_edge");
+
+        // 1. Staged deletion + staged modification + staged addition must all discard cleanly.
+        GitCommand::in_repo(&repo)
+            .args(["rm", "src/lib.rs"])
+            .run_checked()
+            .expect("git rm lib.rs");
+        std::fs::write(
+            repo.join("src").join("main.rs"),
+            "fn main() { /* staged */ }\n",
+        )
+        .expect("edit main");
+        std::fs::write(repo.join("staged_new.txt"), "brand new staged\n").expect("write new");
+        stage_paths(
+            &repo,
+            &["src/main.rs".to_string(), "staged_new.txt".to_string()],
+        )
+        .expect("stage main and new");
+
+        let status = read_working_tree_status(&repo).expect("status before discard");
+        assert_eq!(status.entries.len(), 3);
+        discard_paths(&repo, &status.entries, false).expect("discard staged changes");
+
+        let after_discard = read_working_tree_status(&repo).expect("status after discard");
+        assert!(
+            after_discard.entries.is_empty(),
+            "expected clean working tree, got {:?}",
+            after_discard.entries
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("src").join("lib.rs"))
+                .expect("lib restored")
+                .replace("\r\n", "\n"),
+            "pub fn a() {}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("src").join("main.rs"))
+                .expect("main restored")
+                .replace("\r\n", "\n"),
+            "fn main() {}\n"
+        );
+        assert!(!repo.join("staged_new.txt").exists());
+
+        // 2. Unstaging a staged rename by its new path must also unstage `orig_path`.
+        GitCommand::in_repo(&repo)
+            .args(["mv", "src/lib.rs", "src/renamed_lib.rs"])
+            .run_checked()
+            .expect("git mv");
+        unstage_paths(&repo, &["src/renamed_lib.rs".to_string()]).expect("unstage rename");
+        let after_unstage = read_working_tree_status(&repo).expect("status after unstage");
+        assert!(
+            after_unstage.entries.iter().all(|e| !e.has_staged()),
+            "rename unstage left staged entries: {:?}",
+            after_unstage.entries
+        );
+
+        // Re-stage rename and discard it -> restores src/lib.rs and removes src/renamed_lib.rs.
+        stage_paths(
+            &repo,
+            &["src/lib.rs".to_string(), "src/renamed_lib.rs".to_string()],
+        )
+        .expect("restage rename");
+        let rename_status = read_working_tree_status(&repo).expect("rename status");
+        discard_paths(&repo, &rename_status.entries, false).expect("discard rename");
+        assert!(
+            read_working_tree_status(&repo)
+                .expect("post rename discard")
+                .entries
+                .is_empty()
+        );
+        assert!(repo.join("src").join("lib.rs").is_file());
+        assert!(!repo.join("src").join("renamed_lib.rs").exists());
+
+        // 3. Large batch (>40 KiB of pathspecs, exceeding Windows' 32 KiB command-line limit).
+        let bulk_dir = repo.join("very_long_directory_segment_for_windows_cmdline_limit_test");
+        std::fs::create_dir_all(&bulk_dir).expect("mkdir bulk");
+        let mut many_paths = Vec::with_capacity(650);
+        for i in 0..650 {
+            let rel = format!(
+                "very_long_directory_segment_for_windows_cmdline_limit_test/file_entry_{i:04}.txt"
+            );
+            std::fs::write(repo.join(&rel), format!("content {i}\n")).expect("write bulk file");
+            many_paths.push(rel);
+        }
+        assert!(
+            many_paths.iter().map(String::len).sum::<usize>() > 40_000,
+            "test pathspecs must exceed 32 KiB"
+        );
+        stage_paths(&repo, &many_paths).expect("stage 650 files via pathspec-from-file");
+        unstage_paths(&repo, &many_paths).expect("unstage 650 files via pathspec-from-file");
+        stage_paths(&repo, &many_paths).expect("restage 650 files");
+        let bulk_status = read_working_tree_status(&repo).expect("bulk status");
+        discard_paths(&repo, &bulk_status.entries, true).expect("discard 650 files");
+        assert!(
+            read_working_tree_status(&repo)
+                .expect("clean after bulk")
+                .entries
+                .is_empty()
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

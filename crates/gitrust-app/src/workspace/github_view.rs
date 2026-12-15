@@ -24,9 +24,9 @@ use gpui::{
 #[cfg(feature = "gui")]
 use gitrust_core::{
     AdvancedOpOutcome, CiAggregateState, CoreError, CreateGitHubRepoRequest,
-    CreatePullRequestRequest, DEFAULT_GITHUB_HOST, DevicePollOutcome, GitHubClient,
-    GitHubRepoCategory, GitHubRepoInfo, Locale, MarkdownBlock, MergeMode, OsKeyringVault,
-    PrFilter, PrReviewState, TokenVault, active_locale, checkout_pull_request_locally,
+    CreatePullRequestRequest, DEFAULT_GITHUB_HOST, DevicePollOutcome, GitHubAccount, GitHubClient,
+    GitHubRepoCategory, GitHubRepoInfo, Locale, MarkdownBlock, MergeMode, OsKeyringVault, PrFilter,
+    PrReviewState, TokenVault, active_locale, checkout_pull_request_locally,
     complete_device_sign_in, ensure_upstream_remote_for_fork, execute_merge, execute_rebase,
     fetch_remote, filter_pull_requests, github_branch_url, github_commit_url,
     github_compare_pr_url, github_file_line_url, github_oauth_apps_url, github_pat_creation_url,
@@ -51,51 +51,49 @@ use crate::theme::active_palette;
 use crate::workspace::CockpitWorkspace;
 #[cfg(feature = "gui")]
 use crate::workspace::model::{ActivityRailTab, CenterTab};
+#[cfg(feature = "gui")]
+use crate::workspace::state::AsyncRequestSeqs;
 
 #[cfg(feature = "gui")]
 impl CockpitWorkspace {
-    /// Returns a configured [`GitHubClient`] and authenticated username for `host` using the OS
-    /// credential vault (falling back to anonymous client when no account is signed in).
-    pub(crate) fn build_github_client_for_host(
-        &self,
-        host: &str,
-    ) -> (Option<GitHubClient>, Option<String>) {
+    /// Selects the configured [`GitHubAccount`] metadata for `host` purely from in-memory
+    /// preferences (zero OS Keyring I/O on the UI thread).
+    pub(crate) fn select_github_account_for_host(&self, host: &str) -> Option<GitHubAccount> {
         let prefs = self.prefs_store.snapshot();
-        let account = select_account_for_host(&prefs.github_accounts, host).cloned();
-        let token = account
-            .as_ref()
-            .and_then(|acc| OsKeyringVault.get_token(&acc.id).ok().flatten());
-        let login = account.map(|a| a.login);
+        select_account_for_host(&prefs.github_accounts, host).cloned()
+    }
+
+    /// Builds a [`GitHubClient`] by reading the OS credential vault on a background thread.
+    /// Must NEVER be called on the GPUI UI thread.
+    pub(crate) fn build_github_client_blocking(
+        host: &str,
+        account: Option<&GitHubAccount>,
+    ) -> (Option<GitHubClient>, Option<String>) {
+        let token = account.and_then(|acc| OsKeyringVault.get_token(&acc.id).ok().flatten());
+        let login = account.map(|a| a.login.clone());
         let client = GitHubClient::new(host, token).ok();
         (client, login)
     }
 
     /// Resolves the active repository's GitHub remote and asynchronously refreshes repository
     /// fork metadata, open Pull Requests, and CI / GitHub Actions check runs.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn refresh_github_context(&mut self, cx: &mut Context<Self>) {
+        let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.github_context);
+        AsyncRequestSeqs::bump(&mut self.async_seqs.github_pr_detail);
         let Some(repo_path) = self.active_real_repo_path() else {
             self.active_github_remote = None;
             self.active_github_repo_info = None;
             self.pull_requests.clear();
+            self.selected_pr_number = None;
             self.active_pr_detail = None;
             self.ci_by_ref.clear();
+            self.github_error = None;
+            cx.notify();
             return;
         };
 
-        let remote = resolve_primary_github_remote(&repo_path).ok().flatten();
-        self.active_github_remote.clone_from(&remote);
-        let Some(remote) = remote else {
-            self.active_github_repo_info = None;
-            self.pull_requests.clear();
-            self.active_pr_detail = None;
-            self.ci_by_ref.clear();
-            return;
-        };
-
-        let (Some(client), _login) = self.build_github_client_for_host(&remote.host) else {
-            return;
-        };
-
+        let github_accounts = self.prefs_store.snapshot().github_accounts;
         let active_branch = self
             .active_repo()
             .map_or_else(|| "main".to_string(), |r| r.active_branch.clone());
@@ -106,15 +104,29 @@ impl CockpitWorkspace {
             .take(5)
             .map(|c| c.sha.clone())
             .collect();
-        let owner = remote.owner.clone();
-        let repo_name = remote.repo.clone();
-        self.github_loading = true;
+        let repo_for_check = repo_path.clone();
+        self.github_loading_count += 1;
         self.github_error = None;
+        cx.notify();
 
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
+                    let remote = resolve_primary_github_remote(&repo_path).ok().flatten()?;
+                    let account = select_account_for_host(&github_accounts, &remote.host);
+                    let (Some(client), _login) =
+                        Self::build_github_client_blocking(&remote.host, account)
+                    else {
+                        return Some((
+                            remote,
+                            None,
+                            Ok(Vec::new()),
+                            std::collections::HashMap::new(),
+                        ));
+                    };
+                    let owner = remote.owner.clone();
+                    let repo_name = remote.repo.clone();
                     let repo_info = client.get_repository(&owner, &repo_name).ok();
                     let prs_res = client.list_pull_requests(&owner, &repo_name, "open");
                     let mut ci_map = std::collections::HashMap::new();
@@ -129,15 +141,35 @@ impl CockpitWorkspace {
                             ci_map.insert(sha, ci);
                         }
                     }
-                    (repo_info, prs_res, ci_map)
+                    Some((remote, repo_info, prs_res, ci_map))
                 })
                 .await;
 
             let _ = this.update(cx, |ws, cx| {
-                ws.github_loading = false;
-                let (repo_info, prs_res, ci_map) = outcome;
-                if let Some(info) = repo_info {
-                    ws.active_github_repo_info = Some(info);
+                ws.github_loading_count = ws.github_loading_count.saturating_sub(1);
+                if ws.async_seqs.github_context != seq
+                    || ws.active_real_repo_path().as_deref() != Some(repo_for_check.as_path())
+                {
+                    cx.notify();
+                    return;
+                }
+                let Some((remote, repo_info, prs_res, ci_map)) = outcome else {
+                    ws.active_github_remote = None;
+                    ws.active_github_repo_info = None;
+                    ws.pull_requests.clear();
+                    ws.selected_pr_number = None;
+                    ws.active_pr_detail = None;
+                    ws.ci_by_ref.clear();
+                    ws.github_error = None;
+                    cx.notify();
+                    return;
+                };
+                let remote_changed = ws.active_github_remote.as_ref() != Some(&remote);
+                ws.active_github_remote = Some(remote);
+                ws.active_github_repo_info = repo_info;
+                if remote_changed {
+                    ws.selected_pr_number = None;
+                    ws.active_pr_detail = None;
                 }
                 match prs_res {
                     Ok(prs) => {
@@ -148,9 +180,7 @@ impl CockpitWorkspace {
                         ws.github_error = Some(e.user_message_active());
                     }
                 }
-                for (k, v) in ci_map {
-                    ws.ci_by_ref.insert(k, v);
-                }
+                ws.ci_by_ref = ci_map;
                 cx.notify();
             });
         })
@@ -168,24 +198,38 @@ impl CockpitWorkspace {
             cx.notify();
             return;
         };
-        let (Some(client), _) = self.build_github_client_for_host(&remote.host) else {
-            cx.notify();
-            return;
-        };
+        let account = self.select_github_account_for_host(&remote.host);
+        let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.github_pr_detail);
+        let repo_for_check = self.active_real_repo_path();
+        let remote_for_check = remote.clone();
 
-        self.github_loading = true;
+        self.github_loading_count += 1;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
+                    let (Some(client), _) =
+                        Self::build_github_client_blocking(&remote.host, account.as_ref())
+                    else {
+                        return Err(CoreError::InvalidInput {
+                            detail: format!("Invalid GitHub host '{}'", remote.host),
+                        });
+                    };
                     client.get_pull_request_detail(&remote.owner, &remote.repo, pr_number)
                 })
                 .await;
 
             let _ = this.update(cx, |ws, cx| {
-                ws.github_loading = false;
+                ws.github_loading_count = ws.github_loading_count.saturating_sub(1);
+                if ws.async_seqs.github_pr_detail != seq
+                    || ws.active_real_repo_path() != repo_for_check
+                    || ws.active_github_remote.as_ref() != Some(&remote_for_check)
+                {
+                    cx.notify();
+                    return;
+                }
                 match res {
                     Ok(detail) => {
                         if let Some(ref ci) = detail.checks {
@@ -362,10 +406,6 @@ impl CockpitWorkspace {
                     .commits
                     .first()
                     .map_or_else(|| head_branch.clone(), |c| c.summary.clone());
-                let template = self
-                    .active_real_repo_path()
-                    .and_then(|p| load_pull_request_template(&p))
-                    .unwrap_or_default();
 
                 let title_input = Self::new_modal_input(
                     if locale == Locale::Tr {
@@ -389,7 +429,7 @@ impl CockpitWorkspace {
                     } else {
                         "PR description (Markdown — auto-loads .github/PULL_REQUEST_TEMPLATE.md)"
                     },
-                    template,
+                    "",
                     true,
                     cx,
                 );
@@ -401,6 +441,35 @@ impl CockpitWorkspace {
                     head_input,
                     body_input,
                 });
+                if let Some(repo_path) = self.active_real_repo_path() {
+                    let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.pr_template);
+                    let repo_for_check = repo_path.clone();
+                    cx.spawn(async move |this, cx| {
+                        let template = cx
+                            .background_executor()
+                            .spawn(async move { load_pull_request_template(&repo_path) })
+                            .await;
+                        let Some(template) = template else {
+                            return;
+                        };
+                        let _ = this.update(cx, |ws, cx| {
+                            if ws.async_seqs.pr_template != seq
+                                || ws.active_real_repo_path().as_deref()
+                                    != Some(repo_for_check.as_path())
+                            {
+                                return;
+                            }
+                            if let Some(ActiveOverlay::CreatePrDialog { body_input, .. }) =
+                                &ws.overlay
+                                && body_input.read(cx).text().is_empty()
+                            {
+                                body_input.update(cx, |f, cx| f.set_text(template, cx));
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
             }
             CommandId::RefreshGitHubData => {
                 self.refresh_github_context(cx);
@@ -938,7 +1007,7 @@ impl CockpitWorkspace {
                     .map(|a| a.host.clone())
             })
             .unwrap_or_else(|| DEFAULT_GITHUB_HOST.to_string());
-        let (Some(client), Some(login)) = self.build_github_client_for_host(&host) else {
+        let Some(account) = self.select_github_account_for_host(&host) else {
             self.github_error = Some(if active_locale() == Locale::Tr {
                 "Repolarınızı listelemek için önce GitHub hesabınızla giriş yapın.".to_string()
             } else {
@@ -947,17 +1016,31 @@ impl CockpitWorkspace {
             return;
         };
 
-        self.github_loading = true;
+        let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.github_cloneable);
+        self.github_loading_count += 1;
         self.github_error = None;
         cx.notify();
 
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { client.list_all_cloneable_repos(&login) })
+                .spawn(async move {
+                    let (Some(client), Some(login)) =
+                        Self::build_github_client_blocking(&host, Some(&account))
+                    else {
+                        return Err(CoreError::InvalidInput {
+                            detail: format!("Invalid GitHub host '{host}'"),
+                        });
+                    };
+                    client.list_all_cloneable_repos(&login)
+                })
                 .await;
             let _ = this.update(cx, |ws, cx| {
-                ws.github_loading = false;
+                ws.github_loading_count = ws.github_loading_count.saturating_sub(1);
+                if ws.async_seqs.github_cloneable != seq {
+                    cx.notify();
+                    return;
+                }
                 match res {
                     Ok(repos) => {
                         ws.cloneable_github_repos = repos;
@@ -1000,6 +1083,7 @@ impl CockpitWorkspace {
         self.start_async_clone(url, dest, None, cx);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn submit_publish_to_github(&mut self, private: bool, use_ssh: bool, cx: &mut Context<Self>) {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
@@ -1031,7 +1115,11 @@ impl CockpitWorkspace {
                     .map(|a| a.host.clone())
             })
             .unwrap_or_else(|| DEFAULT_GITHUB_HOST.to_string());
-        let (Some(client), Some(_)) = self.build_github_client_for_host(&host) else {
+        if self.is_repo_write_busy() {
+            self.warn_repo_write_busy(cx);
+            return;
+        }
+        let Some(account) = self.select_github_account_for_host(&host) else {
             self.status_bar.update(cx, |bar, cx| {
                 bar.push_notice(
                     NoticeLevel::Warning,
@@ -1065,16 +1153,22 @@ impl CockpitWorkspace {
             private,
             organization: (!org.is_empty()).then_some(org),
         };
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(
-                    async move { publish_local_repo_to_github(&repo_path, &client, &req, use_ssh) },
-                )
-                .await;
-
-            let _ = this.update(cx, |ws, cx| {
-                ws.overlay = None;
+        let repo_for_check = repo_path.clone();
+        self.spawn_repo_write(
+            "Publishing repository to GitHub...",
+            move || {
+                let (Some(client), _) = Self::build_github_client_blocking(&host, Some(&account))
+                else {
+                    return Err(CoreError::InvalidInput {
+                        detail: format!("Invalid GitHub host '{host}'"),
+                    });
+                };
+                publish_local_repo_to_github(&repo_path, &client, &req, use_ssh)
+            },
+            move |ws, res, cx| {
+                if matches!(ws.overlay, Some(ActiveOverlay::PublishGitHubDialog { .. })) {
+                    ws.overlay = None;
+                }
                 match res {
                     Ok(published) => {
                         ws.status_bar.update(cx, |bar, cx| {
@@ -1087,24 +1181,25 @@ impl CockpitWorkspace {
                                 cx,
                             );
                         });
-                        ws.refresh_active_repo(cx);
+                        if ws.active_real_repo_path().as_deref() == Some(repo_for_check.as_path()) {
+                            ws.refresh_active_repo(cx);
+                            ws.refresh_github_context(cx);
+                        }
                     }
                     Err(e) => ws.report_core_error(&e, cx),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
+    #[allow(clippy::too_many_lines)]
     fn trigger_sync_active_fork(&mut self, cx: &mut Context<Self>) {
         let Some(remote) = self.active_github_remote.clone() else {
             self.push_no_github_remote_notice(cx);
             return;
         };
-        let (Some(client), _) = self.build_github_client_for_host(&remote.host) else {
-            return;
-        };
+        let account = self.select_github_account_for_host(&remote.host);
         let parent = self
             .active_github_repo_info
             .as_ref()
@@ -1128,6 +1223,7 @@ impl CockpitWorkspace {
             .filter(|b| !b.is_empty())
             .unwrap_or_else(|| branch.clone());
         let repo_path = self.active_real_repo_path();
+        let repo_for_check = repo_path.clone();
         let fork_full_name = remote.full_name();
         let parent_full_name = parent
             .as_ref()
@@ -1135,33 +1231,32 @@ impl CockpitWorkspace {
         let fork_url = github_repo_url(&remote);
         let locale = active_locale();
 
-        self.status_bar.update(cx, |bar, cx| {
-            bar.push_notice(
-                NoticeLevel::Info,
-                if locale == Locale::Tr {
-                    format!("'{branch}' dalı {parent_full_name} ile eşitleniyor...")
-                } else {
-                    format!("Syncing '{branch}' with {parent_full_name}...")
-                },
-                cx,
-            );
-        });
+        let status_label = if locale == Locale::Tr {
+            format!("'{branch}' dalı {parent_full_name} ile eşitleniyor...")
+        } else {
+            format!("Syncing '{branch}' with {parent_full_name}...")
+        };
 
         let branch_bg = branch.clone();
         let parent_bg = parent.clone();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    if let (Some(path), Some(p)) = (repo_path.as_deref(), parent_bg.as_ref()) {
-                        let _ = ensure_upstream_remote_for_fork(path, p, false);
-                    }
-                    client.sync_fork(&remote.owner, &remote.repo, &branch_bg)
-                })
-                .await;
-
-            let _ = this.update(cx, |ws, cx| {
+        self.spawn_repo_write(
+            status_label,
+            move || {
+                let (Some(client), _) =
+                    Self::build_github_client_blocking(&remote.host, account.as_ref())
+                else {
+                    return Err(CoreError::InvalidInput {
+                        detail: format!("Invalid GitHub host '{}'", remote.host),
+                    });
+                };
+                if let (Some(path), Some(p)) = (repo_path.as_deref(), parent_bg.as_ref()) {
+                    let _ = ensure_upstream_remote_for_fork(path, p, false);
+                }
+                client.sync_fork(&remote.owner, &remote.repo, &branch_bg)
+            },
+            move |ws, res, cx| {
                 let locale = active_locale();
+                let same_repo = ws.active_real_repo_path() == repo_for_check;
                 match res {
                     Ok(sync) => {
                         ws.status_bar.update(cx, |bar, cx| {
@@ -1175,21 +1270,25 @@ impl CockpitWorkspace {
                                 cx,
                             );
                         });
-                        ws.start_async_fetch(cx);
+                        if same_repo {
+                            ws.start_async_fetch(cx);
+                        }
                     }
                     Err(CoreError::Network {
                         status: Some(409),
                         detail,
                     }) => {
-                        ws.overlay = Some(ActiveOverlay::ForkSyncConflictDialog {
-                            fork_full_name,
-                            parent_full_name,
-                            branch,
-                            upstream_branch,
-                            detail,
-                            fork_url,
-                            busy: false,
-                        });
+                        if same_repo {
+                            ws.overlay = Some(ActiveOverlay::ForkSyncConflictDialog {
+                                fork_full_name,
+                                parent_full_name,
+                                branch,
+                                upstream_branch,
+                                detail,
+                                fork_url,
+                                busy: false,
+                            });
+                        }
                         ws.status_bar.update(cx, |bar, cx| {
                             bar.push_notice(
                                 NoticeLevel::Warning,
@@ -1224,12 +1323,12 @@ impl CockpitWorkspace {
                     }
                     Err(e) => ws.report_core_error(&e, cx),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
+    #[allow(clippy::too_many_lines)]
     fn trigger_local_fork_sync(
         &mut self,
         branch: String,
@@ -1242,6 +1341,10 @@ impl CockpitWorkspace {
             cx.notify();
             return;
         };
+        if self.is_repo_write_busy() {
+            self.warn_repo_write_busy(cx);
+            return;
+        }
         if let Some(ActiveOverlay::ForkSyncConflictDialog { busy, .. }) = self.overlay.as_mut() {
             if *busy {
                 return;
@@ -1254,58 +1357,58 @@ impl CockpitWorkspace {
             .and_then(|r| r.parent.clone());
         let autostash = !self.changes.working_files.is_empty();
         let locale = active_locale();
-        self.status_bar.update(cx, |bar, cx| {
-            bar.push_notice(
-                NoticeLevel::Info,
-                if locale == Locale::Tr {
-                    if use_rebase {
-                        "Upstream çekiliyor ve rebase uygulanıyor..."
-                    } else {
-                        "Upstream çekiliyor ve yerelde birleştiriliyor..."
-                    }
-                } else if use_rebase {
-                    "Fetching upstream and rebasing locally..."
+        let status_label = if locale == Locale::Tr {
+            if use_rebase {
+                "Upstream çekiliyor ve rebase uygulanıyor..."
+            } else {
+                "Upstream çekiliyor ve yerelde birleştiriliyor..."
+            }
+        } else if use_rebase {
+            "Fetching upstream and rebasing locally..."
+        } else {
+            "Fetching upstream and merging locally..."
+        };
+        let repo_for_check = repo_path.clone();
+
+        self.spawn_repo_write(
+            status_label,
+            move || {
+                if let Some(ref p) = parent {
+                    ensure_upstream_remote_for_fork(&repo_path, p, false)?;
+                }
+                fetch_remote(&repo_path, Some("upstream"), None, |_| {})?;
+
+                // Prefer `upstream/<active_branch>` if fetched, otherwise fall back to
+                // `upstream/<parent_default_branch>`.
+                let candidate = format!("upstream/{branch}");
+                let fallback = format!("upstream/{upstream_branch}");
+                let has_candidate = gitrust_core::GitCommand::in_repo(&repo_path)
+                    .args([
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("refs/remotes/{candidate}"),
+                    ])
+                    .output()
+                    .is_ok_and(|o| o.success());
+                let target_ref = if has_candidate { candidate } else { fallback };
+
+                let outcome = if use_rebase {
+                    execute_rebase(&repo_path, &target_ref, autostash)?
                 } else {
-                    "Fetching upstream and merging locally..."
-                },
-                cx,
-            );
-        });
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    if let Some(ref p) = parent {
-                        ensure_upstream_remote_for_fork(&repo_path, p, false)?;
-                    }
-                    fetch_remote(&repo_path, Some("upstream"), None, |_| {})?;
-
-                    // Prefer `upstream/<active_branch>` if fetched, otherwise fall back to
-                    // `upstream/<parent_default_branch>`.
-                    let candidate = format!("upstream/{branch}");
-                    let fallback = format!("upstream/{upstream_branch}");
-                    let has_candidate = gitrust_core::GitCommand::in_repo(&repo_path)
-                        .args(["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{candidate}")])
-                        .output()
-                        .is_ok_and(|o| o.success());
-                    let target_ref = if has_candidate { candidate } else { fallback };
-
-                    let outcome = if use_rebase {
-                        execute_rebase(&repo_path, &target_ref, autostash)?
-                    } else {
-                        execute_merge(&repo_path, &target_ref, MergeMode::Default, None)?
-                    };
-                    Ok::<_, CoreError>((target_ref, outcome))
-                })
-                .await;
-
-            let _ = this.update(cx, |ws, cx| {
+                    execute_merge(&repo_path, &target_ref, MergeMode::Default, None)?
+                };
+                Ok::<_, CoreError>((target_ref, outcome))
+            },
+            move |ws, res, cx| {
                 let locale = active_locale();
+                let same_repo =
+                    ws.active_real_repo_path().as_deref() == Some(repo_for_check.as_path());
                 match res {
                     Ok((target_ref, AdvancedOpOutcome::Completed { .. })) => {
-                        ws.overlay = None;
+                        if matches!(ws.overlay, Some(ActiveOverlay::ForkSyncConflictDialog { .. })) {
+                            ws.overlay = None;
+                        }
                         ws.status_bar.update(cx, |bar, cx| {
                             bar.push_notice(
                                 NoticeLevel::Success,
@@ -1321,10 +1424,14 @@ impl CockpitWorkspace {
                                 cx,
                             );
                         });
-                        ws.refresh_active_repo(cx);
+                        if same_repo {
+                            ws.refresh_active_repo(cx);
+                        }
                     }
                     Ok((target_ref, AdvancedOpOutcome::UpToDate)) => {
-                        ws.overlay = None;
+                        if matches!(ws.overlay, Some(ActiveOverlay::ForkSyncConflictDialog { .. })) {
+                            ws.overlay = None;
+                        }
                         ws.status_bar.update(cx, |bar, cx| {
                             bar.push_notice(
                                 NoticeLevel::Info,
@@ -1336,14 +1443,16 @@ impl CockpitWorkspace {
                                 cx,
                             );
                         });
-                        ws.refresh_active_repo(cx);
+                        if same_repo {
+                            ws.refresh_active_repo(cx);
+                        }
                     }
                     Ok((target_ref, AdvancedOpOutcome::Conflicts { conflicted_files })) => {
-                        ws.overlay = None;
+                        if matches!(ws.overlay, Some(ActiveOverlay::ForkSyncConflictDialog { .. })) {
+                            ws.overlay = None;
+                        }
                         let count = conflicted_files.len();
                         let first_file = conflicted_files.first().cloned();
-                        ws.rail_tab = ActivityRailTab::Git;
-                        ws.center_tab = CenterTab::Conflicts;
                         ws.status_bar.update(cx, |bar, cx| {
                             bar.push_notice(
                                 NoticeLevel::Warning,
@@ -1359,9 +1468,13 @@ impl CockpitWorkspace {
                                 cx,
                             );
                         });
-                        ws.refresh_active_repo(cx);
-                        if let Some(first) = first_file {
-                            ws.load_conflict_file(&first, cx);
+                        if same_repo {
+                            ws.rail_tab = ActivityRailTab::Git;
+                            ws.center_tab = CenterTab::Conflicts;
+                            ws.refresh_active_repo(cx);
+                            if let Some(first) = first_file {
+                                ws.load_conflict_file(&first, cx);
+                            }
                         }
                     }
                     Err(e) => {
@@ -1373,10 +1486,9 @@ impl CockpitWorkspace {
                         ws.report_core_error(&e, cx);
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     fn trigger_checkout_pr_locally(
@@ -1392,16 +1504,12 @@ impl CockpitWorkspace {
             .active_github_remote
             .as_ref()
             .map_or_else(|| "origin".to_string(), |r| r.remote_name.clone());
+        let repo_for_check = repo_path.clone();
 
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    checkout_pull_request_locally(&repo_path, &remote_name, pr_number, &head_ref)
-                })
-                .await;
-
-            let _ = this.update(cx, |ws, cx| match res {
+        self.spawn_repo_write(
+            format!("Checking out PR #{pr_number}..."),
+            move || checkout_pull_request_locally(&repo_path, &remote_name, pr_number, &head_ref),
+            move |ws, res, cx| match res {
                 Ok(local_branch) => {
                     ws.status_bar.update(cx, |bar, cx| {
                         bar.push_notice(
@@ -1410,12 +1518,14 @@ impl CockpitWorkspace {
                             cx,
                         );
                     });
-                    ws.refresh_active_repo(cx);
+                    if ws.active_real_repo_path().as_deref() == Some(repo_for_check.as_path()) {
+                        ws.refresh_active_repo(cx);
+                    }
                 }
                 Err(e) => ws.report_core_error(&e, cx),
-            });
-        })
-        .detach();
+            },
+            cx,
+        );
     }
 
     fn submit_create_pr(
@@ -1453,7 +1563,7 @@ impl CockpitWorkspace {
             return;
         }
 
-        let (Some(client), Some(_)) = self.build_github_client_for_host(&remote.host) else {
+        let Some(account) = self.select_github_account_for_host(&remote.host) else {
             self.status_bar.update(cx, |bar, cx| {
                 bar.push_notice(
                     NoticeLevel::Warning,
@@ -1486,14 +1596,26 @@ impl CockpitWorkspace {
             base,
             draft,
         };
+        let remote_for_check = remote.clone();
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
-                .spawn(async move { client.create_pull_request(&remote.owner, &remote.repo, &req) })
+                .spawn(async move {
+                    let (Some(client), _) =
+                        Self::build_github_client_blocking(&remote.host, Some(&account))
+                    else {
+                        return Err(CoreError::InvalidInput {
+                            detail: format!("Invalid GitHub host '{}'", remote.host),
+                        });
+                    };
+                    client.create_pull_request(&remote.owner, &remote.repo, &req)
+                })
                 .await;
 
             let _ = this.update(cx, |ws, cx| {
-                ws.overlay = None;
+                if matches!(ws.overlay, Some(ActiveOverlay::CreatePrDialog { .. })) {
+                    ws.overlay = None;
+                }
                 match res {
                     Ok(pr) => {
                         let num = pr.number;
@@ -1504,8 +1626,10 @@ impl CockpitWorkspace {
                                 cx,
                             );
                         });
-                        ws.refresh_github_context(cx);
-                        ws.select_pull_request(num, cx);
+                        if ws.active_github_remote.as_ref() == Some(&remote_for_check) {
+                            ws.refresh_github_context(cx);
+                            ws.select_pull_request(num, cx);
+                        }
                     }
                     Err(e) => ws.report_core_error(&e, cx),
                 }
@@ -1753,7 +1877,7 @@ impl CockpitWorkspace {
         }
 
         if filtered.is_empty() {
-            let msg = if self.github_loading {
+            let msg = if self.is_github_loading() {
                 if locale == Locale::Tr {
                     "Pull Request'ler yükleniyor..."
                 } else {
@@ -3894,7 +4018,7 @@ impl CockpitWorkspace {
                             .text_xs()
                             .text_color(palette.subtle.gpui())
                             .child(
-                                if self.github_loading {
+                                if self.is_github_loading() {
                                     if locale == Locale::Tr {
                                         "GitHub repoları yükleniyor..."
                                     } else {

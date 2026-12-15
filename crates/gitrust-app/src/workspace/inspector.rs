@@ -162,107 +162,103 @@ impl CockpitWorkspace {
                                 None => (None, f.path.clone()),
                             };
                             items.push(
-                                div()
-                                    .w_full()
-                                    .h(px(38.0))
-                                    .pb(px(2.0))
-                                    .child(
-                                        div()
-                                            .id(("multi-insp-file", i))
-                                            .w_full()
-                                            .h_full()
-                                            .min_w_0()
-                                            .px(px(6.0))
-                                            .rounded(px(4.0))
-                                            .hover(|s| s.bg(palette.hover.gpui()))
-                                            .flex()
-                                            .flex_col()
-                                            .justify_center()
-                                            .gap(px(1.0))
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.open_multi_commit_file_diff(&fp, cx);
-                                                }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(6.0))
-                                                            .min_w_0()
-                                                            .flex_1()
-                                                            .child(render_ui_icon(
-                                                                UiIcon::for_file_path(&f.path),
-                                                                13.0,
-                                                                icon_color,
-                                                            ))
-                                                            .child(
-                                                                div()
-                                                                    .min_w_0()
-                                                                    .flex_1()
-                                                                    .text_xs()
-                                                                    .text_color(palette.text.gpui())
-                                                                    .truncate()
-                                                                    .child(file_name),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(4.0))
-                                                            .flex_shrink_0()
-                                                            .text_size(px(10.5))
-                                                            .font_family(
-                                                                crate::theme::active_code_font(),
-                                                            )
-                                                            .when(f.additions > 0, |el| {
-                                                                el.child(
-                                                                    div()
-                                                                        .text_color(
-                                                                            palette.success.gpui(),
-                                                                        )
-                                                                        .child(format!(
-                                                                            "+{}",
-                                                                            f.additions
-                                                                        )),
-                                                                )
-                                                            })
-                                                            .when(f.deletions > 0, |el| {
-                                                                el.child(
-                                                                    div()
-                                                                        .text_color(
-                                                                            palette.danger.gpui(),
-                                                                        )
-                                                                        .child(format!(
-                                                                            "-{}",
-                                                                            f.deletions
-                                                                        )),
-                                                                )
-                                                            }),
-                                                    ),
-                                            )
-                                            .when_some(parent_dir, |el, dir| {
-                                                el.child(
-                                                    div()
-                                                        .pl(px(19.0))
-                                                        .text_size(px(10.0))
-                                                        .text_color(palette.subtle.gpui())
-                                                        .truncate()
-                                                        .child(dir),
-                                                )
+                                div().w_full().h(px(38.0)).pb(px(2.0)).child(
+                                    div()
+                                        .id(("multi-insp-file", i))
+                                        .w_full()
+                                        .h_full()
+                                        .min_w_0()
+                                        .px(px(6.0))
+                                        .rounded(px(4.0))
+                                        .hover(|s| s.bg(palette.hover.gpui()))
+                                        .flex()
+                                        .flex_col()
+                                        .justify_center()
+                                        .gap(px(1.0))
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.open_multi_commit_file_diff(&fp, cx);
                                             }),
-                                    ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .child(render_ui_icon(
+                                                            UiIcon::for_file_path(&f.path),
+                                                            13.0,
+                                                            icon_color,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .flex_1()
+                                                                .text_xs()
+                                                                .text_color(palette.text.gpui())
+                                                                .truncate()
+                                                                .child(file_name),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .flex_shrink_0()
+                                                        .text_size(px(10.5))
+                                                        .font_family(
+                                                            crate::theme::active_code_font(),
+                                                        )
+                                                        .when(f.additions > 0, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_color(
+                                                                        palette.success.gpui(),
+                                                                    )
+                                                                    .child(format!(
+                                                                        "+{}",
+                                                                        f.additions
+                                                                    )),
+                                                            )
+                                                        })
+                                                        .when(f.deletions > 0, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_color(
+                                                                        palette.danger.gpui(),
+                                                                    )
+                                                                    .child(format!(
+                                                                        "-{}",
+                                                                        f.deletions
+                                                                    )),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                        .when_some(parent_dir, |el, dir| {
+                                            el.child(
+                                                div()
+                                                    .pl(px(19.0))
+                                                    .text_size(px(10.0))
+                                                    .text_color(palette.subtle.gpui())
+                                                    .truncate()
+                                                    .child(dir),
+                                            )
+                                        }),
+                                ),
                             );
                         }
                         items

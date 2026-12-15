@@ -2,7 +2,7 @@
 //! search (`author:`, `branch:`, `after:`, `before:`, `path:`, SHA, keyword), commit graph lane
 //! & cubic-bezier edge layout algorithm, tiered TR/EN timestamps, and commit detail inspection.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -687,12 +687,19 @@ pub fn load_commit_detail(repo_root: &Path, commit_sha: &str) -> CoreResult<Comm
         .collect();
     let body = parts.next().unwrap_or("").trim().to_string();
 
-    // Changed file statuses (`--root` ensures initial commit shows all added files!)
-    let status_out = GitCommand::in_repo(&dirs.worktree_root)
+    // Changed file statuses & line counts in a single NUL-delimited `--raw --numstat` process
+    // (`--root` ensures initial commit shows all added files, `-z -M` preserves renames & non-ASCII paths).
+    let diff_out = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only()
         .args([
             "diff-tree",
             "--no-commit-id",
-            "--name-status",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--raw",
+            "--numstat",
             "--root",
             "-r",
             "-M",
@@ -701,36 +708,7 @@ pub fn load_commit_detail(repo_root: &Path, commit_sha: &str) -> CoreResult<Comm
         ])
         .run_checked()?;
 
-    let numstat_out = GitCommand::in_repo(&dirs.worktree_root)
-        .args([
-            "diff-tree",
-            "--no-commit-id",
-            "--numstat",
-            "--root",
-            "-r",
-            "-M",
-            commit_sha,
-        ])
-        .run_stdout_string()
-        .unwrap_or_default();
-
-    let mut stat_map = std::collections::HashMap::<String, (u32, u32)>::new();
-    for line in numstat_out.lines() {
-        let mut cols = line.splitn(3, '\t');
-        let adds = cols.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-        let dels = cols.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-        if let Some(p) = cols.next() {
-            stat_map.insert(p.trim().to_string(), (adds, dels));
-        }
-    }
-
-    let mut changed_files = parse_diff_tree_name_status_z(&status_out.stdout);
-    for file in &mut changed_files {
-        if let Some(&(a, d)) = stat_map.get(&file.path) {
-            file.additions = a;
-            file.deletions = d;
-        }
-    }
+    let changed_files = parse_raw_numstat_z(&diff_out.stdout);
 
     // Single `for-each-ref --contains` call retrieves both containing branches and tags.
     let mut containing_branches = Vec::new();
@@ -803,107 +781,234 @@ pub fn load_commit_files_against_parent(
     parent_sha: &str,
     commit_sha: &str,
 ) -> CoreResult<Vec<CommitFileChange>> {
-    let status_out = GitCommand::in_repo(worktree_root)
+    let diff_out = GitCommand::in_repo(worktree_root)
         .anchored_git_dir(git_dir)
         .read_only()
         .args([
             "diff",
             "--no-color",
             "--no-ext-diff",
-            "--name-status",
+            "--no-textconv",
+            "--raw",
+            "--numstat",
             "-M",
             "-z",
             parent_sha,
             commit_sha,
+            "--",
         ])
         .run_checked()?;
 
-    let numstat_out = GitCommand::in_repo(worktree_root)
-        .anchored_git_dir(git_dir)
-        .read_only()
-        .args([
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--numstat",
-            "-M",
-            parent_sha,
-            commit_sha,
-        ])
-        .run_stdout_string()
-        .unwrap_or_default();
-
-    let mut stat_map = HashMap::<String, (u32, u32)>::new();
-    for line in numstat_out.lines() {
-        let mut cols = line.splitn(3, '\t');
-        let adds = cols.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-        let dels = cols.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-        if let Some(p) = cols.next() {
-            stat_map.insert(p.trim().to_string(), (adds, dels));
-        }
-    }
-
-    let mut changed_files = parse_diff_tree_name_status_z(&status_out.stdout);
-    for file in &mut changed_files {
-        if let Some(&(a, d)) = stat_map.get(&file.path) {
-            file.additions = a;
-            file.deletions = d;
-        }
-    }
-    Ok(changed_files)
+    Ok(parse_raw_numstat_z(&diff_out.stdout))
 }
 
-fn parse_diff_tree_name_status_z(raw: &[u8]) -> Vec<CommitFileChange> {
-    let tokens: Vec<String> = raw
-        .split(|&b| b == 0)
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect();
-    let mut files = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        let code = tokens[i].trim();
-        i += 1;
-        if code.is_empty() {
+enum RawNumstatRecord {
+    Raw {
+        status: FileStatusKind,
+        path: String,
+        old_path: Option<String>,
+    },
+    Numstat {
+        path: String,
+        additions: u32,
+        deletions: u32,
+    },
+}
+
+const fn parse_diff_status_char(ch: char) -> FileStatusKind {
+    match ch {
+        'A' => FileStatusKind::Added,
+        'D' => FileStatusKind::Deleted,
+        'R' => FileStatusKind::Renamed,
+        'C' => FileStatusKind::Copied,
+        'T' => FileStatusKind::TypeChanged,
+        'U' => FileStatusKind::Conflicted,
+        _ => FileStatusKind::Modified,
+    }
+}
+
+fn strip_leading_newlines(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = bytes.split_first() {
+        if b == b'\n' || b == b'\r' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+fn is_numstat_count(token: &str) -> bool {
+    token == "-" || (!token.is_empty() && token.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn parse_raw_numstat_records_z(raw: &[u8]) -> Vec<RawNumstatRecord> {
+    let mut records = raw.split(|&b| b == 0);
+    let mut parsed = Vec::new();
+    while let Some(rec) = records.next() {
+        let trimmed = strip_leading_newlines(rec);
+        if trimmed.is_empty() {
             continue;
         }
-        if code.starts_with('R') || code.starts_with('C') {
-            let old_path = tokens.get(i).cloned();
-            let new_path = tokens.get(i + 1).cloned().unwrap_or_default();
-            i += 2;
-            if !new_path.is_empty() {
-                files.push(CommitFileChange {
-                    path: new_path,
+        if trimmed.starts_with(b":") {
+            let header = String::from_utf8_lossy(trimmed);
+            let status = parse_diff_status_char(
+                header
+                    .split_whitespace()
+                    .last()
+                    .and_then(|code| code.chars().next())
+                    .unwrap_or('M'),
+            );
+            let Some(first_path) = records.next() else {
+                break;
+            };
+            let first_path = String::from_utf8_lossy(first_path).into_owned();
+            let (old_path, path) =
+                if matches!(status, FileStatusKind::Renamed | FileStatusKind::Copied) {
+                    let Some(dest_path) = records.next() else {
+                        break;
+                    };
+                    (
+                        Some(first_path),
+                        String::from_utf8_lossy(dest_path).into_owned(),
+                    )
+                } else {
+                    (None, first_path)
+                };
+            if !path.is_empty() {
+                parsed.push(RawNumstatRecord::Raw {
+                    status,
+                    path,
                     old_path,
-                    status: if code.starts_with('C') {
-                        FileStatusKind::Copied
-                    } else {
-                        FileStatusKind::Renamed
-                    },
-                    additions: 0,
-                    deletions: 0,
                 });
             }
+            continue;
+        }
+
+        let line = String::from_utf8_lossy(trimmed);
+        let mut fields = line.splitn(3, '\t');
+        let (Some(add_s), Some(del_s), Some(path_s)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if !is_numstat_count(add_s) || !is_numstat_count(del_s) {
+            continue;
+        }
+        let additions = add_s.parse::<u32>().unwrap_or(0);
+        let deletions = del_s.parse::<u32>().unwrap_or(0);
+        let path = if path_s.is_empty() {
+            // `-z --numstat` represents renames/copies as `<add>\t<del>\t\0<old>\0<new>\0`.
+            let _src = records.next();
+            let Some(dest) = records.next() else {
+                break;
+            };
+            String::from_utf8_lossy(dest).into_owned()
         } else {
-            let path = tokens.get(i).cloned().unwrap_or_default();
-            i += 1;
-            if !path.is_empty() {
-                let status = match code.chars().next().unwrap_or('M') {
-                    'A' => FileStatusKind::Added,
-                    'D' => FileStatusKind::Deleted,
-                    'T' => FileStatusKind::TypeChanged,
-                    _ => FileStatusKind::Modified,
-                };
+            path_s.to_owned()
+        };
+        if !path.is_empty() {
+            parsed.push(RawNumstatRecord::Numstat {
+                path,
+                additions,
+                deletions,
+            });
+        }
+    }
+    parsed
+}
+
+/// Parses NUL-delimited Git `--raw --numstat -z -M` output for a single diff/commit, preserving
+/// file order, rename `old_path`, non-ASCII paths, and exact line addition/deletion counts.
+pub(crate) fn parse_raw_numstat_z(raw: &[u8]) -> Vec<CommitFileChange> {
+    let mut files = Vec::new();
+    let mut stats_by_path: HashMap<String, (u32, u32)> = HashMap::new();
+    for rec in parse_raw_numstat_records_z(raw) {
+        match rec {
+            RawNumstatRecord::Raw {
+                status,
+                path,
+                old_path,
+            } => {
                 files.push(CommitFileChange {
                     path,
-                    old_path: None,
+                    old_path,
                     status,
                     additions: 0,
                     deletions: 0,
                 });
             }
+            RawNumstatRecord::Numstat {
+                path,
+                additions,
+                deletions,
+            } => {
+                stats_by_path
+                    .entry(path)
+                    .and_modify(|(a, d)| {
+                        *a = a.saturating_add(additions);
+                        *d = d.saturating_add(deletions);
+                    })
+                    .or_insert((additions, deletions));
+            }
+        }
+    }
+    for file in &mut files {
+        if let Some(&(adds, dels)) = stats_by_path.get(&file.path) {
+            file.additions = adds;
+            file.deletions = dels;
         }
     }
     files
+}
+
+/// Parses NUL-delimited `git log --raw --numstat -z -M --format=` output across multiple disjoint
+/// commits, aggregating additions/deletions per destination path without duplicate entries.
+pub(crate) fn parse_multi_commit_raw_numstat_z(raw: &[u8]) -> Vec<CommitFileChange> {
+    let mut file_map: BTreeMap<String, CommitFileChange> = BTreeMap::new();
+    for rec in parse_raw_numstat_records_z(raw) {
+        match rec {
+            RawNumstatRecord::Raw {
+                status,
+                path,
+                old_path,
+            } => {
+                file_map
+                    .entry(path.clone())
+                    .and_modify(|e| {
+                        e.status = status;
+                        if old_path.is_some() {
+                            e.old_path.clone_from(&old_path);
+                        }
+                    })
+                    .or_insert_with(|| CommitFileChange {
+                        path,
+                        old_path,
+                        status,
+                        additions: 0,
+                        deletions: 0,
+                    });
+            }
+            RawNumstatRecord::Numstat {
+                path,
+                additions,
+                deletions,
+            } => {
+                let entry = file_map
+                    .entry(path.clone())
+                    .or_insert_with(|| CommitFileChange {
+                        path,
+                        old_path: None,
+                        status: FileStatusKind::Modified,
+                        additions: 0,
+                        deletions: 0,
+                    });
+                entry.additions = entry.additions.saturating_add(additions);
+                entry.deletions = entry.deletions.saturating_add(deletions);
+            }
+        }
+    }
+    file_map.into_values().collect()
 }
 
 fn looks_like_sha_prefix(s: &str) -> bool {
@@ -1073,6 +1178,172 @@ mod tests {
             ),
             "Bugün 05:15"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_detail_and_multi_summary_preserve_renames_and_non_ascii_stats() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitrust_history_rename_stats_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dir")).expect("mkdir dir");
+        std::fs::create_dir_all(dir.join("türkçe")).expect("mkdir non-ascii");
+
+        GitCommand::in_repo(&dir)
+            .args(["init", "-b", "main"])
+            .run_checked()
+            .expect("init");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.email", "test@gitrust.dev"])
+            .run_checked()
+            .expect("email");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.name", "GitRust Test"])
+            .run_checked()
+            .expect("name");
+        GitCommand::in_repo(&dir)
+            .args(["config", "core.quotepath", "true"])
+            .run_checked()
+            .expect("quotepath");
+
+        let original_lines = (1..=12).map(|i| format!("line-{i}\n")).collect::<String>();
+        std::fs::write(dir.join("dir/eski_dosya.txt"), &original_lines).expect("write old");
+        std::fs::write(dir.join("türkçe/çalışma.txt"), "bir\niki\nüç\n").expect("write tr");
+        GitCommand::in_repo(&dir)
+            .args(["add", "."])
+            .run_checked()
+            .expect("add c1");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "c1: initial"])
+            .run_checked()
+            .expect("commit c1");
+        let c1 = GitCommand::in_repo(&dir)
+            .args(["rev-parse", "HEAD"])
+            .run_stdout_string()
+            .expect("sha c1")
+            .trim()
+            .to_string();
+
+        // Commit 2: rename `dir/eski_dosya.txt` -> `dir/yeni_dosya.txt` with +2/-1,
+        // plus edit non-ASCII file (+2/-0).
+        std::fs::remove_file(dir.join("dir/eski_dosya.txt")).expect("rm old");
+        let mut renamed_lines: Vec<String> = (1..=12).map(|i| format!("line-{i}")).collect();
+        renamed_lines.remove(2); // -1
+        renamed_lines.push("added-1".to_string()); // +1
+        renamed_lines.push("added-2".to_string()); // +1
+        std::fs::write(
+            dir.join("dir/yeni_dosya.txt"),
+            format!("{}\n", renamed_lines.join("\n")),
+        )
+        .expect("write renamed");
+        std::fs::write(dir.join("türkçe/çalışma.txt"), "bir\niki\nüç\ndört\nbeş\n")
+            .expect("update tr");
+        GitCommand::in_repo(&dir)
+            .args(["add", "-A"])
+            .run_checked()
+            .expect("add c2");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "c2: rename and unicode edit"])
+            .run_checked()
+            .expect("commit c2");
+        let c2 = GitCommand::in_repo(&dir)
+            .args(["rev-parse", "HEAD"])
+            .run_stdout_string()
+            .expect("sha c2")
+            .trim()
+            .to_string();
+
+        // Commit 3 (gap commit so c2 + c4 is disjoint in load_multi_commit_summary).
+        std::fs::write(dir.join("gap.txt"), "gap\n").expect("write gap");
+        GitCommand::in_repo(&dir)
+            .args(["add", "gap.txt"])
+            .run_checked()
+            .expect("add c3");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "c3: gap"])
+            .run_checked()
+            .expect("commit c3");
+
+        // Commit 4: another edit to the non-ASCII file (+1/-0).
+        std::fs::write(
+            dir.join("türkçe/çalışma.txt"),
+            "bir\niki\nüç\ndört\nbeş\naltı\n",
+        )
+        .expect("update tr 2");
+        GitCommand::in_repo(&dir)
+            .args(["add", "-A"])
+            .run_checked()
+            .expect("add c4");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "c4: second unicode edit"])
+            .run_checked()
+            .expect("commit c4");
+        let c4 = GitCommand::in_repo(&dir)
+            .args(["rev-parse", "HEAD"])
+            .run_stdout_string()
+            .expect("sha c4")
+            .trim()
+            .to_string();
+
+        // 1. Single commit detail (`git diff-tree -z -M --raw --numstat`).
+        let detail = load_commit_detail(&dir, &c2).expect("detail c2");
+        assert_eq!(detail.changed_files.len(), 2);
+        let renamed = detail
+            .changed_files
+            .iter()
+            .find(|f| f.path == "dir/yeni_dosya.txt")
+            .expect("renamed entry");
+        assert_eq!(renamed.status, FileStatusKind::Renamed);
+        assert_eq!(renamed.old_path.as_deref(), Some("dir/eski_dosya.txt"));
+        assert_eq!((renamed.additions, renamed.deletions), (2, 1));
+
+        let unicode = detail
+            .changed_files
+            .iter()
+            .find(|f| f.path == "türkçe/çalışma.txt")
+            .expect("unicode entry");
+        assert_eq!(unicode.status, FileStatusKind::Modified);
+        assert_eq!((unicode.additions, unicode.deletions), (2, 0));
+
+        // 2. Per-parent diff (`git diff -z -M --raw --numstat`).
+        let dirs = resolve_git_dirs(&dir).expect("dirs");
+        let parent_files =
+            load_commit_files_against_parent(&dirs.worktree_root, &dirs.git_dir, &c1, &c2)
+                .expect("parent diff");
+        assert_eq!(parent_files.len(), 2);
+        let p_renamed = parent_files
+            .iter()
+            .find(|f| f.path == "dir/yeni_dosya.txt")
+            .expect("parent renamed");
+        assert_eq!(p_renamed.old_path.as_deref(), Some("dir/eski_dosya.txt"));
+        assert_eq!((p_renamed.additions, p_renamed.deletions), (2, 1));
+
+        // 3. Disjoint multi-commit summary (`git log -z -M --raw --numstat`).
+        let summary =
+            crate::analysis::load_multi_commit_summary(&dir, &[c2, c4]).expect("multi summary");
+        assert_eq!(
+            summary.files.len(),
+            2,
+            "expected no duplicate C-quoted or brace-rename entries, got {:?}",
+            summary.files
+        );
+        let m_renamed = summary
+            .files
+            .iter()
+            .find(|f| f.path == "dir/yeni_dosya.txt")
+            .expect("multi renamed");
+        assert_eq!(m_renamed.old_path.as_deref(), Some("dir/eski_dosya.txt"));
+        assert_eq!((m_renamed.additions, m_renamed.deletions), (2, 1));
+
+        let m_unicode = summary
+            .files
+            .iter()
+            .find(|f| f.path == "türkçe/çalışma.txt")
+            .expect("multi unicode");
+        assert_eq!((m_unicode.additions, m_unicode.deletions), (3, 0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

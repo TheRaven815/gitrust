@@ -519,6 +519,41 @@ pub fn load_commit_file_diff(
         ));
     }
 
+    if out.stdout.is_empty() {
+        // For merge commits, default `git show` (`--cc`) omits files that cleanly matched one
+        // parent without conflict resolution. Fall back to `-m --first-parent` so inspecting such
+        // files still renders a meaningful diff against parent 1.
+        let mut fallback_cmd = GitCommand::in_repo(&dirs.worktree_root)
+            .anchored_git_dir(&dirs.git_dir)
+            .read_only()
+            .args([
+                "show",
+                "--format=",
+                "--no-color",
+                "--no-ext-diff",
+                "--find-renames",
+                "--first-parent",
+                "-m",
+                context_arg,
+            ]);
+        if opts.ignore_whitespace {
+            fallback_cmd = fallback_cmd.arg("-w");
+        }
+        let fallback_out = fallback_cmd
+            .args([commit_sha, "--", path])
+            .run_stdout_capped(opts.max_file_bytes)?;
+        if fallback_out.stdout_truncated {
+            return Ok(truncated_diff(
+                path,
+                format!(
+                    "Commit diff exceeded {:.2} MiB safety cap",
+                    opts.max_file_bytes as f64 / (1024.0 * 1024.0)
+                ),
+            ));
+        }
+        return Ok(parse_unified_diff(path, &fallback_out.stdout, opts));
+    }
+
     Ok(parse_unified_diff(path, &out.stdout, opts))
 }
 
@@ -589,7 +624,7 @@ pub fn parse_unified_diff(path: &str, raw: &[u8], opts: DiffOptions) -> Computed
     let lines: Vec<&str> = text.lines().collect();
     let mut idx = 0usize;
 
-    while idx < lines.len() && !lines[idx].starts_with("@@ ") {
+    while idx < lines.len() && parse_hunk_header(lines[idx]).is_none() {
         let header_line = lines[idx];
         if (header_line.starts_with("Binary files ") && header_line.ends_with(" differ"))
             || header_line == "GIT binary patch"
@@ -604,14 +639,15 @@ pub fn parse_unified_diff(path: &str, raw: &[u8], opts: DiffOptions) -> Computed
 
     while idx < lines.len() {
         let header = lines[idx];
-        if !header.starts_with("@@ ") {
-            idx += 1;
-            continue;
-        }
-        let Some((old_start, old_count, new_start, new_count)) = parse_hunk_coords(header) else {
+        let Some(parsed_header) = parse_hunk_header(header) else {
             idx += 1;
             continue;
         };
+        let parent_count = parsed_header.parent_count;
+        let old_start = parsed_header.old_start;
+        let old_count = parsed_header.old_count;
+        let new_start = parsed_header.new_start;
+        let new_count = parsed_header.new_count;
 
         let hunk_index = hunks.len();
         let split_start_row = split_rows.len();
@@ -643,13 +679,13 @@ pub fn parse_unified_diff(path: &str, raw: &[u8], opts: DiffOptions) -> Computed
         });
 
         idx += 1;
-        let mut old_ln = old_start;
+        let mut parent_lns = parsed_header.parent_starts;
         let mut new_ln = new_start;
         let mut block_count = 0usize;
 
         while idx < lines.len()
-            && !lines[idx].starts_with("@@ ")
-            && !lines[idx].starts_with("diff --git ")
+            && parse_hunk_header(lines[idx]).is_none()
+            && !is_file_diff_header(lines[idx])
         {
             if split_rows.len() >= opts.max_lines {
                 is_truncated = true;
@@ -666,65 +702,96 @@ pub fn parse_unified_diff(path: &str, raw: &[u8], opts: DiffOptions) -> Computed
                 continue;
             }
 
-            if let Some(ctx) = line.strip_prefix(' ') {
-                unified_rows.push(UnifiedDiffRow {
-                    hunk_index,
-                    block_index: None,
-                    tone: DiffTone::Context,
-                    is_hunk_header: false,
-                    old_line_no: Some(old_ln),
-                    new_line_no: Some(new_ln),
-                    text: ctx.to_string(),
-                    inline_spans: Vec::new(),
-                });
-                split_rows.push(SplitDiffRow {
-                    hunk_index,
-                    block_index: None,
-                    is_hunk_header: false,
-                    hunk_header_text: None,
-                    left_line_no: Some(old_ln),
-                    left_text: ctx.to_string(),
-                    left_tone: DiffTone::Context,
-                    left_spans: Vec::new(),
-                    right_line_no: Some(new_ln),
-                    right_text: ctx.to_string(),
-                    right_tone: DiffTone::Context,
-                    right_spans: Vec::new(),
-                });
-                old_ln += 1;
-                new_ln += 1;
-                idx += 1;
-                continue;
+            match classify_hunk_line(line, parent_count) {
+                Some(HunkLineKind::Context(ctx)) => {
+                    let old_ln = parent_lns[0];
+                    unified_rows.push(UnifiedDiffRow {
+                        hunk_index,
+                        block_index: None,
+                        tone: DiffTone::Context,
+                        is_hunk_header: false,
+                        old_line_no: Some(old_ln),
+                        new_line_no: Some(new_ln),
+                        text: ctx.to_string(),
+                        inline_spans: Vec::new(),
+                    });
+                    split_rows.push(SplitDiffRow {
+                        hunk_index,
+                        block_index: None,
+                        is_hunk_header: false,
+                        hunk_header_text: None,
+                        left_line_no: Some(old_ln),
+                        left_text: ctx.to_string(),
+                        left_tone: DiffTone::Context,
+                        left_spans: Vec::new(),
+                        right_line_no: Some(new_ln),
+                        right_text: ctx.to_string(),
+                        right_tone: DiffTone::Context,
+                        right_spans: Vec::new(),
+                    });
+                    for ln in &mut parent_lns {
+                        *ln += 1;
+                    }
+                    new_ln += 1;
+                    idx += 1;
+                    continue;
+                }
+                Some(HunkLineKind::Removed { .. } | HunkLineKind::Added { .. }) => {}
+                None => {
+                    idx += 1;
+                    continue;
+                }
             }
 
-            if !line.starts_with('-') && !line.starts_with('+') {
-                idx += 1;
-                continue;
-            }
-
-            // Collect contiguous change block of `-` and `+` lines so we can pair them for
-            // Split alignment, inline word diff, and cubic-bezier bridge bands.
+            // Collect contiguous change block of `-` and `+` lines (including combined-diff
+            // multi-column prefixes) so we can pair them for Split alignment, inline word diff,
+            // and cubic-bezier bridge bands.
             let block_index = block_count;
             block_count += 1;
             let mut removed_block: Vec<(usize, String)> = Vec::new();
             let mut added_block: Vec<(usize, String)> = Vec::new();
 
             while idx < lines.len()
-                && !lines[idx].starts_with("@@ ")
-                && !lines[idx].starts_with("diff --git ")
-                && !lines[idx].starts_with(' ')
+                && parse_hunk_header(lines[idx]).is_none()
+                && !is_file_diff_header(lines[idx])
             {
                 let cur = lines[idx];
-                if let Some(rem) = cur.strip_prefix('-') {
-                    removed_block.push((old_ln, rem.to_string()));
-                    old_ln += 1;
-                    deletions += 1;
-                } else if let Some(add) = cur.strip_prefix('+') {
-                    added_block.push((new_ln, add.to_string()));
-                    new_ln += 1;
-                    additions += 1;
+                if cur.starts_with("\\ No newline") {
+                    idx += 1;
+                    continue;
                 }
-                idx += 1;
+                match classify_hunk_line(cur, parent_count) {
+                    Some(HunkLineKind::Removed { text, prefix }) => {
+                        let old_ln = if prefix[0] == b'-' {
+                            parent_lns[0]
+                        } else {
+                            prefix
+                                .iter()
+                                .position(|&b| b == b'-')
+                                .map_or(parent_lns[0], |p| parent_lns[p])
+                        };
+                        for (p, &b) in prefix.iter().enumerate() {
+                            if b == b'-' {
+                                parent_lns[p] += 1;
+                            }
+                        }
+                        removed_block.push((old_ln, text.to_string()));
+                        deletions += 1;
+                        idx += 1;
+                    }
+                    Some(HunkLineKind::Added { text, prefix }) => {
+                        for (p, &b) in prefix.iter().enumerate() {
+                            if b == b' ' {
+                                parent_lns[p] += 1;
+                            }
+                        }
+                        added_block.push((new_ln, text.to_string()));
+                        new_ln += 1;
+                        additions += 1;
+                        idx += 1;
+                    }
+                    Some(HunkLineKind::Context(_)) | None => break,
+                }
             }
 
             let pair_count = removed_block.len().min(added_block.len());
@@ -1105,10 +1172,53 @@ fn truncated_diff(path: &str, reason: String) -> ComputedDiff {
     }
 }
 
-fn parse_hunk_coords(header: &str) -> Option<(usize, usize, usize, usize)> {
-    let rest = header.strip_prefix("@@ -")?;
-    let end = rest.find(" @@")?;
-    let (old_s, new_s) = rest[..end].split_once(" +")?;
+struct ParsedHunkHeader {
+    parent_count: usize,
+    parent_starts: Vec<usize>,
+    old_start: usize,
+    old_count: usize,
+    new_start: usize,
+    new_count: usize,
+}
+
+enum HunkLineKind<'a> {
+    Context(&'a str),
+    Removed { text: &'a str, prefix: &'a [u8] },
+    Added { text: &'a str, prefix: &'a [u8] },
+}
+
+fn is_file_diff_header(line: &str) -> bool {
+    line.starts_with("diff --git ")
+        || line.starts_with("diff --cc ")
+        || line.starts_with("diff --combined ")
+}
+
+fn find_closing_at_marker(rest: &str, at_count: usize) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let needed = at_count + 1;
+    if bytes.len() < needed {
+        return None;
+    }
+    for pos in 0..=(bytes.len() - needed) {
+        if bytes[pos] == b' '
+            && bytes[pos + 1..pos + needed].iter().all(|&b| b == b'@')
+            && bytes.get(pos + needed).is_none_or(|&b| b == b' ')
+        {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+fn parse_hunk_header(header: &str) -> Option<ParsedHunkHeader> {
+    let at_count = header.bytes().take_while(|&b| b == b'@').count();
+    if at_count < 2 {
+        return None;
+    }
+    let rest = header[at_count..].strip_prefix(' ')?;
+    let end = find_closing_at_marker(rest, at_count)?;
+    let coords = &rest[..end];
+
     let parse_pair = |s: &str| -> Option<(usize, usize)> {
         if let Some((a, b)) = s.split_once(',') {
             Some((a.parse().ok()?, b.parse().ok()?))
@@ -1116,9 +1226,64 @@ fn parse_hunk_coords(header: &str) -> Option<(usize, usize, usize, usize)> {
             Some((s.parse().ok()?, 1))
         }
     };
-    let (os, oc) = parse_pair(old_s)?;
-    let (ns, nc) = parse_pair(new_s)?;
-    Some((os, oc, ns, nc))
+
+    let parent_count = at_count - 1;
+    let mut parent_ranges = Vec::with_capacity(parent_count);
+    let mut new_range: Option<(usize, usize)> = None;
+
+    for token in coords.split_whitespace() {
+        if let Some(old_s) = token.strip_prefix('-') {
+            if new_range.is_some() {
+                return None;
+            }
+            parent_ranges.push(parse_pair(old_s)?);
+        } else {
+            let new_s = token.strip_prefix('+')?;
+            if new_range.is_some() {
+                return None;
+            }
+            new_range = Some(parse_pair(new_s)?);
+        }
+    }
+
+    if parent_ranges.len() != parent_count {
+        return None;
+    }
+    let (new_start, new_count) = new_range?;
+    let (old_start, old_count) = parent_ranges[0];
+    let parent_starts = parent_ranges.into_iter().map(|(s, _)| s).collect();
+
+    Some(ParsedHunkHeader {
+        parent_count,
+        parent_starts,
+        old_start,
+        old_count,
+        new_start,
+        new_count,
+    })
+}
+
+fn classify_hunk_line(line: &str, parent_count: usize) -> Option<HunkLineKind<'_>> {
+    if line.len() < parent_count {
+        return line
+            .bytes()
+            .all(|b| b == b' ')
+            .then_some(HunkLineKind::Context(""));
+    }
+    let prefix = &line.as_bytes()[..parent_count];
+    if !prefix.iter().all(|&b| matches!(b, b' ' | b'+' | b'-')) {
+        return None;
+    }
+    // Every byte in `prefix` is ASCII (`' '`, `'+'`, or `'-'`), so `parent_count` is always a
+    // valid UTF-8 boundary.
+    let text = &line[parent_count..];
+    if prefix.iter().all(|&b| b == b' ') {
+        Some(HunkLineKind::Context(text))
+    } else if prefix.contains(&b'-') {
+        Some(HunkLineKind::Removed { text, prefix })
+    } else {
+        Some(HunkLineKind::Added { text, prefix })
+    }
 }
 
 #[cfg(test)]
@@ -1208,10 +1373,8 @@ new file mode 100644
 
     #[test]
     fn working_diff_fingerprint_and_blocks_match_raw_file_patch_despite_user_gitconfig() {
-        let dir = std::env::temp_dir().join(format!(
-            "gitrust_diff_fp_match_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("gitrust_diff_fp_match_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         GitCommand::in_repo(&dir)
@@ -1244,7 +1407,8 @@ new file mode 100644
             .run_checked()
             .expect("mnemonicPrefix");
 
-        let original = "alpha\n\nbeta\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\niota\nkappa\nlambda\n";
+        let original =
+            "alpha\n\nbeta\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\niota\nkappa\nlambda\n";
         std::fs::write(dir.join("sample.txt"), original).expect("write initial");
         GitCommand::in_repo(&dir)
             .args(["add", "sample.txt"])
@@ -1255,7 +1419,8 @@ new file mode 100644
             .run_checked()
             .expect("commit");
 
-        let modified = "alpha_1\n\nbeta_2\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\niota\nkappa\nlambda_3\n";
+        let modified =
+            "alpha_1\n\nbeta_2\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\niota\nkappa\nlambda_3\n";
         std::fs::write(dir.join("sample.txt"), modified).expect("write modified");
 
         let computed = load_working_diff(
@@ -1299,7 +1464,219 @@ new file mode 100644
         let staged_raw = crate::staging::load_raw_file_patch(&dir, "sample.txt", true)
             .expect("load staged raw patch")
             .expect("staged patch present");
-        assert_eq!(staged_computed.raw_diff_fingerprint, staged_raw.diff_fingerprint);
+        assert_eq!(
+            staged_computed.raw_diff_fingerprint,
+            staged_raw.diff_fingerprint
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_combined_diffs_for_conflicts_and_octopus_merges() {
+        let combined = "\
+diff --cc conflict.txt
+index 1111111,2222222..0000000
+--- a/conflict.txt
++++ b/conflict.txt
+@@@ -1,3 -1,3 +1,7 @@@
+  başlangıç
+- eski p1
+ -eski p2
+--her iki ebeveynden silinen
+++<<<<<<< HEAD
+ +bizim değişiklik
+++=======
++ onların değişikliği
+++>>>>>>> feature
+  son satır
+";
+        let diff = parse_unified_diff("conflict.txt", combined.as_bytes(), DiffOptions::default());
+        assert_eq!(diff.hunks.len(), 1);
+        assert_eq!(diff.deletions, 3);
+        assert_eq!(diff.additions, 5);
+        assert!(!diff.unified_rows.is_empty());
+        assert!(!diff.split_rows.is_empty());
+        assert!(!diff.bridge_bands.is_empty());
+        assert!(
+            diff.unified_rows
+                .iter()
+                .any(|r| r.tone == DiffTone::Added && r.text == "bizim değişiklik")
+        );
+        assert!(
+            diff.unified_rows
+                .iter()
+                .any(|r| r.tone == DiffTone::Added && r.text == "onların değişikliği")
+        );
+        assert!(
+            diff.unified_rows
+                .iter()
+                .any(|r| r.tone == DiffTone::Deleted && r.text == "eski p2")
+        );
+
+        // 3-parent octopus merge (`@@@@ ... @@@@`)
+        let octopus = "\
+diff --combined multi.txt
+@@@@ -1,2 -1,2 -1,2 +1,3 @@@@
+   header
++++merged-line
+   footer
+";
+        let oct_diff = parse_unified_diff("multi.txt", octopus.as_bytes(), DiffOptions::default());
+        assert_eq!(oct_diff.hunks.len(), 1);
+        assert_eq!(oct_diff.additions, 1);
+        assert!(
+            oct_diff
+                .unified_rows
+                .iter()
+                .any(|r| r.tone == DiffTone::Added && r.text == "merged-line")
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn loads_non_empty_diffs_for_conflicted_working_files_and_merge_commits() {
+        let dir =
+            std::env::temp_dir().join(format!("gitrust_combined_diff_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        GitCommand::in_repo(&dir)
+            .args(["init", "-b", "main"])
+            .run_checked()
+            .expect("init");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.email", "test@gitrust.dev"])
+            .run_checked()
+            .expect("email");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.name", "GitRust Test"])
+            .run_checked()
+            .expect("name");
+
+        std::fs::write(dir.join("conflict.txt"), "top\nbase\nbottom\n").expect("write base");
+        GitCommand::in_repo(&dir)
+            .args(["add", "."])
+            .run_checked()
+            .expect("add base");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "base"])
+            .run_checked()
+            .expect("commit base");
+
+        GitCommand::in_repo(&dir)
+            .args(["checkout", "-b", "feature"])
+            .run_checked()
+            .expect("branch feature");
+        std::fs::write(dir.join("conflict.txt"), "top\nfeature-side\nbottom\n")
+            .expect("write feature conflict");
+        std::fs::write(dir.join("feature_only.txt"), "clean feature file\n")
+            .expect("write feature_only");
+        GitCommand::in_repo(&dir)
+            .args(["add", "."])
+            .run_checked()
+            .expect("add feature");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "feature changes"])
+            .run_checked()
+            .expect("commit feature");
+
+        GitCommand::in_repo(&dir)
+            .args(["checkout", "main"])
+            .run_checked()
+            .expect("checkout main");
+        std::fs::write(dir.join("conflict.txt"), "top\nmain-side\nbottom\n")
+            .expect("write main conflict");
+        GitCommand::in_repo(&dir)
+            .args(["add", "."])
+            .run_checked()
+            .expect("add main");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "main changes"])
+            .run_checked()
+            .expect("commit main");
+
+        // Trigger a real merge conflict.
+        let merge_out = GitCommand::in_repo(&dir)
+            .args(["merge", "feature"])
+            .output()
+            .expect("run merge");
+        assert!(!merge_out.success(), "expected merge conflict");
+
+        let conflict_diff = load_working_diff(
+            &dir,
+            "conflict.txt",
+            FileStatusKind::Conflicted,
+            false,
+            DiffOptions::default(),
+        )
+        .expect("load conflicted working diff");
+        assert!(
+            !conflict_diff.hunks.is_empty(),
+            "conflicted file diff must not be empty"
+        );
+        assert!(
+            conflict_diff
+                .unified_rows
+                .iter()
+                .any(|r| r.text.contains("main-side"))
+        );
+        assert!(
+            conflict_diff
+                .unified_rows
+                .iter()
+                .any(|r| r.text.contains("feature-side"))
+        );
+
+        // Resolve with a combined edit and complete the merge commit.
+        std::fs::write(
+            dir.join("conflict.txt"),
+            "top\nmain-side + feature-side\nbottom\n",
+        )
+        .expect("resolve conflict");
+        GitCommand::in_repo(&dir)
+            .args(["add", "conflict.txt"])
+            .run_checked()
+            .expect("stage resolved");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "merge feature"])
+            .run_checked()
+            .expect("commit merge");
+        let merge_sha = GitCommand::in_repo(&dir)
+            .args(["rev-parse", "HEAD"])
+            .run_stdout_string()
+            .expect("rev-parse HEAD")
+            .trim()
+            .to_string();
+
+        // Conflict-resolved merge file (`git show` emits `@@@` combined diff).
+        let merge_conflict_diff =
+            load_commit_file_diff(&dir, &merge_sha, "conflict.txt", DiffOptions::default())
+                .expect("load merge commit combined diff");
+        assert!(
+            !merge_conflict_diff.hunks.is_empty(),
+            "merge commit combined diff must not be empty"
+        );
+        assert!(
+            merge_conflict_diff
+                .unified_rows
+                .iter()
+                .any(|r| r.text.contains("main-side + feature-side"))
+        );
+
+        // Cleanly merged file from parent 2 (falls back to `-m --first-parent`).
+        let merge_clean_diff =
+            load_commit_file_diff(&dir, &merge_sha, "feature_only.txt", DiffOptions::default())
+                .expect("load merge commit clean file diff");
+        assert!(
+            !merge_clean_diff.hunks.is_empty(),
+            "cleanly merged file in merge commit must not be empty"
+        );
+        assert!(
+            merge_clean_diff
+                .unified_rows
+                .iter()
+                .any(|r| r.text.contains("clean feature file"))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

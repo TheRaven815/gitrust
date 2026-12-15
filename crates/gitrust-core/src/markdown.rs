@@ -90,6 +90,11 @@ pub fn parse_document(source: &str, dark: bool) -> Document {
         truncated: end < source.len(),
     };
     let mut inline = Inline::default();
+    let mut bold_depth: u8 = 0;
+    let mut italic_depth: u8 = 0;
+    let mut strike_depth: u8 = 0;
+    let mut image_had_text = false;
+    let mut image_title: Option<String> = None;
     let mut text = Vec::new();
     let mut prefix = String::new();
     let mut lists = Vec::new();
@@ -99,7 +104,31 @@ pub fn parse_document(source: &str, dark: bool) -> Document {
     let mut code: Option<(String, String)> = None;
     let mut table = None::<Table>;
     let mut row = Vec::new();
-    let deadline = Instant::now() + Duration::from_millis(400);
+    let mut deadline: Option<Instant> = None;
+    let flush_text = |blocks: &mut Vec<Block>,
+                      text: &mut Vec<Inline>,
+                      prefix: &mut String,
+                      quotes: &[Option<BlockQuoteKind>]| {
+        if text.is_empty() {
+            return;
+        }
+        let quote = quotes.last().map(|kind| {
+            match kind {
+                Some(BlockQuoteKind::Note) => "NOTE",
+                Some(BlockQuoteKind::Tip) => "TIP",
+                Some(BlockQuoteKind::Important) => "IMPORTANT",
+                Some(BlockQuoteKind::Warning) => "WARNING",
+                Some(BlockQuoteKind::Caution) => "CAUTION",
+                None => "",
+            }
+            .to_owned()
+        });
+        blocks.push(Block::Text {
+            text: std::mem::take(text),
+            prefix: std::mem::take(prefix),
+            quote,
+        });
+    };
     let options = Options::ENABLE_GFM
         | Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
@@ -112,9 +141,11 @@ pub fn parse_document(source: &str, dark: bool) -> Document {
         }
         match event {
             Event::Start(Tag::Heading { level, id, .. }) => {
+                flush_text(&mut doc.blocks, &mut text, &mut prefix, &quotes);
                 heading = Some((level as u8, id.map(pulldown_cmark::CowStr::into_string)));
             }
             Event::Start(Tag::CodeBlock(kind)) => {
+                flush_text(&mut doc.blocks, &mut text, &mut prefix, &quotes);
                 code = Some((
                     match kind {
                         pulldown_cmark::CodeBlockKind::Fenced(info) => {
@@ -125,8 +156,12 @@ pub fn parse_document(source: &str, dark: bool) -> Document {
                     String::new(),
                 ));
             }
-            Event::Start(Tag::List(start)) => lists.push(start),
+            Event::Start(Tag::List(start)) => {
+                flush_text(&mut doc.blocks, &mut text, &mut prefix, &quotes);
+                lists.push(start);
+            }
             Event::Start(Tag::Item) => {
+                flush_text(&mut doc.blocks, &mut text, &mut prefix, &quotes);
                 prefix = "  ".repeat(lists.len().saturating_sub(1));
                 if let Some(Some(next)) = lists.last_mut() {
                     let _ = write!(prefix, "{next}. ");
@@ -135,15 +170,32 @@ pub fn parse_document(source: &str, dark: bool) -> Document {
                     prefix.push_str("• ");
                 }
             }
-            Event::Start(Tag::BlockQuote(kind)) => quotes.push(kind),
-            Event::Start(Tag::Strong) => inline.bold = true,
-            Event::Start(Tag::Emphasis) => inline.italic = true,
-            Event::Start(Tag::Strikethrough) => inline.strike = true,
+            Event::Start(Tag::BlockQuote(kind)) => {
+                flush_text(&mut doc.blocks, &mut text, &mut prefix, &quotes);
+                quotes.push(kind);
+            }
+            Event::Start(Tag::Strong) => {
+                bold_depth = bold_depth.saturating_add(1);
+                inline.bold = true;
+            }
+            Event::Start(Tag::Emphasis) => {
+                italic_depth = italic_depth.saturating_add(1);
+                inline.italic = true;
+            }
+            Event::Start(Tag::Strikethrough) => {
+                strike_depth = strike_depth.saturating_add(1);
+                inline.strike = true;
+            }
             Event::Start(Tag::Link { dest_url, .. }) => inline.link = Some(dest_url.into_string()),
-            Event::Start(Tag::Image { dest_url, .. }) => {
+            Event::Start(Tag::Image {
+                dest_url, title, ..
+            }) => {
                 inline.image = Some(dest_url.into_string());
+                image_title = (!title.is_empty()).then(|| title.into_string());
+                image_had_text = false;
             }
             Event::Start(Tag::Table(alignments)) => {
+                flush_text(&mut doc.blocks, &mut text, &mut prefix, &quotes);
                 table = Some(Table {
                     rows: Vec::new(),
                     widths: vec![4; alignments.len()],
@@ -161,17 +213,25 @@ pub fn parse_document(source: &str, dark: bool) -> Document {
                 if let Some((_, content)) = &mut code {
                     content.push_str(&value);
                 } else {
+                    if inline.image.is_some() {
+                        image_had_text = true;
+                    }
                     text.push(Inline {
                         text: value.into_string(),
                         ..inline.clone()
                     });
                 }
             }
-            Event::Code(value) => text.push(Inline {
-                text: value.into_string(),
-                code: true,
-                ..inline.clone()
-            }),
+            Event::Code(value) => {
+                if inline.image.is_some() {
+                    image_had_text = true;
+                }
+                text.push(Inline {
+                    text: value.into_string(),
+                    code: true,
+                    ..inline.clone()
+                });
+            }
             Event::SoftBreak | Event::HardBreak => text.push(Inline {
                 text: if matches!(event, Event::HardBreak) {
                     "\n"
@@ -184,35 +244,57 @@ pub fn parse_document(source: &str, dark: bool) -> Document {
             Event::TaskListMarker(checked) => {
                 prefix.push_str(if checked { "☑ " } else { "☐ " });
             }
-            Event::Rule => doc.blocks.push(Block::Rule),
-            Event::End(TagEnd::Strong) => inline.bold = false,
-            Event::End(TagEnd::Emphasis) => inline.italic = false,
-            Event::End(TagEnd::Strikethrough) => inline.strike = false,
+            Event::Rule => {
+                flush_text(&mut doc.blocks, &mut text, &mut prefix, &quotes);
+                doc.blocks.push(Block::Rule);
+            }
+            Event::End(TagEnd::Strong) => {
+                bold_depth = bold_depth.saturating_sub(1);
+                inline.bold = bold_depth > 0;
+            }
+            Event::End(TagEnd::Emphasis) => {
+                italic_depth = italic_depth.saturating_sub(1);
+                inline.italic = italic_depth > 0;
+            }
+            Event::End(TagEnd::Strikethrough) => {
+                strike_depth = strike_depth.saturating_sub(1);
+                inline.strike = strike_depth > 0;
+            }
             Event::End(TagEnd::Link) => inline.link = None,
-            Event::End(TagEnd::Image) => inline.image = None,
+            Event::End(TagEnd::Image) => {
+                if !image_had_text
+                    && code.is_none()
+                    && let Some(url) = &inline.image
+                {
+                    let label = image_title
+                        .take()
+                        .filter(|t| !t.trim().is_empty())
+                        .or_else(|| {
+                            url.split(['?', '#'])
+                                .next()
+                                .and_then(|p| p.rsplit('/').next())
+                                .filter(|name| !name.is_empty())
+                                .map(ToOwned::to_owned)
+                        })
+                        .unwrap_or_else(|| "image".to_owned());
+                    text.push(Inline {
+                        text: format!("[{label}]"),
+                        ..inline.clone()
+                    });
+                }
+                inline.image = None;
+                image_title = None;
+                image_had_text = false;
+            }
             Event::End(TagEnd::List(_)) => {
                 lists.pop();
             }
             Event::End(TagEnd::BlockQuote(_)) => {
+                flush_text(&mut doc.blocks, &mut text, &mut prefix, &quotes);
                 quotes.pop();
             }
-            Event::End(TagEnd::Paragraph | TagEnd::Item) if !text.is_empty() => {
-                let quote = quotes.last().map(|kind| {
-                    match kind {
-                        Some(BlockQuoteKind::Note) => "NOTE",
-                        Some(BlockQuoteKind::Tip) => "TIP",
-                        Some(BlockQuoteKind::Important) => "IMPORTANT",
-                        Some(BlockQuoteKind::Warning) => "WARNING",
-                        Some(BlockQuoteKind::Caution) => "CAUTION",
-                        None => "",
-                    }
-                    .to_owned()
-                });
-                doc.blocks.push(Block::Text {
-                    text: std::mem::take(&mut text),
-                    prefix: std::mem::take(&mut prefix),
-                    quote,
-                });
+            Event::End(TagEnd::Paragraph | TagEnd::Item) => {
+                flush_text(&mut doc.blocks, &mut text, &mut prefix, &quotes);
             }
             Event::End(TagEnd::Heading(_)) => {
                 if let Some((level, explicit)) = heading.take() {
@@ -252,22 +334,30 @@ pub fn parse_document(source: &str, dark: bool) -> Document {
             }
             Event::End(TagEnd::CodeBlock) => {
                 if let Some((language, text)) = code.take() {
-                    let budget = deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis() as u64;
-                    let tokens = if budget == 0 || language.is_empty() {
+                    let tokens = if language.is_empty() {
                         Vec::new()
                     } else {
-                        highlight_code_snippet(
-                            &language,
-                            &text,
-                            dark,
-                            SyntaxHighlightConfig {
-                                total_budget_ms: budget,
-                                ..SyntaxHighlightConfig::default()
-                            },
-                        )
-                        .lines
+                        let highlight_deadline = *deadline.get_or_insert_with(|| {
+                            crate::highlight::warm_syntax_assets();
+                            Instant::now() + Duration::from_millis(400)
+                        });
+                        let budget = highlight_deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis() as u64;
+                        if budget == 0 {
+                            Vec::new()
+                        } else {
+                            highlight_code_snippet(
+                                &language,
+                                &text,
+                                dark,
+                                SyntaxHighlightConfig {
+                                    total_budget_ms: budget,
+                                    ..SyntaxHighlightConfig::default()
+                                },
+                            )
+                            .lines
+                        }
                     };
                     doc.blocks.push(Block::Code {
                         language,
@@ -282,7 +372,7 @@ pub fn parse_document(source: &str, dark: bool) -> Document {
                     && table.rows.len() < 1000
                 {
                     for (cell, width) in row.iter().zip(&mut table.widths) {
-                        let units = cell.iter().map(|span| span.text.width_cjk()).sum::<usize>();
+                        let units = cell.iter().map(|span| span.text.width()).sum::<usize>();
                         *width = (*width).max(units.min(50));
                     }
                     table.rows.push(std::mem::take(&mut row));
@@ -393,5 +483,74 @@ mod tests {
         assert!(
             matches!(&document.blocks[4], Block::Table(table) if table.rows.len() == 2 && table.rows[0][1][0].text == "値")
         );
+    }
+
+    #[test]
+    fn handles_empty_alt_images_nested_lists_nested_styles_and_ambiguous_table_widths() {
+        let src = "\
+![](assets/logo.png)
+
+![](assets/banner.png \"Banner Title\")
+
+- parent
+  - child
+    - leaf
+
+**a _b *c* d_**
+
+| Col | Wide |
+| --- | --- |
+| •—… | 値 |
+";
+        let doc = parse_document(src, true);
+
+        // 1. Empty-alt images must be emitted with placeholder text and preserved image URL.
+        assert!(matches!(
+            &doc.blocks[0],
+            Block::Text { text, .. }
+                if text.len() == 1
+                    && text[0].image.as_deref() == Some("assets/logo.png")
+                    && text[0].text == "[logo.png]"
+        ));
+        assert!(matches!(
+            &doc.blocks[1],
+            Block::Text { text, .. }
+                if text.len() == 1
+                    && text[0].image.as_deref() == Some("assets/banner.png")
+                    && text[0].text == "[Banner Title]"
+        ));
+
+        // 2. Tight nested lists must flush parent items before entering child lists.
+        assert!(matches!(
+            &doc.blocks[2],
+            Block::Text { prefix, text, .. } if prefix == "• " && text[0].text == "parent"
+        ));
+        assert!(matches!(
+            &doc.blocks[3],
+            Block::Text { prefix, text, .. } if prefix == "  • " && text[0].text == "child"
+        ));
+        assert!(matches!(
+            &doc.blocks[4],
+            Block::Text { prefix, text, .. } if prefix == "    • " && text[0].text == "leaf"
+        ));
+
+        // 3. Nested emphasis/strong (`**a _b *c* d_**`) must keep bold & italic on trailing `" d"`.
+        let Block::Text { text: styled, .. } = &doc.blocks[5] else {
+            panic!("expected styled paragraph at block 5");
+        };
+        let d_span = styled
+            .iter()
+            .find(|s| s.text.contains('d'))
+            .expect("trailing 'd' span");
+        assert!(d_span.bold, "bold should remain active after inner *c*");
+        assert!(d_span.italic, "italic should remain active after inner *c*");
+
+        // 4. Table widths use `width()`: ambiguous punctuation `•—…` has width 3 (clamped min 4),
+        //    not 6 as `width_cjk()` would compute.
+        let Block::Table(table) = &doc.blocks[6] else {
+            panic!("expected table at block 6");
+        };
+        assert_eq!(table.widths[0], 4);
+        assert_eq!(table.widths[1], 4);
     }
 }

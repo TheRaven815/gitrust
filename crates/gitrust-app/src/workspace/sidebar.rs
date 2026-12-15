@@ -213,7 +213,7 @@ impl CockpitWorkspace {
                                 ActivityRailTab::GitHub => {
                                     this.sidebar.tab = SidebarTab::Prs;
                                     this.center_tab = CenterTab::PrDiff;
-                                    if this.pull_requests.is_empty() && !this.github_loading {
+                                    if this.pull_requests.is_empty() && !this.is_github_loading() {
                                         this.refresh_github_context(cx);
                                     }
                                 }
@@ -978,8 +978,11 @@ impl CockpitWorkspace {
             })
             .collect();
 
-        let favorites: Vec<(usize, &BranchEntry)> =
-            filtered.iter().copied().filter(|(_, b)| b.favorite).collect();
+        let favorites: Vec<(usize, &BranchEntry)> = filtered
+            .iter()
+            .copied()
+            .filter(|(_, b)| b.favorite)
+            .collect();
         let heads: Vec<(usize, &BranchEntry)> = filtered
             .iter()
             .copied()
@@ -1257,9 +1260,9 @@ impl CockpitWorkspace {
                                 let Some(row) = rows_arc.get(row_idx) else {
                                     continue;
                                 };
-                                items.push(this.render_branch_drawer_row(
-                                    row_idx, row, detached, cx,
-                                ));
+                                items.push(
+                                    this.render_branch_drawer_row(row_idx, row, detached, cx),
+                                );
                             }
                             items
                         }),
@@ -1491,7 +1494,10 @@ impl CockpitWorkspace {
         let mut folders: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for &(branch_idx, entry) in entries {
             match entry.split_folder() {
-                (Some(folder), _) => folders.entry(folder.to_string()).or_default().push(branch_idx),
+                (Some(folder), _) => folders
+                    .entry(folder.to_string())
+                    .or_default()
+                    .push(branch_idx),
                 (None, _) => root_items.push(branch_idx),
             }
         }
@@ -1733,8 +1739,7 @@ impl CockpitWorkspace {
                             .cursor_pointer()
                             .on_hover(move |hovered, _, cx| {
                                 let hint = hovered.then(|| hover_hint.clone());
-                                status_bar_hover
-                                    .update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
+                                status_bar_hover.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                             })
                             .on_mouse_down(
                                 MouseButton::Left,

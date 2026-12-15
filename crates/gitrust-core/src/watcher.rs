@@ -13,12 +13,12 @@ use std::time::{Duration, Instant};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::error::{CoreError, CoreResult};
-use crate::platform::normalize_prefix_key;
+use crate::platform::{normalize_prefix_key, strip_verbatim_prefix};
 use crate::preferences::AutoFetchInterval;
 use crate::remote_sync::auto_fetch;
 use crate::runtime::{CoreRuntime, PoolKind, TaskOptions};
 use crate::state_stamp::{RepoStateStamp, StampProbe};
-use crate::worktree::resolve_git_dirs;
+use crate::worktree::{ResolvedGitDirs, resolve_git_dirs};
 
 /// High-level filesystem watch signal emitted after debouncing bursts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,32 +41,143 @@ impl WatchEventKind {
     }
 }
 
-/// Returns `true` for high-churn paths that must NEVER trigger UI/Git refreshes.
-pub fn should_ignore_watch_path(path: &Path) -> bool {
-    let mut prev_was_dot_git = false;
-    for comp in path.components() {
-        let name = comp.as_os_str().to_string_lossy();
-        if prev_was_dot_git {
-            if name.eq_ignore_ascii_case("objects") || name.eq_ignore_ascii_case("logs") {
-                return true;
-            }
-            if name.starts_with("gitrust-scratch-index")
-                || name.starts_with("gitrust-commit-index")
-                || name.ends_with(".lock")
-            {
-                return true;
-            }
-        }
-        prev_was_dot_git = name.eq_ignore_ascii_case(".git");
+fn is_noisy_worktree_dir(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "target" | "node_modules" | ".next" | "dist" | "build" | "__pycache__" | ".cargo"
+    )
+}
 
-        if matches!(
-            name.to_ascii_lowercase().as_str(),
-            "target" | "node_modules" | ".next" | "dist" | "build" | "__pycache__" | ".cargo"
-        ) {
+fn is_ignored_git_internal_rel(rel: &Path) -> bool {
+    let mut first_was_worktrees = false;
+    for (comp_idx, comp) in rel.components().enumerate() {
+        let os_name = comp.as_os_str();
+        let name = os_name.to_string_lossy();
+        let lower = name.to_ascii_lowercase();
+        let is_lock = Path::new(os_name)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"));
+        if is_lock || (lower.starts_with("gitrust-") && lower.contains("-index")) {
+            return true;
+        }
+        if comp_idx == 0 {
+            if lower == "objects" || lower == "logs" {
+                return true;
+            }
+            first_was_worktrees = lower == "worktrees";
+        } else if comp_idx == 2 && first_was_worktrees && (lower == "objects" || lower == "logs") {
             return true;
         }
     }
     false
+}
+
+fn is_ignored_worktree_rel(rel: &Path) -> bool {
+    let mut comps = rel.components();
+    while let Some(comp) = comps.next() {
+        let name = comp.as_os_str().to_string_lossy();
+        if name.eq_ignore_ascii_case(".git") {
+            return is_ignored_git_internal_rel(comps.as_path());
+        }
+        if is_noisy_worktree_dir(&name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_root_prefix(path: &Path, root: &Path) -> Option<PathBuf> {
+    let clean_path = strip_verbatim_prefix(path);
+    let clean_root = strip_verbatim_prefix(root);
+    if let Ok(rel) = clean_path.strip_prefix(&clean_root) {
+        return Some(rel.to_path_buf());
+    }
+    #[cfg(windows)]
+    {
+        let mut p_comps = clean_path.components();
+        for r_comp in clean_root.components() {
+            let p_comp = p_comps.next()?;
+            let r_s = r_comp.as_os_str().to_string_lossy();
+            let p_s = p_comp.as_os_str().to_string_lossy();
+            if !r_s.eq_ignore_ascii_case(&p_s) {
+                return None;
+            }
+        }
+        Some(p_comps.as_path().to_path_buf())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+struct WatchRootScope {
+    git_dirs: Vec<PathBuf>,
+    common_dirs: Vec<PathBuf>,
+    worktree_roots: Vec<PathBuf>,
+}
+
+impl WatchRootScope {
+    fn from_dirs(dirs: &ResolvedGitDirs) -> Self {
+        let collect_variants = |p: &Path| -> Vec<PathBuf> {
+            let clean = strip_verbatim_prefix(p);
+            let mut out = vec![clean.clone()];
+            if let Ok(canon) = std::fs::canonicalize(&clean) {
+                let canon_clean = strip_verbatim_prefix(&canon);
+                if canon_clean != clean {
+                    out.push(canon_clean);
+                }
+            }
+            out
+        };
+        Self {
+            git_dirs: collect_variants(&dirs.git_dir),
+            common_dirs: collect_variants(&dirs.common_dir),
+            worktree_roots: collect_variants(&dirs.worktree_root),
+        }
+    }
+
+    fn strip_any(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+        roots.iter().find_map(|root| strip_root_prefix(path, root))
+    }
+
+    fn evaluate(&self, path: &Path) -> Option<WatchEventKind> {
+        // Check git_dir / common_dir first so metadata paths inside `<worktree>/.git` or
+        // `<common_dir>/worktrees/<wt>` are filtered strictly with Git-internal rules.
+        if let Some(rel) = Self::strip_any(path, &self.git_dirs) {
+            return (!is_ignored_git_internal_rel(&rel))
+                .then_some(WatchEventKind::GitMetadataChanged);
+        }
+        if let Some(rel) = Self::strip_any(path, &self.common_dirs) {
+            return (!is_ignored_git_internal_rel(&rel))
+                .then_some(WatchEventKind::GitMetadataChanged);
+        }
+        if let Some(rel) = Self::strip_any(path, &self.worktree_roots) {
+            if is_ignored_worktree_rel(&rel) {
+                return None;
+            }
+            return Some(classify_watch_path(&rel));
+        }
+        if should_ignore_watch_path(path) {
+            return None;
+        }
+        Some(classify_watch_path(path))
+    }
+}
+
+/// Returns `true` for high-churn paths that must NEVER trigger UI/Git refreshes.
+///
+/// When a repository's [`ResolvedGitDirs`] is available, prefer [`should_ignore_watch_path_in_repo`]
+/// so ancestor directory names outside the repository (e.g. `C:\Users\dev\build\myrepo`) are not
+/// mistaken for in-repo build output folders.
+pub fn should_ignore_watch_path(path: &Path) -> bool {
+    is_ignored_worktree_rel(path)
+}
+
+/// Strips `dirs.worktree_root` / `dirs.git_dir` / `dirs.common_dir` before checking whether a
+/// filesystem event path should be ignored.
+pub fn should_ignore_watch_path_in_repo(path: &Path, dirs: &ResolvedGitDirs) -> bool {
+    WatchRootScope::from_dirs(dirs).evaluate(path).is_none()
 }
 
 /// Classifies a non-ignored changed path into worktree vs `.git` metadata.
@@ -81,6 +192,21 @@ pub fn classify_watch_path(path: &Path) -> WatchEventKind {
         }
     }
     WatchEventKind::WorktreeChanged
+}
+
+/// Classifies a path relative to a repository's resolved `worktree_root`, `git_dir`, and
+/// `common_dir` (handling linked worktrees whose `git_dir`/`common_dir` live outside the worktree).
+pub fn classify_watch_path_in_repo(path: &Path, dirs: &ResolvedGitDirs) -> WatchEventKind {
+    let scope = WatchRootScope::from_dirs(dirs);
+    if WatchRootScope::strip_any(path, &scope.git_dirs).is_some()
+        || WatchRootScope::strip_any(path, &scope.common_dirs).is_some()
+    {
+        return WatchEventKind::GitMetadataChanged;
+    }
+    if let Some(rel) = WatchRootScope::strip_any(path, &scope.worktree_roots) {
+        return classify_watch_path(&rel);
+    }
+    classify_watch_path(path)
 }
 
 /// Debounced native OS filesystem watcher for a Git repository/worktree.
@@ -111,6 +237,7 @@ impl RepoFileWatcher {
         F: Fn(WatchEventKind) + Send + 'static,
     {
         let dirs = resolve_git_dirs(repo_root)?;
+        let root_scope = WatchRootScope::from_dirs(&dirs);
         let (tx, rx) = mpsc::channel::<WatcherSignal>();
         let event_tx = tx.clone();
 
@@ -124,10 +251,9 @@ impl RepoFileWatcher {
             }
             let mut merged: Option<WatchEventKind> = None;
             for path in &event.paths {
-                if should_ignore_watch_path(path) {
+                let Some(kind) = root_scope.evaluate(path) else {
                     continue;
-                }
-                let kind = classify_watch_path(path);
+                };
                 merged = Some(match merged {
                     Some(prev) => prev.merge(kind),
                     None => kind,
@@ -152,10 +278,17 @@ impl RepoFileWatcher {
         if dirs.is_linked_worktree && dirs.common_dir.is_dir() {
             let _ = watcher.watch(&dirs.common_dir, RecursiveMode::Recursive);
         }
+        if dirs.git_dir.is_dir()
+            && strip_root_prefix(&dirs.git_dir, &dirs.worktree_root).is_none()
+            && strip_root_prefix(&dirs.git_dir, &dirs.common_dir).is_none()
+        {
+            let _ = watcher.watch(&dirs.git_dir, RecursiveMode::Recursive);
+        }
 
+        let max_wait = debounce_window.saturating_mul(4).max(debounce_window);
         let debounce_handle = thread::Builder::new()
             .name("gitrust-fs-debounce".to_string())
-            .spawn(move || debounce_loop(&rx, debounce_window, &on_change))
+            .spawn(move || debounce_loop(&rx, debounce_window, max_wait, &on_change))
             .map_err(|e| CoreError::io("spawning file watcher debounce thread", e))?;
 
         Ok(Self {
@@ -175,20 +308,40 @@ impl Drop for RepoFileWatcher {
     }
 }
 
-fn debounce_loop<F>(rx: &mpsc::Receiver<WatcherSignal>, window: Duration, on_change: &F)
-where
+fn debounce_loop<F>(
+    rx: &mpsc::Receiver<WatcherSignal>,
+    window: Duration,
+    max_wait: Duration,
+    on_change: &F,
+) where
     F: Fn(WatchEventKind),
 {
+    let effective_max_wait = max_wait.max(window);
     let mut pending: Option<WatchEventKind> = None;
     let mut deadline = Instant::now();
+    let mut max_deadline = Instant::now();
 
     loop {
         if let Some(kind) = pending {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let now = Instant::now();
+            let effective_deadline = deadline.min(max_deadline);
+            if now >= effective_deadline {
+                on_change(kind);
+                pending = None;
+                continue;
+            }
+            let remaining = effective_deadline.saturating_duration_since(now);
             match rx.recv_timeout(remaining) {
                 Ok(WatcherSignal::Event(next)) => {
-                    pending = Some(kind.merge(next));
-                    deadline = Instant::now() + window;
+                    let merged = kind.merge(next);
+                    let now = Instant::now();
+                    if now >= max_deadline {
+                        on_change(merged);
+                        pending = None;
+                    } else {
+                        pending = Some(merged);
+                        deadline = (now + window).min(max_deadline);
+                    }
                 }
                 Ok(WatcherSignal::Shutdown) | Err(RecvTimeoutError::Disconnected) => break,
                 Err(RecvTimeoutError::Timeout) => {
@@ -199,8 +352,10 @@ where
         } else {
             match rx.recv() {
                 Ok(WatcherSignal::Event(kind)) => {
+                    let now = Instant::now();
                     pending = Some(kind);
-                    deadline = Instant::now() + window;
+                    deadline = now + window;
+                    max_deadline = now + effective_max_wait;
                 }
                 Ok(WatcherSignal::Shutdown) | Err(_) => break,
             }
@@ -272,6 +427,8 @@ pub enum AutoFetchScope {
 
 struct AutoFetchConfigState {
     interval: AutoFetchInterval,
+    #[cfg(test)]
+    interval_override: Option<Duration>,
     scope: AutoFetchScope,
     targets: Vec<PathBuf>,
     shutdown: bool,
@@ -309,6 +466,8 @@ impl AutoFetchScheduler {
         let state = Arc::new((
             Mutex::new(AutoFetchConfigState {
                 interval,
+                #[cfg(test)]
+                interval_override: None,
                 scope,
                 targets: Vec::new(),
                 shutdown: false,
@@ -363,6 +522,86 @@ impl Drop for AutoFetchScheduler {
     }
 }
 
+fn wait_for_next_auto_fetch_tick(
+    shared: &(Mutex<AutoFetchConfigState>, Condvar),
+    next_tick: &mut Option<Instant>,
+    scheduled_interval: &mut Option<Duration>,
+) -> Option<(Vec<PathBuf>, Duration)> {
+    let (lock, cvar) = shared;
+    let mut guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    loop {
+        if guard.shutdown {
+            return None;
+        }
+        let effective_dur = {
+            #[cfg(test)]
+            {
+                guard
+                    .interval_override
+                    .or_else(|| guard.interval.as_duration())
+            }
+            #[cfg(not(test))]
+            {
+                guard.interval.as_duration()
+            }
+        };
+        let Some(dur) = effective_dur else {
+            *next_tick = None;
+            *scheduled_interval = None;
+            guard = cvar
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            continue;
+        };
+
+        // Preserve `next_tick` across repo switches (`reconfigure`) and spurious wakeups
+        // so changing the active repo never resets the countdown back to zero.
+        let now = Instant::now();
+        let tick = match (*scheduled_interval, *next_tick) {
+            (Some(prev_dur), Some(prev_tick)) if prev_dur == dur => prev_tick,
+            (Some(prev_dur), Some(prev_tick)) if dur < prev_dur => {
+                let clamped = prev_tick.min(now + dur);
+                *scheduled_interval = Some(dur);
+                *next_tick = Some(clamped);
+                clamped
+            }
+            _ => {
+                let fresh = now + dur;
+                *scheduled_interval = Some(dur);
+                *next_tick = Some(fresh);
+                fresh
+            }
+        };
+
+        if now >= tick {
+            *next_tick = Some(now + dur);
+            let targets: Vec<PathBuf> = match guard.scope {
+                AutoFetchScope::ActiveRepoOnly => {
+                    guard.targets.first().cloned().into_iter().collect()
+                }
+                AutoFetchScope::AllInGroup => guard.targets.clone(),
+            };
+            #[cfg(test)]
+            let backoff_base = if guard.interval_override.is_some() {
+                dur
+            } else {
+                dur.max(Duration::from_secs(15))
+            };
+            #[cfg(not(test))]
+            let backoff_base = dur.max(Duration::from_secs(15));
+            return Some((targets, backoff_base));
+        }
+
+        let remaining = tick.saturating_duration_since(now);
+        let (after_wait, _) = cvar
+            .wait_timeout(guard, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard = after_wait;
+    }
+}
+
 fn auto_fetch_loop<F>(
     shared: &(Mutex<AutoFetchConfigState>, Condvar),
     runtime: &Arc<CoreRuntime>,
@@ -370,38 +609,12 @@ fn auto_fetch_loop<F>(
 ) where
     F: Fn(PathBuf, bool) + Send + Sync + 'static,
 {
-    let (lock, cvar) = shared;
     let records = Arc::new(Mutex::new(HashMap::<String, AutoFetchRecord>::new()));
-    loop {
-        let (targets_to_fetch, interval) = {
-            let guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.shutdown {
-                break;
-            }
-            let Some(dur) = guard.interval.as_duration() else {
-                drop(cvar.wait(guard));
-                continue;
-            };
-            let (after_wait, timeout_res) = cvar
-                .wait_timeout(guard, dur)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if after_wait.shutdown {
-                break;
-            }
-            if !timeout_res.timed_out() {
-                continue;
-            }
-            let targets: Vec<PathBuf> = match after_wait.scope {
-                AutoFetchScope::ActiveRepoOnly => {
-                    after_wait.targets.first().cloned().into_iter().collect()
-                }
-                AutoFetchScope::AllInGroup => after_wait.targets.clone(),
-            };
-            (targets, dur.max(Duration::from_secs(15)))
-        };
-
+    let mut next_tick: Option<Instant> = None;
+    let mut scheduled_interval: Option<Duration> = None;
+    while let Some((targets_to_fetch, interval)) =
+        wait_for_next_auto_fetch_tick(shared, &mut next_tick, &mut scheduled_interval)
+    {
         let mut seen = HashSet::new();
         for repo in targets_to_fetch {
             // Periodic work must not start a stopped distribution through WSL UNC access.
@@ -530,5 +743,225 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_under_build_ancestor_is_not_ignored_and_git_locks_are_filtered() {
+        let base = std::env::temp_dir()
+            .join(format!("gitrust_watch_build_{}", std::process::id()))
+            .join("build")
+            .join("myrepo");
+        let _ = std::fs::remove_dir_all(base.parent().unwrap().parent().unwrap());
+        std::fs::create_dir_all(&base).expect("mkdir");
+        GitCommand::in_repo(&base)
+            .args(["init", "-b", "main"])
+            .run_checked()
+            .expect("init");
+
+        let dirs = resolve_git_dirs(&base).expect("resolve dirs");
+
+        // Ancestor `build` folder must NOT drop in-repo source or git metadata events.
+        assert!(!should_ignore_watch_path_in_repo(
+            &dirs.worktree_root.join("src").join("main.rs"),
+            &dirs
+        ));
+        assert_eq!(
+            classify_watch_path_in_repo(&dirs.worktree_root.join("src").join("main.rs"), &dirs),
+            WatchEventKind::WorktreeChanged
+        );
+        assert!(!should_ignore_watch_path_in_repo(
+            &dirs.git_dir.join("HEAD"),
+            &dirs
+        ));
+        assert!(!should_ignore_watch_path_in_repo(
+            &dirs.git_dir.join("refs").join("heads").join("build"),
+            &dirs
+        ));
+        assert_eq!(
+            classify_watch_path_in_repo(&dirs.git_dir.join("HEAD"), &dirs),
+            WatchEventKind::GitMetadataChanged
+        );
+
+        // In-repo build output folders and nested `.git` lock/log/scratch files MUST be ignored.
+        assert!(should_ignore_watch_path_in_repo(
+            &dirs
+                .worktree_root
+                .join("target")
+                .join("debug")
+                .join("app.exe"),
+            &dirs
+        ));
+        assert!(should_ignore_watch_path_in_repo(
+            &dirs.worktree_root.join("build").join("bundle.js"),
+            &dirs
+        ));
+        assert!(should_ignore_watch_path_in_repo(
+            &dirs.git_dir.join("refs").join("heads").join("main.lock"),
+            &dirs
+        ));
+        assert!(should_ignore_watch_path_in_repo(
+            &dirs
+                .git_dir
+                .join("worktrees")
+                .join("wt1")
+                .join("index.lock"),
+            &dirs
+        ));
+        assert!(should_ignore_watch_path_in_repo(
+            &dirs
+                .git_dir
+                .join("worktrees")
+                .join("wt1")
+                .join("logs")
+                .join("HEAD"),
+            &dirs
+        ));
+        assert!(should_ignore_watch_path_in_repo(
+            &dirs.git_dir.join("gitrust-commit-index-42"),
+            &dirs
+        ));
+        assert!(should_ignore_watch_path(Path::new(
+            "/repo/.git/refs/heads/main.lock"
+        )));
+        assert!(should_ignore_watch_path(Path::new(
+            "/repo/.git/worktrees/wt1/index.lock"
+        )));
+
+        // End-to-end watch delivery for a repo nested under a `build` ancestor directory.
+        let (tx, rx) = mpsc::channel();
+        let _watcher = RepoFileWatcher::start(&base, Duration::from_millis(50), move |kind| {
+            let _ = tx.send(kind);
+        })
+        .expect("start watcher");
+        std::fs::write(base.join("app.rs"), "fn main() {}\n").expect("write");
+        assert!(
+            rx.recv_timeout(Duration::from_secs(3)).is_ok(),
+            "repo under ancestor `build` directory must still emit watch events"
+        );
+
+        let _ = std::fs::remove_dir_all(base.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn debounce_loop_flushes_under_continuous_events_without_starvation() {
+        let (tx, rx) = mpsc::channel::<WatcherSignal>();
+        let (out_tx, out_rx) = mpsc::channel::<WatchEventKind>();
+        let handle = thread::spawn(move || {
+            debounce_loop(
+                &rx,
+                Duration::from_millis(50),
+                Duration::from_millis(120),
+                &move |kind| {
+                    let _ = out_tx.send(kind);
+                },
+            );
+        });
+
+        let start = Instant::now();
+        let mut flushed_during_stream = false;
+        while start.elapsed() < Duration::from_millis(320) {
+            tx.send(WatcherSignal::Event(WatchEventKind::WorktreeChanged))
+                .expect("send event");
+            if out_rx.try_recv().is_ok() {
+                flushed_during_stream = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        let _ = tx.send(WatcherSignal::Shutdown);
+        handle.join().expect("join debounce thread");
+        assert!(
+            flushed_during_stream,
+            "debounce_loop must flush via max_wait even during continuous writes"
+        );
+    }
+
+    #[test]
+    fn auto_fetch_scheduler_preserves_next_tick_across_reconfigure() {
+        let base =
+            std::env::temp_dir().join(format!("gitrust_autofetch_tick_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let remote_dir = base.join("remote.git");
+        let repo = base.join("work");
+        std::fs::create_dir_all(&remote_dir).expect("mkdir bare");
+        GitCommand::in_repo(&remote_dir)
+            .args(["init", "--bare", "-b", "main"])
+            .run_checked()
+            .expect("init bare");
+
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        GitCommand::in_repo(&repo)
+            .args(["init", "-b", "main"])
+            .run_checked()
+            .expect("init repo");
+        GitCommand::in_repo(&repo)
+            .args(["config", "user.email", "test@gitrust.dev"])
+            .run_checked()
+            .expect("email");
+        GitCommand::in_repo(&repo)
+            .args(["config", "user.name", "GitRust Test"])
+            .run_checked()
+            .expect("name");
+        GitCommand::in_repo(&repo)
+            .args(["remote", "add", "origin", &remote_dir.to_string_lossy()])
+            .run_checked()
+            .expect("add remote");
+        std::fs::write(repo.join("f.txt"), "hello\n").expect("write");
+        GitCommand::in_repo(&repo)
+            .args(["add", "."])
+            .run_checked()
+            .expect("add");
+        GitCommand::in_repo(&repo)
+            .args(["commit", "-m", "init"])
+            .run_checked()
+            .expect("commit");
+        GitCommand::in_repo(&repo)
+            .args(["push", "-u", "origin", "main"])
+            .run_checked()
+            .expect("push");
+
+        let runtime = Arc::new(CoreRuntime::with_defaults());
+        let (tx, rx) = mpsc::channel::<PathBuf>();
+        let state = Arc::new((
+            Mutex::new(AutoFetchConfigState {
+                interval: AutoFetchInterval::Every5Min,
+                interval_override: Some(Duration::from_millis(160)),
+                scope: AutoFetchScope::ActiveRepoOnly,
+                targets: vec![repo.clone()],
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let shared = Arc::clone(&state);
+        let rt_clone = Arc::clone(&runtime);
+        let cb = Arc::new(move |p: PathBuf, _ok: bool| {
+            let _ = tx.send(p);
+        });
+        let handle = thread::spawn(move || auto_fetch_loop(&shared, &rt_clone, &cb));
+        let scheduler = AutoFetchScheduler {
+            state,
+            handle: Some(handle),
+        };
+
+        // Call `reconfigure` repeatedly much faster than the 160ms interval; previously each
+        // `reconfigure` reset the countdown so auto-fetch could starve indefinitely.
+        for _ in 0..8 {
+            thread::sleep(Duration::from_millis(35));
+            scheduler.reconfigure(
+                AutoFetchInterval::Every5Min,
+                AutoFetchScope::ActiveRepoOnly,
+                vec![repo.clone()],
+            );
+        }
+
+        let fetched = rx.recv_timeout(Duration::from_secs(3));
+        drop(scheduler);
+        assert!(
+            fetched.is_ok(),
+            "auto-fetch tick must still fire even when reconfigure() is called frequently"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

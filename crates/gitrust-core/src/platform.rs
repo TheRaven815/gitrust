@@ -11,6 +11,10 @@ use crate::error::{CoreError, CoreResult};
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Win32 process creation flag that opens a new interactive console window for console shells/editors.
+#[cfg(windows)]
+pub const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+
 /// Win32 file attribute bit for directories.
 #[cfg(windows)]
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
@@ -438,7 +442,7 @@ pub fn build_terminal_command(dir: &Path, terminal: &TerminalKind) -> CoreResult
         use std::os::windows::process::CommandExt;
         let mut cmd = Command::new("wsl.exe");
         cmd.args(["--distribution", &wsl.distro, "--cd", &wsl.linux_path])
-            .creation_flags(0x0000_0010);
+            .creation_flags(CREATE_NEW_CONSOLE);
         return Ok(cmd);
     }
     if !clean_dir.is_dir() {
@@ -552,13 +556,11 @@ pub fn build_terminal_command(dir: &Path, terminal: &TerminalKind) -> CoreResult
     cmd.current_dir(&clean_dir);
     cmd.env("PATH", crate::git_env::enriched_path());
     #[cfg(windows)]
-    if cmd.get_program().eq_ignore_ascii_case("cmd.exe")
-        || cmd.get_program().eq_ignore_ascii_case("pwsh.exe")
-        || cmd.get_program().eq_ignore_ascii_case("powershell.exe")
-    {
+    if is_windows_console_terminal(cmd.get_program()) {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0000_0010);
+        cmd.creation_flags(CREATE_NEW_CONSOLE);
     }
+    #[cfg(not(windows))]
     cmd.stdin(Stdio::null());
     Ok(cmd)
 }
@@ -695,8 +697,16 @@ pub fn build_editor_command(path: &Path, editor: Option<&str>) -> CoreResult<Opt
     let mut cmd = Command::new(program);
     cmd.args(extra_args);
     cmd.arg(&clean);
-    cmd.stdin(Stdio::null());
-    configure_background_command(&mut cmd);
+    if is_console_editor_program(cmd.get_program()) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NEW_CONSOLE);
+        }
+    } else {
+        cmd.stdin(Stdio::null());
+        configure_background_command(&mut cmd);
+    }
     Ok(Some(cmd))
 }
 
@@ -730,15 +740,18 @@ pub fn detect_installed_editors() -> Vec<DetectedEditor> {
         EditorSpec {
             id: "vscode",
             name: "Visual Studio Code",
-            win_bins: &["code.cmd", "code.exe"],
+            win_bins: &["Code.exe", "code.exe", "code.cmd"],
             unix_bins: &["code"],
-            win_local_paths: &[r"Programs\Microsoft VS Code\Code.exe"],
+            win_local_paths: &[
+                r"Programs\Microsoft VS Code\Code.exe",
+                r"Microsoft VS Code\Code.exe",
+            ],
             mac_app: Some("/Applications/Visual Studio Code.app"),
         },
         EditorSpec {
             id: "cursor",
             name: "Cursor",
-            win_bins: &["cursor.cmd", "cursor.exe"],
+            win_bins: &["Cursor.exe", "cursor.exe", "cursor.cmd"],
             unix_bins: &["cursor"],
             win_local_paths: &[r"Programs\cursor\Cursor.exe"],
             mac_app: Some("/Applications/Cursor.app"),
@@ -746,7 +759,7 @@ pub fn detect_installed_editors() -> Vec<DetectedEditor> {
         EditorSpec {
             id: "windsurf",
             name: "Windsurf",
-            win_bins: &["windsurf.cmd", "windsurf.exe"],
+            win_bins: &["Windsurf.exe", "windsurf.exe", "windsurf.cmd"],
             unix_bins: &["windsurf"],
             win_local_paths: &[r"Programs\Windsurf\Windsurf.exe"],
             mac_app: Some("/Applications/Windsurf.app"),
@@ -811,6 +824,7 @@ pub fn detect_installed_editors() -> Vec<DetectedEditor> {
 
     let path_dirs: Vec<PathBuf> = std::env::split_paths(crate::git_env::enriched_path()).collect();
     let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let program_files = std::env::var_os("ProgramFiles").map(PathBuf::from);
     let mut results = Vec::with_capacity(SPECS.len());
 
     for spec in SPECS {
@@ -818,26 +832,44 @@ pub fn detect_installed_editors() -> Vec<DetectedEditor> {
 
         #[cfg(windows)]
         {
+            // Prefer native `.exe` executables (PATH or standard install locations) ahead of
+            // `.cmd`/`.bat` wrappers so Rust's CVE-2024-24576 (BatBadBut) guard does not reject
+            // repository paths containing `&`, `%`, `^`, or spaces.
             if let Some(bin) = spec
                 .win_bins
                 .iter()
+                .filter(|b| !is_windows_batch_wrapper(b))
                 .find(|b| command_exists_in_dirs(&path_dirs, b))
             {
                 found_cmd = Some((*bin).to_string());
-            } else if let Some(ref lad) = local_app_data {
-                for rel in spec.win_local_paths {
-                    let candidate = lad.join(rel);
-                    if candidate.is_file() {
-                        found_cmd = Some(candidate.to_string_lossy().into_owned());
-                        break;
+            } else {
+                'local_search: for base in [local_app_data.as_ref(), program_files.as_ref()]
+                    .into_iter()
+                    .flatten()
+                {
+                    for rel in spec.win_local_paths {
+                        let candidate = base.join(rel);
+                        if candidate.is_file() {
+                            found_cmd = Some(candidate.to_string_lossy().into_owned());
+                            break 'local_search;
+                        }
                     }
+                }
+                if found_cmd.is_none()
+                    && let Some(bin) = spec
+                        .win_bins
+                        .iter()
+                        .filter(|b| is_windows_batch_wrapper(b))
+                        .find(|b| command_exists_in_dirs(&path_dirs, b))
+                {
+                    found_cmd = Some((*bin).to_string());
                 }
             }
         }
 
         #[cfg(not(windows))]
         {
-            let _ = &local_app_data;
+            let _ = (&local_app_data, &program_files);
             let _ = spec.win_bins;
             let _ = spec.win_local_paths;
             if let Some(bin) = spec
@@ -1070,6 +1102,76 @@ pub fn default_app_data_dir() -> PathBuf {
     std::env::temp_dir().join("gitrust")
 }
 
+fn program_file_name_lower(program: &OsStr) -> Option<String> {
+    Path::new(program)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .map(str::to_ascii_lowercase)
+}
+
+#[cfg(windows)]
+fn is_windows_console_terminal(program: &OsStr) -> bool {
+    matches!(
+        program_file_name_lower(program).as_deref(),
+        Some(
+            "cmd"
+                | "cmd.exe"
+                | "pwsh"
+                | "pwsh.exe"
+                | "powershell"
+                | "powershell.exe"
+                | "bash"
+                | "bash.exe"
+                | "sh"
+                | "sh.exe"
+                | "wsl"
+                | "wsl.exe"
+                | "nu"
+                | "nu.exe"
+                | "fish"
+                | "fish.exe"
+        )
+    )
+}
+
+fn is_console_editor_program(program: &OsStr) -> bool {
+    matches!(
+        program_file_name_lower(program).as_deref(),
+        Some(
+            "nvim"
+                | "nvim.exe"
+                | "vim"
+                | "vim.exe"
+                | "vi"
+                | "vi.exe"
+                | "nano"
+                | "nano.exe"
+                | "hx"
+                | "hx.exe"
+                | "helix"
+                | "helix.exe"
+                | "micro"
+                | "micro.exe"
+                | "kak"
+                | "kak.exe"
+                | "emacs"
+                | "emacs.exe"
+                | "joe"
+                | "joe.exe"
+                | "edit"
+                | "edit.exe"
+        )
+    )
+}
+
+#[cfg(windows)]
+fn is_windows_batch_wrapper(bin: &str) -> bool {
+    Path::new(bin)
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
 fn command_exists_in_dirs(dirs: &[PathBuf], binary: impl AsRef<OsStr>) -> bool {
     let bin = binary.as_ref();
     dirs.iter().any(|dir| dir.join(bin).is_file())
@@ -1253,5 +1355,46 @@ mod tests {
         assert!(contains_nested_git(&root.join("nested_dir")));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn classifies_console_editors_and_windows_console_terminals_by_file_name() {
+        assert!(is_console_editor_program(OsStr::new("nvim.exe")));
+        assert!(is_console_editor_program(OsStr::new(
+            r"C:\Program Files\Neovim\bin\nvim.exe"
+        )));
+        assert!(is_console_editor_program(OsStr::new("/usr/bin/vim")));
+        assert!(is_console_editor_program(OsStr::new("hx.exe")));
+        assert!(!is_console_editor_program(OsStr::new("nvim-qt.exe")));
+        assert!(!is_console_editor_program(OsStr::new("Code.exe")));
+        assert!(!is_console_editor_program(OsStr::new("zed.exe")));
+
+        #[cfg(windows)]
+        {
+            assert!(is_windows_console_terminal(OsStr::new("cmd.exe")));
+            assert!(is_windows_console_terminal(OsStr::new(
+                r"C:\Windows\System32\cmd.exe"
+            )));
+            assert!(is_windows_console_terminal(OsStr::new(
+                r"C:\Program Files\PowerShell\7\pwsh.exe"
+            )));
+            assert!(is_windows_console_terminal(OsStr::new("wsl.exe")));
+            assert!(!is_windows_console_terminal(OsStr::new("wt.exe")));
+            assert!(!is_windows_console_terminal(OsStr::new("git-bash.exe")));
+            assert!(is_windows_batch_wrapper("code.cmd"));
+            assert!(is_windows_batch_wrapper("idea.BAT"));
+            assert!(!is_windows_batch_wrapper("Code.exe"));
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "gitrust_console_editor_test_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&base).expect("mkdir");
+        let cmd = build_editor_command(&base, Some("nvim.exe"))
+            .expect("build editor cmd")
+            .expect("some cmd");
+        assert_eq!(cmd.get_program(), OsStr::new("nvim.exe"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

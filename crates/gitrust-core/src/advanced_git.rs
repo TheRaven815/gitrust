@@ -436,8 +436,14 @@ pub fn load_interactive_rebase_plan(
     if raw.is_empty() {
         return Err(CoreError::invalid_input("rebase base ref cannot be empty"));
     }
+    if raw != "--root" && raw.starts_with('-') {
+        return Err(CoreError::invalid_input(
+            "rebase base ref cannot start with '-'",
+        ));
+    }
     if raw == "--root" {
         let stdout = GitCommand::in_repo(repo_root)
+            .read_only()
             .args([
                 "log",
                 "--reverse",
@@ -464,19 +470,38 @@ pub fn load_interactive_rebase_plan(
     }
 
     if inclusive {
-        let parent_out = GitCommand::in_repo(repo_root)
-            .args(["rev-parse", "--verify", "--quiet", &format!("{raw}^")])
+        // First verify `<raw>` resolves to a real commit so typos/invalid refs never silently
+        // fall back to `--root` (rebasing the entire repository history).
+        let commit_out = GitCommand::in_repo(repo_root)
+            .read_only()
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{raw}^{{commit}}"),
+            ])
             .output()?;
-        if parent_out.success() {
-            let parent_oid = parent_out.stdout_lossy().trim().to_string();
-            let entries = load_interactive_rebase_entries(repo_root, &parent_oid)?;
+        if !commit_out.success() {
+            return Err(CoreError::invalid_input(format!(
+                "invalid rebase target commit `{raw}`"
+            )));
+        }
+        let commit_oid = commit_out.stdout_lossy().trim().to_string();
+        let parents_out = GitCommand::in_repo(repo_root)
+            .read_only()
+            .args(["rev-list", "--parents", "-n", "1", &commit_oid])
+            .run_stdout_string()?;
+        let mut parts = parents_out.split_whitespace();
+        let _self_oid = parts.next();
+        if let Some(first_parent) = parts.next() {
+            let entries = load_interactive_rebase_entries(repo_root, first_parent)?;
             return Ok(InteractiveRebasePlan {
-                base_ref: parent_oid,
+                base_ref: first_parent.to_string(),
                 is_root: false,
                 entries,
             });
         }
-        // Root commit — rebase from `--root`!
+        // Confirmed 0-parent root commit — rebase from `--root`!
         return load_interactive_rebase_plan(repo_root, "--root", false);
     }
 
@@ -495,11 +520,14 @@ pub fn load_interactive_rebase_entries(
     base_ref: &str,
 ) -> CoreResult<Vec<RebasePlanEntry>> {
     let base = base_ref.trim();
-    if base.is_empty() {
-        return Err(CoreError::invalid_input("rebase base ref cannot be empty"));
+    if base.is_empty() || base.starts_with('-') {
+        return Err(CoreError::invalid_input(
+            "rebase base ref cannot be empty or start with '-'",
+        ));
     }
     let range = format!("{base}..HEAD");
     let stdout = GitCommand::in_repo(repo_root)
+        .read_only()
         .args([
             "log",
             "--reverse",
@@ -575,8 +603,21 @@ pub fn execute_interactive_rebase(
             ));
         }
         match entry.action {
-            RebaseAction::Pick | RebaseAction::Reword => {
+            RebaseAction::Pick => {
                 has_prior_retained = true;
+            }
+            RebaseAction::Reword => {
+                has_prior_retained = true;
+                let has_message = entry
+                    .new_message
+                    .as_deref()
+                    .is_some_and(|m| !m.trim().is_empty());
+                if !has_message {
+                    return Err(CoreError::invalid_input(format!(
+                        "reword action for commit {} requires a non-empty commit message",
+                        entry.short_sha
+                    )));
+                }
             }
             RebaseAction::Squash | RebaseAction::Fixup => {
                 if !has_prior_retained {
@@ -675,7 +716,8 @@ pub fn execute_interactive_rebase(
 }
 
 /// Writes an OID-matching POSIX `GIT_EDITOR` script that inspects `<git_dir>/rebase-merge/done`
-/// from the bottom up and copies `by-oid/<oid>.txt` into Git's commit message file.
+/// in a single `awk` pass, scoping lookup strictly to the active `reword` or contiguous
+/// `squash`/`fixup` block so a prior `reword` message can never clobber a subsequent `squash`.
 fn write_rebase_oid_editor_script(msg_dir: &Path) -> CoreResult<()> {
     let script_path = msg_dir.join("editor.sh");
     let script = r#"#!/bin/sh
@@ -684,38 +726,43 @@ MSG_DIR="$(dirname "$0")"
 GIT_DIR="$(dirname "$MSG_DIR")"
 DONE_FILE="$GIT_DIR/rebase-merge/done"
 if [ -f "$DONE_FILE" ]; then
-  MATCH=""
-  LINE_NO=$(wc -l < "$DONE_FILE" | tr -d ' ')
-  while [ "$LINE_NO" -gt 0 ]; do
-    LINE=$(sed -n "${LINE_NO}p" "$DONE_FILE")
-    CMD=$(printf '%s\n' "$LINE" | awk '{print $1}')
-    OID=$(printf '%s\n' "$LINE" | awk '{print $2}')
-    case "$CMD" in
-      reword|r|squash|s)
-        if [ -n "$OID" ]; then
-          if [ -f "$MSG_DIR/by-oid/$OID.txt" ]; then
-            MATCH="$MSG_DIR/by-oid/$OID.txt"
+  OIDS=$(awk '
+    /^[ \t]*(#|$)/ { next }
+    { cmd[++n] = $1; oid[n] = $2 }
+    END {
+      if (n == 0) exit
+      last = cmd[n]
+      if (last == "reword" || last == "r") {
+        if (oid[n] != "") print oid[n]
+        exit
+      }
+      if (last == "squash" || last == "s" || last == "fixup" || last == "f") {
+        for (i = n; i >= 1; i--) {
+          c = cmd[i]
+          if (c == "squash" || c == "s") {
+            if (oid[i] != "") print oid[i]
+          } else if (c == "fixup" || c == "f" || c == "drop" || c == "d") {
+            continue
+          } else {
             break
-          fi
-          for cand in "$MSG_DIR/by-oid/${OID}"*.txt; do
-            if [ -f "$cand" ]; then
-              MATCH="$cand"
-              break
-            fi
-          done
-          [ -n "$MATCH" ] && break
-        fi
-        if [ "$CMD" = "reword" ] || [ "$CMD" = "r" ]; then
-          break
-        fi
-        ;;
-      fixup|f)
-        ;;
-      pick|p)
+          }
+        }
+      }
+    }
+  ' "$DONE_FILE")
+  MATCH=""
+  for OID in $OIDS; do
+    if [ -f "$MSG_DIR/by-oid/$OID.txt" ]; then
+      MATCH="$MSG_DIR/by-oid/$OID.txt"
+      break
+    fi
+    for cand in "$MSG_DIR/by-oid/${OID}"*.txt; do
+      if [ -f "$cand" ]; then
+        MATCH="$cand"
         break
-        ;;
-    esac
-    LINE_NO=$((LINE_NO - 1))
+      fi
+    done
+    [ -n "$MATCH" ] && break
   done
   if [ -n "$MATCH" ]; then
     cp "$MATCH" "$TARGET"
@@ -1161,10 +1208,8 @@ mod tests {
 
     #[test]
     fn interactive_rebase_rejects_malicious_sha_injection_and_path_traversal() {
-        let dir = std::env::temp_dir().join(format!(
-            "gitrust_rebase_sha_sec_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("gitrust_rebase_sha_sec_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
 
@@ -1210,6 +1255,121 @@ mod tests {
         ];
         let script = build_rebase_todo_script(&valid);
         assert_eq!(script.lines().count(), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_rebase_rejects_invalid_ref_empty_reword_and_preserves_reword_then_squash() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("gitrust_rebase_p30_{}_{}", std::process::id(), ts));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        GitCommand::in_repo(&dir)
+            .args(["init", "-b", "main"])
+            .run_checked()
+            .unwrap();
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.name", "Tester"])
+            .run_checked()
+            .unwrap();
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.email", "tester@example.com"])
+            .run_checked()
+            .unwrap();
+
+        let commit_file = |file: &str, content: &str, msg: &str| -> String {
+            std::fs::write(dir.join(file), content).unwrap();
+            GitCommand::in_repo(&dir)
+                .args(["add", file])
+                .run_checked()
+                .unwrap();
+            GitCommand::in_repo(&dir)
+                .args(["commit", "-m", msg])
+                .run_checked()
+                .unwrap();
+            GitCommand::in_repo(&dir)
+                .args(["rev-parse", "HEAD"])
+                .run_stdout_string()
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+
+        let _c1 = commit_file("a.txt", "1\n", "base commit");
+        let c2 = commit_file("b.txt", "2\n", "second original");
+        let _c3 = commit_file("c.txt", "3\n", "third original");
+        let _c4 = commit_file("d.txt", "4\n", "fourth original");
+
+        // 1. Typo / invalid ref with inclusive=true must fail instead of falling back to `--root`.
+        assert!(matches!(
+            load_interactive_rebase_plan(&dir, "no-such-ref-typo", true),
+            Err(CoreError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            load_interactive_rebase_plan(&dir, "--exec=echo", false),
+            Err(CoreError::InvalidInput { .. })
+        ));
+
+        // 2. Empty Reword message must be rejected up front.
+        let mut bad_plan = load_interactive_rebase_plan(&dir, &c2, true).expect("load plan");
+        assert!(!bad_plan.is_root);
+        assert_eq!(bad_plan.entries.len(), 3);
+        bad_plan.entries[0].action = RebaseAction::Reword;
+        bad_plan.entries[0].new_message = Some("   ".to_string());
+        assert!(matches!(
+            execute_interactive_rebase(&dir, &bad_plan.base_ref, &bad_plan.entries),
+            Err(CoreError::InvalidInput { .. })
+        ));
+
+        // 3. `reword A` followed by default-message `squash B` must preserve BOTH the reworded
+        //    message of A and B's message rather than clobbering B with A's message file.
+        let mut plan = load_interactive_rebase_plan(&dir, &c2, true).expect("load plan 2");
+        plan.entries[0].action = RebaseAction::Reword;
+        plan.entries[0].new_message = Some("reworded A".to_string());
+        plan.entries[1].action = RebaseAction::Squash;
+        plan.entries[1].new_message = None;
+        plan.entries[2].action = RebaseAction::Pick;
+
+        let res = execute_interactive_rebase(&dir, &plan.base_ref, &plan.entries)
+            .expect("reword + default squash");
+        assert!(matches!(res, AdvancedOpOutcome::Completed { .. }));
+
+        let squashed_msg = GitCommand::in_repo(&dir)
+            .args(["log", "-1", "--format=%B", "HEAD~1"])
+            .run_stdout_string()
+            .expect("squashed commit msg");
+        assert!(
+            squashed_msg.contains("reworded A") && squashed_msg.contains("third original"),
+            "expected combined message containing both reworded A and third original, got:\n{squashed_msg}"
+        );
+
+        // 4. `reword` followed by `squash` WITH an explicit message must apply the squash message.
+        let new_c2 = GitCommand::in_repo(&dir)
+            .args(["rev-parse", "HEAD~1"])
+            .run_stdout_string()
+            .unwrap()
+            .trim()
+            .to_string();
+        let mut plan2 = load_interactive_rebase_plan(&dir, &new_c2, true).expect("load plan 3");
+        assert_eq!(plan2.entries.len(), 2);
+        plan2.entries[0].action = RebaseAction::Reword;
+        plan2.entries[0].new_message = Some("reworded A2".to_string());
+        plan2.entries[1].action = RebaseAction::Squash;
+        plan2.entries[1].new_message = Some("custom squash message".to_string());
+
+        let res2 = execute_interactive_rebase(&dir, &plan2.base_ref, &plan2.entries)
+            .expect("reword + custom squash");
+        assert!(matches!(res2, AdvancedOpOutcome::Completed { .. }));
+        let final_msg = GitCommand::in_repo(&dir)
+            .args(["log", "-1", "--format=%B", "HEAD"])
+            .run_stdout_string()
+            .expect("final msg");
+        assert_eq!(final_msg.trim(), "custom squash message");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
