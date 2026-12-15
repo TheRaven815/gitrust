@@ -7,8 +7,8 @@
 use gitrust_core::{
     BatchFetchItemResult, CiStatusSummary, CommitPreview, CommitRequest, DiscoveredRepo,
     GitHubRepoCategory, HistoryScope, Locale, MergeMode, MergePreview, PullStrategy, PushPlan,
-    RebasePlanEntry, RebasePreview, ResetMode, ResetPreview, WorktreeId, WorktreeSyncPlan,
-    WorktreeSyncStrategy,
+    RebasePlanEntry, RebasePreview, ResetMode, ResetPreview, StagingMode, StatusEntry,
+    UnifiedSelection, WorktreeId, WorktreeSyncPlan, WorktreeSyncStrategy,
 };
 
 use crate::fuzzy::rank_fuzzy;
@@ -277,6 +277,10 @@ pub enum CommandId {
         commit_sha: String,
         path: String,
     },
+    ExecuteDropCommitFile {
+        commit_sha: String,
+        path: String,
+    },
     CherryPickCommitFile {
         commit_sha: String,
         path: String,
@@ -290,6 +294,15 @@ pub enum CommandId {
     GetFileFromRevision {
         commit_sha: String,
         path: String,
+    },
+    ExecuteGetFileFromRevision {
+        commit_sha: String,
+        path: String,
+    },
+    ExecuteDiscardHunk {
+        path: String,
+        hunk_index: usize,
+        expected_diff_fingerprint: u64,
     },
     CompareRevisionFileWithLocal {
         commit_sha: String,
@@ -620,6 +633,11 @@ pub enum ActiveOverlay {
     },
     ContextMenu(ContextMenuState),
     ConfirmDialog(ConfirmDialogSpec),
+    DiscardChangesDialog {
+        entries: Vec<StatusEntry>,
+        include_untracked: bool,
+        scope_is_selected: bool,
+    },
     RepoDialog {
         mode: RepoDialogMode,
         primary_input: ModalTextInput,
@@ -1327,6 +1345,37 @@ pub fn filter_picker_rows<'a>(query: &str, rows: &'a [PickerRow]) -> Vec<&'a Pic
         .collect()
 }
 
+/// Selects the exact working-tree entries targeted by the bulk Discard dialog.
+///
+/// - In [`StagingMode::Unified`], only files explicitly checked in `selection` are included
+///   (`scope_is_selected = true`), preventing accidental whole-repository wipes.
+/// - In [`StagingMode::Classic`], all unstaged or untracked working-tree entries are included
+///   (`scope_is_selected = false`), so the dialog can honestly describe the full unstaged scope.
+pub fn select_entries_for_discard(
+    staging_mode: StagingMode,
+    entries: &[StatusEntry],
+    selection: &UnifiedSelection,
+) -> (Vec<StatusEntry>, bool) {
+    match staging_mode {
+        StagingMode::Unified => (
+            entries
+                .iter()
+                .filter(|e| selection.is_selected(&e.path))
+                .cloned()
+                .collect(),
+            true,
+        ),
+        StagingMode::Classic => (
+            entries
+                .iter()
+                .filter(|e| e.has_unstaged() || e.is_untracked)
+                .cloned()
+                .collect(),
+            false,
+        ),
+    }
+}
+
 /// Builds a standardized destructive/remote confirmation dialog spec.
 pub fn build_confirm_dialog(locale: Locale, action: CommandId) -> ConfirmDialogSpec {
     match action {
@@ -1576,6 +1625,64 @@ mod tests {
         assert_ne!(en.title, tr.title);
         assert!(en.safety_note.is_some());
         assert!(tr.safety_note.is_some());
+    }
+
+    #[test]
+    fn select_entries_for_discard_scopes_unified_to_checked_and_classic_to_unstaged() {
+        use gitrust_core::FileStatusKind;
+
+        let entries = vec![
+            StatusEntry {
+                path: "tracked_selected.rs".to_string(),
+                orig_path: None,
+                index_status: None,
+                worktree_status: Some(FileStatusKind::Modified),
+                is_untracked: false,
+                is_conflicted: false,
+            },
+            StatusEntry {
+                path: "tracked_unselected.rs".to_string(),
+                orig_path: None,
+                index_status: None,
+                worktree_status: Some(FileStatusKind::Modified),
+                is_untracked: false,
+                is_conflicted: false,
+            },
+            StatusEntry {
+                path: "staged_only.rs".to_string(),
+                orig_path: None,
+                index_status: Some(FileStatusKind::Modified),
+                worktree_status: None,
+                is_untracked: false,
+                is_conflicted: false,
+            },
+            StatusEntry {
+                path: "untracked.tmp".to_string(),
+                orig_path: None,
+                index_status: None,
+                worktree_status: None,
+                is_untracked: true,
+                is_conflicted: false,
+            },
+        ];
+
+        let mut selection = UnifiedSelection::default();
+        selection.toggle_file("tracked_selected.rs");
+
+        let (unified_targets, is_selected_scope) =
+            select_entries_for_discard(StagingMode::Unified, &entries, &selection);
+        assert!(is_selected_scope);
+        assert_eq!(unified_targets.len(), 1);
+        assert_eq!(unified_targets[0].path, "tracked_selected.rs");
+
+        let (classic_targets, is_selected_scope) =
+            select_entries_for_discard(StagingMode::Classic, &entries, &selection);
+        assert!(!is_selected_scope);
+        let classic_paths: Vec<&str> = classic_targets.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(
+            classic_paths,
+            vec!["tracked_selected.rs", "tracked_unselected.rs", "untracked.tmp"]
+        );
     }
 
     #[test]

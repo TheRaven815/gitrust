@@ -40,7 +40,8 @@ use gpui::{
 use gitrust_core::{
     AutoFetchScheduler, BlameLine, BlockUndoStack, CancellationToken, CheckoutDirtyStrategy,
     CiStatusSummary, CommitDraftStore, CommitRecord, CompareSummary, ComputedDiff, CoreRuntime,
-    DetailedStashEntry, DiffOptions, FileGutterDiff, FocusRefreshGuard, GitHubRemoteId,
+    DetailedStashEntry, DetectedEditor, DetectedTerminal, DiffOptions, FileGutterDiff,
+    FocusRefreshGuard, GitHubRemoteId,
     GitHubRepoInfo, HighlightedDiff, HistoryScope, InProgressOpState, LfsStatus, Locale,
     LocalePreference, NestedRepoRecord, PrFilter, PreferencesStore, ProjectFileEntry,
     PullRequestDetail, PullRequestSummary, RecentCommitMessage, RegistryHandle, RemoteInfo,
@@ -54,7 +55,7 @@ use crate::a11y::{FocusOrderState, FocusZone};
 use crate::components::overlays::{
     ActiveOverlay, BranchDialogMode, CommandId, ConfirmSeverity, ContextMenuItem, ContextMenuState,
     NoticeLogFilter, PendingDirtyAction, PickerRow, QuickPickerKind, build_command_palette_items,
-    build_confirm_dialog, compute_context_menu_bounds, filter_picker_rows,
+    compute_context_menu_bounds, filter_picker_rows, select_entries_for_discard,
 };
 #[cfg(feature = "gui")]
 use crate::components::status_bar::{HoveredHintBar, NoticeLevel, StatusBarEvent};
@@ -161,6 +162,9 @@ pub struct CockpitWorkspace {
     pub(crate) diff_selection_right_side: bool,
     pub(crate) diff_scroll_x: f32,
     pub(crate) readonly_diff_list_state: VirtualListState,
+    pub(crate) readonly_diff_highlight_key: Option<(u64, bool, String)>,
+    pub(crate) readonly_diff_highlight: Option<Arc<HighlightedDiff>>,
+    pub(crate) readonly_diff_highlight_in_flight: Option<(u64, bool, String)>,
 
     // Persistent workspace inputs & virtualized diff list
     pub(crate) center_tab_scroll: gpui::ScrollHandle,
@@ -172,6 +176,9 @@ pub struct CockpitWorkspace {
     pub(crate) github_repo_search_input: Entity<TextField>,
     pub(crate) settings_editor_input: Entity<TextField>,
     pub(crate) settings_terminal_input: Entity<TextField>,
+    pub(crate) cached_detected_editors: Option<Vec<DetectedEditor>>,
+    pub(crate) cached_detected_terminals: Option<Vec<DetectedTerminal>>,
+    pub(crate) external_tools_scan_in_flight: bool,
 
     // GitHub Ecosystem, PRs & CI Actions state
     pub(crate) active_github_remote: Option<GitHubRemoteId>,
@@ -194,24 +201,30 @@ pub struct CockpitWorkspace {
     pub(crate) active_conflict_path: Option<String>,
     pub(crate) active_conflict: Option<ThreeWayConflict>,
     pub(crate) conflict_editor_input: Entity<TextField>,
+    pub(crate) conflict_files_list_state: VirtualListState,
     pub(crate) detailed_stashes: Vec<DetailedStashEntry>,
     pub(crate) stash_restore_index: bool,
     pub(crate) selected_shelf_files: BTreeSet<String>,
     pub(crate) selected_stash_preview: Option<StashLayerPreview>,
     pub(crate) selected_stash_layer: StashLayerKind,
     pub(crate) selected_stash_file: Option<String>,
+    pub(crate) stash_files_list_state: VirtualListState,
     pub(crate) shelves: Vec<ShelfEntry>,
     pub(crate) selected_shelf_id: Option<String>,
-    pub(crate) active_stash_diff: Option<ComputedDiff>,
+    pub(crate) shelf_files_list_state: VirtualListState,
+    pub(crate) active_stash_diff: Option<Arc<ComputedDiff>>,
     pub(crate) file_history_path: Option<String>,
     pub(crate) file_history_commits: Vec<CommitRecord>,
+    pub(crate) file_history_list_state: VirtualListState,
     pub(crate) file_blame_lines: Vec<BlameLine>,
+    pub(crate) blame_list_state: VirtualListState,
     pub(crate) file_history_show_blame: bool,
     pub(crate) compare_left_input: Entity<TextField>,
     pub(crate) compare_right_input: Entity<TextField>,
     pub(crate) compare_summary: Option<CompareSummary>,
     pub(crate) compare_selected_file: Option<String>,
-    pub(crate) compare_file_diff: Option<ComputedDiff>,
+    pub(crate) compare_files_list_state: VirtualListState,
+    pub(crate) compare_file_diff: Option<Arc<ComputedDiff>>,
     pub(crate) project_files: Vec<ProjectFileEntry>,
     pub(crate) project_dirs: std::collections::HashMap<String, Vec<ProjectFileEntry>>,
     pub(crate) project_expanded: std::collections::HashSet<String>,
@@ -465,25 +478,29 @@ impl CockpitWorkspace {
             }
         }));
         subscriptions.push(
-            cx.subscribe(&editor_buffer_input, |this, _, event, cx| match event {
-                TextFieldEvent::Changed(new_text) => {
-                    let dirty = this.editor.edit_mode
-                        && this.editor.file_path.is_some()
-                        && new_text != &this.editor.file_content;
-                    this.editor.dirty = dirty;
-                    this.schedule_editor_preview(cx);
-                    this.refresh_editor_matches(cx);
-                    cx.notify();
-                }
-                TextFieldEvent::GutterMarkerClicked(line) => {
-                    this.preview_editor_hunk_for_line(*line, cx);
-                }
-                TextFieldEvent::Submitted(_) => {}
-            }),
+            cx.subscribe(
+                &editor_buffer_input,
+                |this, field, event, cx| match event {
+                    TextFieldEvent::Changed(_) => {
+                        let dirty = this.editor.edit_mode
+                            && this.editor.file_path.is_some()
+                            && field.read(cx).text() != this.editor.file_content.as_str();
+                        this.editor.dirty = dirty;
+                        this.schedule_editor_preview(cx);
+                        this.refresh_editor_matches(cx);
+                        cx.notify();
+                    }
+                    TextFieldEvent::GutterMarkerClicked(line) => {
+                        this.preview_editor_hunk_for_line(*line, cx);
+                    }
+                    TextFieldEvent::Submitted(_) => {}
+                },
+            ),
         );
-        subscriptions.push(cx.subscribe(&project_search_input, |this, _, event, cx| {
-            if let TextFieldEvent::Changed(query) = event {
-                this.search_project_tree(query, cx);
+        subscriptions.push(cx.subscribe(&project_search_input, |this, field, event, cx| {
+            if matches!(event, TextFieldEvent::Changed(_)) {
+                let query = field.read(cx).text().to_string();
+                this.search_project_tree(&query, cx);
             }
         }));
         subscriptions.push(cx.subscribe(&repo_filter_input, |_, _, _, cx| cx.notify()));
@@ -544,15 +561,16 @@ impl CockpitWorkspace {
         subscriptions.push(cx.subscribe_in(
             &quick_picker_input,
             window,
-            |this, _, event, window, cx| match event {
-                TextFieldEvent::Changed(q) => {
+            |this, field, event, window, cx| match event {
+                TextFieldEvent::Changed(_) => {
+                    let next_q = field.read(cx).text().to_string();
                     if let Some(ActiveOverlay::QuickPicker {
                         query,
                         selected_row,
                         ..
                     }) = &mut this.overlay
                     {
-                        query.clone_from(q);
+                        *query = next_q;
                         *selected_row = 0;
                         cx.notify();
                     }
@@ -650,6 +668,8 @@ impl CockpitWorkspace {
                 repo_filter_input,
                 repo_filter_mode: repository_board::RepoFilterMode::All,
                 repo_list_state: VirtualListState::default(),
+                branches_docked_list_state: VirtualListState::default(),
+                branches_detached_list_state: VirtualListState::default(),
             },
             changes: ChangesUi {
                 working_files: Vec::new(),
@@ -668,6 +688,7 @@ impl CockpitWorkspace {
                 show_co_author_input: false,
                 show_recent_messages_menu: false,
                 confirm_before_commit: prefs.confirm_before_commit,
+                files_list_state: VirtualListState::default(),
             },
             history: HistoryUi {
                 scope: HistoryScope::Head,
@@ -686,6 +707,8 @@ impl CockpitWorkspace {
                 log_list_state: VirtualListState::new(None),
                 log_scrollbar_hovered: false,
                 log_scrollbar_grab_offset: 0.0,
+                inspector_files_list_state: VirtualListState::default(),
+                inspector_multi_files_list_state: VirtualListState::default(),
                 search_input: history_search_input,
             },
             editor: EditorUi {
@@ -748,6 +771,9 @@ impl CockpitWorkspace {
             diff_selection_right_side: true,
             diff_scroll_x: 0.0,
             readonly_diff_list_state: VirtualListState::new(Some(0)),
+            readonly_diff_highlight_key: None,
+            readonly_diff_highlight: None,
+            readonly_diff_highlight_in_flight: None,
             center_tab_scroll: gpui::ScrollHandle::new(),
             diff_list_state: VirtualListState::new(Some(0)),
             quick_picker_input,
@@ -757,6 +783,9 @@ impl CockpitWorkspace {
             github_repo_search_input,
             settings_editor_input,
             settings_terminal_input,
+            cached_detected_editors: None,
+            cached_detected_terminals: None,
+            external_tools_scan_in_flight: false,
             active_github_remote: None,
             active_github_repo_info: None,
             cloneable_github_repos: Vec::new(),
@@ -775,23 +804,29 @@ impl CockpitWorkspace {
             active_conflict_path: None,
             active_conflict: None,
             conflict_editor_input,
+            conflict_files_list_state: VirtualListState::default(),
             detailed_stashes: Vec::new(),
             stash_restore_index: false,
             selected_shelf_files: BTreeSet::new(),
             selected_stash_preview: None,
             selected_stash_layer: StashLayerKind::Unstaged,
             selected_stash_file: None,
+            stash_files_list_state: VirtualListState::default(),
             shelves: Vec::new(),
             selected_shelf_id: None,
+            shelf_files_list_state: VirtualListState::default(),
             active_stash_diff: None,
             file_history_path: None,
             file_history_commits: Vec::new(),
+            file_history_list_state: VirtualListState::default(),
             file_blame_lines: Vec::new(),
+            blame_list_state: VirtualListState::default(),
             file_history_show_blame: false,
             compare_left_input,
             compare_right_input,
             compare_summary: None,
             compare_selected_file: None,
+            compare_files_list_state: VirtualListState::default(),
             compare_file_diff: None,
             project_files: Vec::new(),
             project_dirs: std::collections::HashMap::new(),
@@ -1571,8 +1606,33 @@ impl CockpitWorkspace {
                 return;
             }
             CommandId::DiscardChangesConfirm => {
-                let spec = build_confirm_dialog(active_locale(), CommandId::DiscardChangesConfirm);
-                self.overlay = Some(ActiveOverlay::ConfirmDialog(spec));
+                let (entries, scope_is_selected) = select_entries_for_discard(
+                    self.changes.staging_mode,
+                    &self.changes.status_entries,
+                    &self.changes.unified_selection,
+                );
+                if entries.is_empty() {
+                    let msg = if active_locale() == Locale::Tr {
+                        if scope_is_selected {
+                            "Geri alınacak seçili dosya yok."
+                        } else {
+                            "Geri alınacak çalışma ağacı değişikliği yok."
+                        }
+                    } else if scope_is_selected {
+                        "No selected files to discard."
+                    } else {
+                        "No working tree changes to discard."
+                    };
+                    self.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(NoticeLevel::Warning, msg, cx);
+                    });
+                    return;
+                }
+                self.overlay = Some(ActiveOverlay::DiscardChangesDialog {
+                    entries,
+                    include_untracked: false,
+                    scope_is_selected,
+                });
             }
             CommandId::CommitStaged => {
                 self.execute_real_commit(false, Some(window), cx);
@@ -2398,7 +2458,6 @@ impl CockpitWorkspace {
                     ConfirmSeverity::Warning => palette.warning.gpui(),
                     ConfirmSeverity::Danger => palette.danger.gpui(),
                 };
-                let confirm_title = spec.title.clone();
                 Some(
                     div()
                         .id("confirm-dialog-backdrop")
@@ -2509,24 +2568,329 @@ impl CockpitWorkspace {
                                                     let on_confirm = spec.on_confirm.clone();
                                                     cx.listener(move |this, _, window, cx| {
                                                         this.overlay = None;
-                                                        if on_confirm
-                                                            == CommandId::DiscardChangesConfirm
-                                                        {
+                                                        this.execute_command(
+                                                            on_confirm.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        cx.notify();
+                                                    })
+                                                })
+                                                .child(spec.confirm_label),
+                                        ),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            ActiveOverlay::DiscardChangesDialog {
+                entries,
+                include_untracked,
+                scope_is_selected,
+            } => {
+                let is_tr = active_locale() == Locale::Tr;
+                let tracked_count = entries.iter().filter(|e| !e.is_untracked).count();
+                let untracked_count = entries.iter().filter(|e| e.is_untracked).count();
+                let effective_count =
+                    tracked_count + if include_untracked { untracked_count } else { 0 };
+                let can_confirm = effective_count > 0;
+                let accent = palette.danger.gpui();
+
+                let title = if is_tr {
+                    if scope_is_selected {
+                        format!("Seçili Değişiklikleri Geri Al ({effective_count} dosya)")
+                    } else {
+                        format!("Tüm Çalışma Ağacı Değişikliklerini Geri Al ({effective_count} dosya)")
+                    }
+                } else if scope_is_selected {
+                    format!("Discard Selected Changes ({effective_count} file(s))")
+                } else {
+                    format!("Discard All Unstaged Changes ({effective_count} file(s))")
+                };
+
+                let message = if is_tr {
+                    if scope_is_selected {
+                        format!(
+                            "Yalnızca seçili dosyalar işlenecektir ({tracked_count} takipli, {untracked_count} takip edilmeyen). Takipli dosyalardaki kaydedilmemiş değişiklikler kalıcı olarak silinir."
+                        )
+                    } else {
+                        format!(
+                            "Stage edilmemiş tüm çalışma ağacı değişiklikleri geri alınacaktır ({tracked_count} takipli, {untracked_count} takip edilmeyen). Bu işlem geri alınamaz."
+                        )
+                    }
+                } else if scope_is_selected {
+                    format!(
+                        "Only the selected files will be affected ({tracked_count} tracked, {untracked_count} untracked). Uncommitted edits in tracked files will be permanently discarded."
+                    )
+                } else {
+                    format!(
+                        "All unstaged working tree changes will be discarded ({tracked_count} tracked, {untracked_count} untracked). This cannot be undone."
+                    )
+                };
+
+                let preview_lines: Vec<(String, bool)> = entries
+                    .iter()
+                    .take(6)
+                    .map(|e| (e.path.clone(), e.is_untracked))
+                    .collect();
+                let overflow_count = entries.len().saturating_sub(preview_lines.len());
+                let entries_for_confirm = entries;
+
+                Some(
+                    div()
+                        .id("discard-dialog-backdrop")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .bg(gpui::rgba(0x00_00_00_78))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.overlay = None;
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .id("discard-dialog-card")
+                                .w(px(440.0))
+                                .p(px(12.0))
+                                .rounded(px(8.0))
+                                .bg(palette.popup.gpui())
+                                .border_1()
+                                .border_color(accent)
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(accent)
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.text.gpui())
+                                        .child(message),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.chrome.gpui())
+                                        .border_1()
+                                        .border_color(palette.border.gpui())
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .children(preview_lines.into_iter().map(|(p, untracked)| {
+                                            let label = if untracked {
+                                                if include_untracked {
+                                                    format!("{p}  [untracked — delete]")
+                                                } else {
+                                                    format!("{p}  [untracked — kept]")
+                                                }
+                                            } else {
+                                                p
+                                            };
+                                            div()
+                                                .font_family(crate::theme::active_code_font())
+                                                .text_xs()
+                                                .text_color(if untracked && !include_untracked {
+                                                    palette.subtle.gpui()
+                                                } else if untracked {
+                                                    palette.danger.gpui()
+                                                } else {
+                                                    palette.muted.gpui()
+                                                })
+                                                .truncate()
+                                                .child(label)
+                                        }))
+                                        .when(overflow_count > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.subtle.gpui())
+                                                    .child(if is_tr {
+                                                        format!("+{overflow_count} dosya daha...")
+                                                    } else {
+                                                        format!("+{overflow_count} more file(s)...")
+                                                    }),
+                                            )
+                                        }),
+                                )
+                                .when(untracked_count > 0, |el| {
+                                    el.child(
+                                        div()
+                                            .id("discard-include-untracked-toggle")
+                                            .px(px(8.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(if include_untracked {
+                                                palette.select_soft.gpui()
+                                            } else {
+                                                palette.card.gpui()
+                                            })
+                                            .border_1()
+                                            .border_color(if include_untracked {
+                                                palette.danger.gpui()
+                                            } else {
+                                                palette.border.gpui()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    if let Some(
+                                                        ActiveOverlay::DiscardChangesDialog {
+                                                            include_untracked: flag,
+                                                            ..
+                                                        },
+                                                    ) = &mut this.overlay
+                                                    {
+                                                        *flag = !*flag;
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(if include_untracked {
+                                                        palette.danger.gpui()
+                                                    } else {
+                                                        palette.muted.gpui()
+                                                    })
+                                                    .child(if include_untracked { "[x]" } else { "[ ]" }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(if include_untracked {
+                                                        palette.danger.gpui()
+                                                    } else {
+                                                        palette.text.gpui()
+                                                    })
+                                                    .child(if is_tr {
+                                                        format!(
+                                                            "Takip edilmeyen (untracked) {untracked_count} dosyayı da diskten kalıcı olarak sil"
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "Also permanently delete {untracked_count} untracked file(s) from disk"
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.subtle.gpui())
+                                        .child(if is_tr {
+                                            "İpucu: Geri dönebilmek için öncesinde Stash alabilirsiniz."
+                                        } else {
+                                            "Tip: Create a Stash first if you may need these edits later."
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .pt(px(4.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("discard-cancel-btn")
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.card.gpui())
+                                                .border_1()
+                                                .border_color(palette.border.gpui())
+                                                .text_xs()
+                                                .text_color(palette.text.gpui())
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.overlay = None;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(strings.confirm_cancel),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("discard-proceed-btn")
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .bg(if can_confirm {
+                                                    accent
+                                                } else {
+                                                    palette.card.gpui()
+                                                })
+                                                .border_1()
+                                                .border_color(if can_confirm {
+                                                    accent
+                                                } else {
+                                                    palette.border.gpui()
+                                                })
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(if can_confirm {
+                                                    palette.primary_text.gpui()
+                                                } else {
+                                                    palette.subtle.gpui()
+                                                })
+                                                .when(can_confirm, |el| {
+                                                    el.cursor_pointer().on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.overlay = None;
                                                             if let Some(repo) =
                                                                 this.active_real_repo_path()
                                                             {
-                                                                let entries = this
-                                                                    .changes
-                                                                    .status_entries
-                                                                    .clone();
-                                                                let msg = format!(
-                                                                    "Confirmed: {confirm_title}"
-                                                                );
+                                                                let to_discard: Vec<_> =
+                                                                    entries_for_confirm
+                                                                        .iter()
+                                                                        .filter(|e| {
+                                                                            !e.is_untracked
+                                                                                || include_untracked
+                                                                        })
+                                                                        .cloned()
+                                                                        .collect();
+                                                                let count = to_discard.len();
+                                                                let msg = if is_tr {
+                                                                    format!(
+                                                                        "{count} dosyadaki değişiklikler geri alındı"
+                                                                    )
+                                                                } else {
+                                                                    format!(
+                                                                        "Discarded changes in {count} file(s)"
+                                                                    )
+                                                                };
                                                                 this.spawn_repo_write(
                                                                     "Discarding changes...",
                                                                     move || {
                                                                         gitrust_core::discard_paths(
-                                                                            &repo, &entries, true,
+                                                                            &repo,
+                                                                            &to_discard,
+                                                                            include_untracked,
                                                                         )
                                                                     },
                                                                     move |ws, res, cx| {
@@ -2540,17 +2904,15 @@ impl CockpitWorkspace {
                                                                     cx,
                                                                 );
                                                             }
-                                                        } else {
-                                                            this.execute_command(
-                                                                on_confirm.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }
-                                                        cx.notify();
-                                                    })
+                                                            cx.notify();
+                                                        }),
+                                                    )
                                                 })
-                                                .child(spec.confirm_label),
+                                                .child(if is_tr {
+                                                    format!("Değişiklikleri Sil ({effective_count})")
+                                                } else {
+                                                    format!("Discard ({effective_count})")
+                                                }),
                                         ),
                                 ),
                         )

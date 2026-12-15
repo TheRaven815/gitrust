@@ -225,7 +225,9 @@ fn extract_percent(line: &str) -> Option<u8> {
     let pct_idx = line.find('%')?;
     let prefix = line[..pct_idx].trim_end();
     let digits_start = prefix
-        .rfind(|c: char| !c.is_ascii_digit())
+        .as_bytes()
+        .iter()
+        .rposition(|b| !b.is_ascii_digit())
         .map_or(0, |idx| idx + 1);
     let num_str = &prefix[digits_start..];
     if num_str.is_empty() {
@@ -982,5 +984,22 @@ mod tests {
             capped.stdout_fingerprint,
             crate::staging::fingerprint_bytes(&full.stdout)
         );
+    }
+
+    #[test]
+    fn extract_percent_and_progress_parser_handle_non_ascii_without_utf8_panic() {
+        assert_eq!(extract_percent("dosyaş%20"), None);
+        assert_eq!(extract_percent("işlemü%"), None);
+        assert_eq!(extract_percent("aü50%"), Some(50));
+        assert_eq!(extract_percent("Türkçe çıktı: 87% (7/8)"), Some(87));
+        assert_eq!(extract_percent("🚀100%"), Some(100));
+        assert_eq!(extract_percent("Receiving objects: 120%"), Some(100));
+
+        assert!(parse_git_progress_line("dosyaş%20").is_none());
+        let parsed = parse_git_progress_line("remote: Türkçe hook: 42%").expect("progress");
+        assert_eq!(parsed.percent, Some(42));
+
+        let cleaned = clean_progress_stderr("remote: Counting objects: 100%\nfatal: dosyaş%20 bulunamadı\n".as_bytes());
+        assert_eq!(cleaned, "fatal: dosyaş%20 bulunamadı");
     }
 }

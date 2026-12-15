@@ -1857,6 +1857,7 @@ dependencies = [
 name = "gitrust-core"
 version = "0.4.1"
 dependencies = [
+ "flate2",
  "keyring",
  "notify",
  "percent-encoding",

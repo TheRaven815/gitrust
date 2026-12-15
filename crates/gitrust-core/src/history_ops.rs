@@ -101,6 +101,12 @@ fn is_valid_oid(s: &str) -> bool {
 }
 
 fn resolve_full_oid(worktree_root: &Path, git_dir: &Path, rev: &str) -> CoreResult<String> {
+    let trimmed = rev.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err(CoreError::invalid_input(format!(
+            "Invalid Git revision: `{rev}`"
+        )));
+    }
     let out = GitCommand::in_repo(worktree_root)
         .anchored_git_dir(git_dir)
         .read_only()
@@ -108,10 +114,16 @@ fn resolve_full_oid(worktree_root: &Path, git_dir: &Path, rev: &str) -> CoreResu
             "rev-parse",
             "--verify",
             "--quiet",
-            &format!("{rev}^{{commit}}"),
+            &format!("{trimmed}^{{commit}}"),
         ])
         .run_checked()?;
-    Ok(out.stdout_lossy().trim().to_string())
+    let oid = out.stdout_lossy().trim().to_string();
+    if !is_valid_oid(&oid) {
+        return Err(CoreError::invalid_input(format!(
+            "Could not resolve commit revision `{rev}`"
+        )));
+    }
+    Ok(oid)
 }
 
 fn commit_parents(worktree_root: &Path, git_dir: &Path, oid: &str) -> CoreResult<Vec<String>> {
@@ -755,19 +767,20 @@ pub fn checkout_file_from_revision(repo_root: &Path, rev: &str, path: &str) -> C
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     ensure_ordinary_commit(&dirs.worktree_root)?;
 
+    let commit_oid = resolve_full_oid(&dirs.worktree_root, &dirs.git_dir, rev)?;
+    let short: String = commit_oid.chars().take(7).collect();
     let abs = resolve_nofollow_leaf(&dirs.worktree_root, path)?;
-    if revision_has_file(&dirs.worktree_root, &dirs.git_dir, rev, path)? {
+    if revision_has_file(&dirs.worktree_root, &dirs.git_dir, &commit_oid, path)? {
         GitCommand::in_repo(&dirs.worktree_root)
             .anchored_git_dir(&dirs.git_dir)
             .args([
                 "restore",
-                &format!("--source={rev}"),
+                &format!("--source={commit_oid}"),
                 "--worktree",
                 "--",
                 path,
             ])
             .run_checked()?;
-        let short = rev.get(..7).unwrap_or(rev);
         Ok(format!("Restored `{path}` from {short}"))
     } else {
         if abs.exists() {
@@ -779,7 +792,6 @@ pub fn checkout_file_from_revision(repo_root: &Path, rev: &str, path: &str) -> C
             std::fs::remove_file(&abs)
                 .map_err(|e| CoreError::io(format!("removing `{path}`"), e))?;
         }
-        let short = rev.get(..7).unwrap_or(rev);
         Ok(format!("Removed `{path}` (did not exist in {short})"))
     }
 }
@@ -1027,6 +1039,46 @@ mod tests {
             fs::read_to_string(root.join("b.txt")).unwrap(),
             "b1\nb2\nb3\n"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn checkout_file_from_revision_rejects_invalid_rev_without_deleting_local_file() {
+        let root = std::env::temp_dir().join(format!(
+            "gitrust_history_ops_invalid_rev_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-b", "main"]);
+        git(&root, &["config", "user.email", "test@gitrust.dev"]);
+        git(&root, &["config", "user.name", "GitRust Test"]);
+
+        fs::write(root.join("keep.txt"), "initial\n").unwrap();
+        git(&root, &["add", "keep.txt"]);
+        git(&root, &["commit", "-m", "initial"]);
+        let first_oid = git(&root, &["rev-parse", "HEAD"]);
+
+        fs::write(root.join("later.txt"), "precious local content\n").unwrap();
+        git(&root, &["add", "later.txt"]);
+        git(&root, &["commit", "-m", "add later"]);
+
+        // Invalid, misspelled, empty, or flag-like revisions must fail AND preserve local files.
+        for bad_rev in ["", "   ", "not-a-real-rev", "deadbeef00000000", "--staged", "-n"] {
+            let err = checkout_file_from_revision(&root, bad_rev, "later.txt");
+            assert!(err.is_err(), "expected error for invalid rev `{bad_rev}`");
+            assert_eq!(
+                fs::read_to_string(root.join("later.txt")).unwrap(),
+                "precious local content\n",
+                "local file must NOT be deleted when rev `{bad_rev}` is invalid"
+            );
+        }
+
+        // Valid commit where `later.txt` genuinely did not exist removes it as documented.
+        checkout_file_from_revision(&root, &first_oid, "later.txt")
+            .expect("valid commit without file should succeed");
+        assert!(!root.join("later.txt").exists());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -185,28 +185,141 @@ impl TokenVault for MemoryTokenVault {
     }
 }
 
-/// Normalizes a user-provided GitHub host (`"github.com"`, `"https://git.corp.io/"`, or
-/// `"http://127.0.0.1:8080"` for tests).
+/// Validates a normalized bare DNS hostname with an optional `:port` suffix.
+///
+/// Rejects leading/trailing `-` or `.`, whitespace, control characters, path/query/userinfo
+/// delimiters (`@`, `/`, `?`, `#`, `\`), empty labels, and invalid ports.
+fn is_valid_github_hostname(candidate: &str) -> bool {
+    if candidate.is_empty() || candidate.len() > 253 {
+        return false;
+    }
+    let (host, port_opt) = match candidate.split_once(':') {
+        Some((h, p)) => {
+            // Reject multiple colons (e.g. IPv6 or extra separators).
+            if p.contains(':') || p.is_empty() || p.len() > 5 || !p.bytes().all(|b| b.is_ascii_digit())
+            {
+                return false;
+            }
+            let Ok(port) = p.parse::<u16>() else {
+                return false;
+            };
+            if port == 0 {
+                return false;
+            }
+            (h, Some(port))
+        }
+        None => (candidate, None),
+    };
+    let _ = port_opt;
+
+    if host.is_empty()
+        || !host.contains('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || host.starts_with('.')
+        || host.ends_with('.')
+    {
+        return false;
+    }
+
+    host.split('.').all(|label| {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        let bytes = label.as_bytes();
+        bytes[0].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+    })
+}
+
+/// Strictly parses a loopback `http://127.0.0.1:<port>` or `http://localhost:<port>` test server
+/// origin (available only in unit tests so cleartext HTTP can never bypass HTTPS in production).
+#[cfg(test)]
+fn parse_strict_loopback_http(raw: &str) -> Option<String> {
+    let rest = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("HTTP://"))?;
+    let trimmed = rest.trim_end_matches('/');
+    // Reject userinfo (`@`), path segments (`/`), query (`?`), fragment (`#`), backslash, or space.
+    if trimmed.contains(['@', '/', '?', '#', '\\']) || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (host, port_str) = trimmed.split_once(':')?;
+    if port_str.is_empty()
+        || port_str.len() > 5
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    if host.eq_ignore_ascii_case("127.0.0.1") {
+        Some(format!("http://127.0.0.1:{port}"))
+    } else if host.eq_ignore_ascii_case("localhost") {
+        Some(format!("http://localhost:{port}"))
+    } else {
+        None
+    }
+}
+
+fn strip_ascii_prefix_ignore_case<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    if input.len() >= prefix.len()
+        && input.is_char_boundary(prefix.len())
+        && input[..prefix.len()].eq_ignore_ascii_case(prefix)
+    {
+        Some(&input[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+/// Normalizes a user-provided GitHub host (`"github.com"` or `"https://git.corp.io/"`).
+///
+/// Enforces HTTPS in production builds and strictly validates hostname characters so cleartext
+/// HTTP downgrades, userinfo host-spoofing (`http://localhost:80@evil.com`), and CLI flag
+/// injection (leading `-`) are rejected.
 pub fn normalize_github_host(raw: &str) -> CoreResult<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(DEFAULT_GITHUB_HOST.to_string());
     }
-    // Preserve explicit local test server URLs (`http://127.0.0.1:...` / `http://localhost:...`).
-    if trimmed.starts_with("http://127.0.0.1:") || trimmed.starts_with("http://localhost:") {
-        return Ok(trimmed.trim_end_matches('/').to_string());
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(CoreError::invalid_input(format!(
+            "invalid GitHub host `{raw}`"
+        )));
     }
-    let without_scheme = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .unwrap_or(trimmed);
-    let host_only = without_scheme
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    if host_only.is_empty() || host_only.contains(char::is_whitespace) {
+
+    if strip_ascii_prefix_ignore_case(trimmed, "http://").is_some() {
+        #[cfg(test)]
+        if let Some(loopback) = parse_strict_loopback_http(trimmed) {
+            return Ok(loopback);
+        }
+        return Err(CoreError::invalid_input(format!(
+            "cleartext HTTP is not allowed for GitHub host `{raw}`; use HTTPS"
+        )));
+    }
+
+    let without_scheme = strip_ascii_prefix_ignore_case(trimmed, "https://").unwrap_or(trimmed);
+    if without_scheme.contains("://") {
+        return Err(CoreError::invalid_input(format!(
+            "unsupported scheme in GitHub host `{raw}`"
+        )));
+    }
+
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    if authority.contains(['@', '?', '#', '\\']) {
+        return Err(CoreError::invalid_input(format!(
+            "invalid GitHub host `{raw}`"
+        )));
+    }
+
+    let host_only = authority.to_ascii_lowercase();
+    if !is_valid_github_hostname(&host_only) {
         return Err(CoreError::invalid_input(format!(
             "invalid GitHub host `{raw}`"
         )));
@@ -217,26 +330,50 @@ pub fn normalize_github_host(raw: &str) -> CoreResult<String> {
 /// Computes the REST API base URL for `github.com` or a GitHub Enterprise Server host.
 pub fn github_api_base(host: &str) -> String {
     let trimmed = host.trim().trim_end_matches('/');
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return trimmed.to_string();
+    #[cfg(test)]
+    if let Some(loopback) = parse_strict_loopback_http(trimmed) {
+        return loopback;
     }
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(DEFAULT_GITHUB_HOST) {
+    if trimmed.is_empty() {
+        return "https://api.github.com".to_string();
+    }
+    let normalized = normalize_github_host(trimmed).unwrap_or_else(|_| {
+        strip_ascii_prefix_ignore_case(trimmed, "https://")
+            .unwrap_or(trimmed)
+            .split('/')
+            .next()
+            .unwrap_or(DEFAULT_GITHUB_HOST)
+            .to_ascii_lowercase()
+    });
+    if normalized.is_empty() || normalized.eq_ignore_ascii_case(DEFAULT_GITHUB_HOST) {
         "https://api.github.com".to_string()
     } else {
-        format!("https://{trimmed}/api/v3")
+        format!("https://{normalized}/api/v3")
     }
 }
 
 /// Computes the web origin (`https://github.com` or `https://<ghes-host>`) for browser & OAuth URLs.
 pub fn github_web_base(host: &str) -> String {
     let trimmed = host.trim().trim_end_matches('/');
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return trimmed.to_string();
+    #[cfg(test)]
+    if let Some(loopback) = parse_strict_loopback_http(trimmed) {
+        return loopback;
     }
     if trimmed.is_empty() {
+        return format!("https://{DEFAULT_GITHUB_HOST}");
+    }
+    let normalized = normalize_github_host(trimmed).unwrap_or_else(|_| {
+        strip_ascii_prefix_ignore_case(trimmed, "https://")
+            .unwrap_or(trimmed)
+            .split('/')
+            .next()
+            .unwrap_or(DEFAULT_GITHUB_HOST)
+            .to_ascii_lowercase()
+    });
+    if normalized.is_empty() {
         format!("https://{DEFAULT_GITHUB_HOST}")
     } else {
-        format!("https://{trimmed}")
+        format!("https://{normalized}")
     }
 }
 
@@ -555,6 +692,9 @@ pub fn parse_git_credential_password(stdout: &str) -> Option<String> {
 }
 
 fn try_gh_cli_token(norm_host: &str) -> Option<String> {
+    if !is_valid_github_hostname(norm_host) {
+        return None;
+    }
     let mut cmd = Command::new("gh");
     cmd.args(["auth", "token", "--hostname", norm_host])
         .stdin(Stdio::null())
@@ -727,18 +867,25 @@ pub fn remove_github_account(
     Ok(())
 }
 
-/// Selects the best account matching `host` (default for that host -> any for that host -> global
-/// default -> first account).
+/// Selects the best account strictly matching `host` (default for that host -> any account for
+/// that exact host). Never falls back to another host's account so tokens cannot leak cross-host.
 pub fn select_account_for_host<'a>(
     accounts: &'a [GitHubAccount],
     host: &str,
 ) -> Option<&'a GitHubAccount> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let target = normalize_github_host(trimmed).ok()?;
     accounts
         .iter()
-        .find(|a| a.host.eq_ignore_ascii_case(host) && a.is_default)
-        .or_else(|| accounts.iter().find(|a| a.host.eq_ignore_ascii_case(host)))
-        .or_else(|| accounts.iter().find(|a| a.is_default))
-        .or_else(|| accounts.first())
+        .find(|a| a.host.eq_ignore_ascii_case(&target) && a.is_default)
+        .or_else(|| {
+            accounts
+                .iter()
+                .find(|a| a.host.eq_ignore_ascii_case(&target))
+        })
 }
 
 /// Parsed `~/.ssh/config` host-alias -> real `HostName` mapping.
@@ -934,7 +1081,7 @@ pub fn parse_github_remote_url(
     .trim()
     .to_ascii_lowercase();
 
-    if resolved_host.is_empty() || !resolved_host.contains('.') {
+    if !is_valid_github_hostname(&resolved_host) || is_known_non_github_host(&resolved_host) {
         return None;
     }
 
@@ -959,6 +1106,26 @@ pub fn parse_github_remote_url(
         repo: repo.to_string(),
         raw_url: trimmed.to_string(),
     })
+}
+
+fn is_known_non_github_host(host: &str) -> bool {
+    const NON_GITHUB_HOSTS: &[&str] = &[
+        "gitlab.com",
+        "bitbucket.org",
+        "codeberg.org",
+        "sr.ht",
+        "git.sr.ht",
+        "gitea.com",
+        "sourceforge.net",
+        "git.code.sf.net",
+        "dev.azure.com",
+        "ssh.dev.azure.com",
+    ];
+    let bare = host.split(':').next().unwrap_or(host);
+    NON_GITHUB_HOSTS
+        .iter()
+        .any(|&h| bare.eq_ignore_ascii_case(h))
+        || bare.ends_with(".visualstudio.com")
 }
 
 fn strip_port_from_host(host_port: &str) -> &str {
@@ -1432,6 +1599,125 @@ mod tests {
             github_oauth_apps_url("git.acme.internal"),
             "https://git.acme.internal/settings/developers"
         );
+    }
+
+    #[test]
+    fn select_account_for_host_never_leaks_tokens_across_hosts() {
+        let gh_account = GitHubAccount {
+            id: "github.com:octocat".to_string(),
+            host: "github.com".to_string(),
+            login: "octocat".to_string(),
+            name: None,
+            email: None,
+            avatar_url: None,
+            label: "Personal".to_string(),
+            auth_kind: GitHubAuthKind::PersonalAccessToken,
+            scopes: vec!["repo".to_string()],
+            is_default: true,
+        };
+        let ghes_account = GitHubAccount {
+            id: "git.acme.internal:corp-dev".to_string(),
+            host: "git.acme.internal".to_string(),
+            login: "corp-dev".to_string(),
+            name: None,
+            email: None,
+            avatar_url: None,
+            label: "Enterprise".to_string(),
+            auth_kind: GitHubAuthKind::PersonalAccessToken,
+            scopes: vec!["repo".to_string()],
+            is_default: true,
+        };
+        let accounts = vec![gh_account, ghes_account];
+
+        assert_eq!(
+            select_account_for_host(&accounts, "github.com").map(|a| a.login.as_str()),
+            Some("octocat")
+        );
+        assert_eq!(
+            select_account_for_host(&accounts, "https://GitHub.com/").map(|a| a.login.as_str()),
+            Some("octocat")
+        );
+        assert_eq!(
+            select_account_for_host(&accounts, "git.acme.internal").map(|a| a.login.as_str()),
+            Some("corp-dev")
+        );
+
+        // Must never fall back to github.com or GHES accounts for unrelated hosts!
+        assert!(select_account_for_host(&accounts, "gitlab.com").is_none());
+        assert!(select_account_for_host(&accounts, "bitbucket.org").is_none());
+        assert!(select_account_for_host(&accounts, "evil.example.com").is_none());
+        assert!(select_account_for_host(&accounts, "").is_none());
+
+        let aliases = SshHostAliasMap::default();
+        assert!(
+            parse_github_remote_url("https://gitlab.com/org/repo.git", "origin", &aliases)
+                .is_none()
+        );
+        assert!(
+            parse_github_remote_url("git@bitbucket.org:org/repo.git", "origin", &aliases).is_none()
+        );
+        assert!(
+            parse_github_remote_url("https://dev.azure.com/org/repo.git", "origin", &aliases)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn normalize_github_host_rejects_cleartext_spoofing_and_flag_injection() {
+        // Legitimate HTTPS hosts & ports
+        assert_eq!(
+            normalize_github_host("https://GitHub.com/").expect("github"),
+            "github.com"
+        );
+        assert_eq!(
+            normalize_github_host("git.corp.io:8443").expect("ghes with port"),
+            "git.corp.io:8443"
+        );
+        assert_eq!(normalize_github_host("").expect("default"), "github.com");
+
+        // Strict loopback HTTP allowed in unit tests only
+        assert_eq!(
+            normalize_github_host("http://127.0.0.1:8080/").expect("loopback"),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalize_github_host("http://localhost:9000").expect("localhost"),
+            "http://localhost:9000"
+        );
+
+        // Cleartext HTTP & host-spoofing bypasses MUST be rejected
+        for bad in [
+            "http://localhost:80@evil.com",
+            "http://127.0.0.1:80@evil.com",
+            "http://127.0.0.1:80/../../evil",
+            "http://127.0.0.1:0",
+            "http://evil.com",
+            "HTTP://evil.com",
+            "ftp://github.com",
+            "-hostname.evil.com",
+            "--version",
+            "user@github.com",
+            "github.com?foo=bar",
+            "github.com#frag",
+            r"github.com\evil.com",
+            "github..com",
+            ".github.com",
+            "github.com.",
+            "github.com:99999",
+            "github.com:0",
+            "github.com:abc",
+            "git hub.com",
+            "github.com\r\nX-Injected: 1",
+        ] {
+            assert!(
+                normalize_github_host(bad).is_err(),
+                "expected normalize_github_host({bad:?}) to fail"
+            );
+        }
+
+        // Direct API/web base calls must never echo non-loopback cleartext HTTP
+        assert!(!github_api_base("http://evil.com").starts_with("http://"));
+        assert!(!github_web_base("http://localhost:80@evil.com").starts_with("http://"));
     }
 
     fn read_http_request(stream: &mut std::net::TcpStream) -> String {

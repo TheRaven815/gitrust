@@ -11,6 +11,7 @@ description = "Headless pure-Rust Git engine, runtime, persistence, and platform
 workspace = true
 
 [dependencies]
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 notify.workspace = true
 percent-encoding = "2.3"
 pulldown-cmark.workspace = true

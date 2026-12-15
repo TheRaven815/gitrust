@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
+use crate::platform::resolve_nofollow_leaf;
 use crate::runtime::repo_write_lock;
 use crate::worktree::{ResolvedGitDirs, resolve_git_dirs};
 
@@ -230,6 +231,26 @@ pub fn fingerprint_bytes(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Shared deterministic `git diff` flags used by both [`crate::diff::load_working_diff`] and
+/// [`load_raw_file_patch`] so rendered `ComputedDiff.raw_diff_fingerprint`, hunk indices, and
+/// block indices always match the exact patch bytes applied during stage/unstage/discard.
+pub(crate) const DETERMINISTIC_WORKING_DIFF_ARGS: &[&str] = &[
+    "-c",
+    "diff.suppressBlankEmpty=false",
+    "-c",
+    "diff.noprefix=false",
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "diff",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--full-index",
+    "--diff-algorithm=myers",
+    "--ignore-submodules=none",
+    "--binary",
+];
+
 /// Loads the raw byte-preserving unified diff for a single file (either unstaged working tree
 /// vs index, or staged index vs `HEAD`) with deterministic Myers / non-textconv flags.
 pub fn load_raw_file_patch(
@@ -241,19 +262,8 @@ pub fn load_raw_file_patch(
     let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
         .anchored_git_dir(&dirs.git_dir)
         .read_only()
-        .args([
-            "-c",
-            "diff.suppressBlankEmpty=false",
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--full-index",
-            "--diff-algorithm=myers",
-            "--ignore-submodules=none",
-            "--binary",
-            "-U3",
-        ]);
+        .args(DETERMINISTIC_WORKING_DIFF_ARGS)
+        .arg("-U3");
     if staged {
         cmd = cmd.arg("--cached");
     }
@@ -611,7 +621,19 @@ pub fn discard_hunk(
     hunk_index: usize,
     expected_diff_fingerprint: Option<u64>,
 ) -> CoreResult<()> {
-    apply_worktree_reverse_patch(repo_root, path, expected_diff_fingerprint, |patch| {
+    discard_hunk_with_snapshot(repo_root, path, hunk_index, expected_diff_fingerprint).map(|_| ())
+}
+
+/// Discards a single hunk from the working tree (`git apply -R`) with stale-diff protection and
+/// returns the exact pre-discard file bytes (when the file existed on disk) so the caller can push
+/// them onto [`crate::diff_apply::BlockUndoStack`].
+pub fn discard_hunk_with_snapshot(
+    repo_root: &Path,
+    path: &str,
+    hunk_index: usize,
+    expected_diff_fingerprint: Option<u64>,
+) -> CoreResult<Option<Vec<u8>>> {
+    apply_worktree_reverse_patch_with_snapshot(repo_root, path, expected_diff_fingerprint, |patch| {
         build_hunk_patch(patch, hunk_index)
     })
 }
@@ -771,6 +793,24 @@ fn apply_worktree_reverse_patch<F>(
 where
     F: FnOnce(&RawFilePatch) -> CoreResult<Vec<u8>>,
 {
+    apply_worktree_reverse_patch_with_snapshot(
+        repo_root,
+        path,
+        expected_diff_fingerprint,
+        build_patch,
+    )
+    .map(|_| ())
+}
+
+fn apply_worktree_reverse_patch_with_snapshot<F>(
+    repo_root: &Path,
+    path: &str,
+    expected_diff_fingerprint: Option<u64>,
+    build_patch: F,
+) -> CoreResult<Option<Vec<u8>>>
+where
+    F: FnOnce(&RawFilePatch) -> CoreResult<Vec<u8>>,
+{
     let dirs = resolve_git_dirs(repo_root)?;
     let lock = repo_write_lock(&dirs.common_dir);
     let _guard = lock
@@ -790,12 +830,23 @@ where
         });
     }
 
+    let full_path = resolve_nofollow_leaf(&dirs.worktree_root, path)?;
+    let original_bytes = if full_path.is_file() {
+        Some(
+            std::fs::read(&full_path)
+                .map_err(|e| CoreError::io("reading working-tree file before discard", e))?,
+        )
+    } else {
+        None
+    };
+
     let patch_bytes = build_patch(&raw_diff)?;
     GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
         .args(["apply", "-R", "--unidiff-zero", "--whitespace=nowarn"])
         .stdin_bytes(patch_bytes)
         .run_checked()?;
-    Ok(())
+    Ok(original_bytes)
 }
 
 pub(crate) fn current_head_oid(worktree_root: &Path) -> CoreResult<Option<String>> {
@@ -1078,6 +1129,41 @@ mod tests {
 
         // Dropping an uncommitted lock removes `.git/index.lock`.
         assert!(!lock_file.exists());
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn discard_hunk_with_snapshot_returns_pre_discard_bytes_for_undo() {
+        let initial = b"line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n";
+        let repo = create_repo("discard_hunk_undo", initial);
+
+        let modified =
+            b"line1_dirty\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10_dirty\n";
+        std::fs::write(repo.join("file.txt"), modified).expect("write modified");
+
+        let raw = load_raw_file_patch(&repo, "file.txt", false)
+            .expect("load raw")
+            .expect("patch present");
+        assert_eq!(raw.hunks.len(), 2);
+
+        let snapshot =
+            discard_hunk_with_snapshot(&repo, "file.txt", 0, Some(raw.diff_fingerprint))
+                .expect("discard hunk 0")
+                .expect("snapshot must be captured");
+        assert_eq!(snapshot, modified);
+
+        let after_discard = std::fs::read(repo.join("file.txt")).expect("read after discard");
+        assert!(after_discard.starts_with(b"line1\nline2\n"));
+        assert!(after_discard.ends_with(b"line10_dirty\n"));
+
+        // Restoring the snapshot reverts the discard byte-for-byte.
+        crate::diff_apply::restore_working_tree_bytes(&repo, "file.txt", &snapshot)
+            .expect("restore snapshot");
+        assert_eq!(
+            std::fs::read(repo.join("file.txt")).expect("read restored"),
+            modified
+        );
+
         let _ = std::fs::remove_dir_all(&repo);
     }
 }

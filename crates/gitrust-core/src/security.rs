@@ -4,8 +4,6 @@
 //! embedded basic-auth passwords, personal access tokens, OAuth bearer tokens, or query-string
 //! secrets in the UI or diagnostic output.
 
-use std::fmt::Write as _;
-
 /// Supported URL schemes scanned for credentials and query-parameter secrets.
 const URL_SCHEMES: &[&str] = &[
     "https://",
@@ -93,20 +91,23 @@ pub fn redact_url_secrets(raw: &str) -> String {
 }
 
 /// Scans arbitrary text (stderr, command labels, HTTP error payloads, logs) and redacts:
-/// - Embedded URLs with userinfo credentials or query parameters
-/// - `Authorization: Bearer ...` / `Basic ...` headers
-/// - Inline `Bearer <token>` / `Basic <token>` strings
+/// - Embedded URLs (including SCP-style `user:pass@host:org/repo.git`) with credentials or queries
+/// - `Authorization: Bearer|Basic|token|...` headers and inline `Bearer`/`Basic` tokens (any case,
+///   including quoted values)
 /// - GitHub / GitLab / cloud access tokens (`ghp_`, `github_pat_`, `glpat-`, etc.)
-/// - Key/value secrets (`password=...`, `token=...`, `access_token=...`, `client_secret=...`)
+/// - Key/value secrets (`password=...`, `password="..."`, `token='...'`) and JSON fields
+///   (`"access_token": "..."`, `"client_secret": "..."`, etc.)
 pub fn redact_sensitive_text(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
 
     let step1 = redact_embedded_urls(text);
-    let step2 = redact_auth_headers(&step1);
-    let step3 = redact_known_tokens(&step2);
-    redact_kv_secrets(&step3)
+    let step2 = redact_embedded_scp_urls(&step1);
+    let step3 = redact_auth_headers(&step2);
+    let step4 = redact_known_tokens(&step3);
+    let step5 = redact_json_secrets(&step4);
+    redact_kv_secrets(&step5)
 }
 
 fn is_benign_ssh_user(scheme: &str, userinfo: &str) -> bool {
@@ -196,31 +197,293 @@ fn redact_embedded_urls(input: &str) -> String {
     out
 }
 
+fn redact_embedded_scp_urls(input: &str) -> String {
+    if !input.contains('@') || !input.contains(':') {
+        return input.to_string();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+
+    while cursor < input.len() {
+        let slice = &input[cursor..];
+        let Some(tok_rel_end) = slice.find(is_scp_token_delimiter) else {
+            push_maybe_redacted_scp_token(&mut out, slice);
+            break;
+        };
+        if tok_rel_end > 0 {
+            push_maybe_redacted_scp_token(&mut out, &slice[..tok_rel_end]);
+        }
+        let delim_ch = slice[tok_rel_end..].chars().next().unwrap_or(' ');
+        out.push(delim_ch);
+        cursor += tok_rel_end + delim_ch.len_utf8();
+    }
+
+    out
+}
+
+fn is_scp_token_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '\'' | '"' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';'
+        )
+}
+
+fn push_maybe_redacted_scp_token(out: &mut String, token: &str) {
+    // Trim trailing sentence punctuation (`.`) before inspecting SCP format.
+    let mut trimmed_len = token.len();
+    while trimmed_len > 0 && token.as_bytes()[trimmed_len - 1] == b'.' {
+        trimmed_len -= 1;
+    }
+    let core = &token[..trimmed_len];
+    let suffix = &token[trimmed_len..];
+
+    if !core.contains("://")
+        && let Some(at_pos) = core.rfind('@')
+    {
+        let userinfo = &core[..at_pos];
+        let host_and_path = &core[at_pos + 1..];
+        if let Some(colon) = host_and_path.find(':') {
+            let host = &host_and_path[..colon];
+            let path = &host_and_path[colon + 1..];
+            let host_valid = !host.is_empty()
+                && host.contains('.')
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+            if host_valid
+                && !path.is_empty()
+                && !userinfo.is_empty()
+                && (userinfo.contains(':') || looks_like_secret_token(userinfo))
+            {
+                out.push_str(&redact_url_secrets(core));
+                out.push_str(suffix);
+                return;
+            }
+        }
+    }
+
+    out.push_str(token);
+}
+
+/// Consumes a secret value (unquoted or quoted with `'`, `"`, or `` ` ``) from the start of
+/// `tail`, appending the redacted representation into `out` and returning the byte count consumed.
+fn redact_value_into(tail: &str, out: &mut String, extra_delims: &[char]) -> usize {
+    if tail.starts_with("[REDACTED]") {
+        out.push_str("[REDACTED]");
+        return "[REDACTED]".len();
+    }
+
+    let Some(first) = tail.chars().next() else {
+        return 0;
+    };
+
+    if matches!(first, '"' | '\'' | '`') {
+        let quote_byte = first as u8;
+        let bytes = tail.as_bytes();
+        let mut i = 1;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+                i += 1;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+                i += 1;
+                continue;
+            }
+            if b == quote_byte {
+                let inner = &tail[1..i];
+                out.push(first);
+                if !inner.is_empty() {
+                    out.push_str("[REDACTED]");
+                }
+                out.push(first);
+                return i + 1;
+            }
+            if b == b'\r' || b == b'\n' {
+                break;
+            }
+            i += 1;
+        }
+        // Unclosed quote: redact up to newline/end.
+        let inner = &tail[1..i];
+        out.push(first);
+        if !inner.is_empty() {
+            out.push_str("[REDACTED]");
+        }
+        return i;
+    }
+
+    let val_len = tail
+        .find(|c: char| {
+            c.is_whitespace()
+                || matches!(c, '\'' | '"' | '`' | ',' | ';' | ')' | ']' | '}')
+                || extra_delims.contains(&c)
+        })
+        .unwrap_or(tail.len());
+    if val_len > 0 {
+        out.push_str("[REDACTED]");
+    }
+    val_len
+}
+
+fn is_word_boundary_before(s: &str, idx: usize) -> bool {
+    idx == 0 || {
+        let prev = s.as_bytes()[idx - 1];
+        !(prev.is_ascii_alphanumeric() || prev == b'_')
+    }
+}
+
+fn count_leading_hspaces(s: &str) -> usize {
+    s.bytes().take_while(|b| *b == b' ' || *b == b'\t').count()
+}
+
 fn redact_auth_headers(input: &str) -> String {
+    let after_auth_hdr = redact_authorization_header_values(input);
+    redact_inline_auth_schemes(&after_auth_hdr)
+}
+
+fn redact_authorization_header_values(input: &str) -> String {
+    const HEADER: &str = "authorization:";
+    const SCHEMES: &[&str] = &["bearer", "basic", "token", "oauth", "digest", "apikey"];
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+
+    while cursor < input.len() {
+        let slice = &input[cursor..];
+        let Some(rel) = find_ascii_case_insensitive(slice, HEADER) else {
+            out.push_str(slice);
+            break;
+        };
+        let abs = cursor + rel;
+        if !is_word_boundary_before(input, abs) {
+            out.push_str(&input[cursor..abs + HEADER.len()]);
+            cursor = abs + HEADER.len();
+            continue;
+        }
+
+        let after_colon = abs + HEADER.len();
+        let ws_len = count_leading_hspaces(&input[after_colon..]);
+        let val_start = after_colon + ws_len;
+        out.push_str(&input[cursor..val_start]);
+
+        let tail = &input[val_start..];
+        let mut matched_scheme = None;
+        for scheme in SCHEMES {
+            if tail.len() > scheme.len()
+                && tail.is_char_boundary(scheme.len())
+                && tail[..scheme.len()].eq_ignore_ascii_case(scheme)
+            {
+                let after_scheme = &tail[scheme.len()..];
+                let scheme_ws = count_leading_hspaces(after_scheme);
+                if scheme_ws > 0 {
+                    matched_scheme = Some(scheme.len() + scheme_ws);
+                    break;
+                }
+            }
+        }
+
+        if let Some(scheme_prefix_len) = matched_scheme {
+            out.push_str(&tail[..scheme_prefix_len]);
+            let consumed = redact_value_into(&tail[scheme_prefix_len..], &mut out, &[]);
+            cursor = val_start + scheme_prefix_len + consumed;
+        } else {
+            let consumed = redact_value_into(tail, &mut out, &[]);
+            cursor = val_start + consumed;
+        }
+    }
+
+    out
+}
+
+fn redact_inline_auth_schemes(input: &str) -> String {
     let mut result = input.to_string();
-    for marker in ["Bearer ", "bearer ", "Basic ", "basic "] {
+    for scheme in ["bearer", "basic"] {
         let mut out = String::with_capacity(result.len());
         let mut cursor = 0;
         while cursor < result.len() {
             let slice = &result[cursor..];
-            let Some(rel) = slice.find(marker) else {
+            let Some(rel) = find_ascii_case_insensitive(slice, scheme) else {
                 out.push_str(slice);
                 break;
             };
             let abs = cursor + rel;
-            out.push_str(&result[cursor..abs]);
-            out.push_str(marker);
+            let after_scheme = abs + scheme.len();
+            let ws_len = count_leading_hspaces(&result[after_scheme..]);
+            if !is_word_boundary_before(&result, abs) || ws_len == 0 {
+                out.push_str(&result[cursor..after_scheme]);
+                cursor = after_scheme;
+                continue;
+            }
+            let val_start = after_scheme + ws_len;
+            out.push_str(&result[cursor..val_start]);
+            let consumed = redact_value_into(&result[val_start..], &mut out, &[]);
+            cursor = val_start + consumed;
+        }
+        result = out;
+    }
+    result
+}
 
-            let val_start = abs + marker.len();
-            let tail = &result[val_start..];
-            let tok_len = tail
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '\'' | '"' | '`' | ',' | ';' | ')' | ']' | '}')
-                })
-                .unwrap_or(tail.len());
-            if tok_len > 0 {
-                out.push_str("[REDACTED]");
-                cursor = val_start + tok_len;
+fn redact_json_secrets(input: &str) -> String {
+    const JSON_KEYS: &[&str] = &[
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "client_secret",
+        "private_key",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "secret",
+        "token",
+        "authorization",
+    ];
+
+    if !input.contains('"') || !input.contains(':') {
+        return input.to_string();
+    }
+
+    let mut result = input.to_string();
+    for key in JSON_KEYS {
+        let quoted_key = format!("\"{key}\"");
+        let mut out = String::with_capacity(result.len());
+        let mut cursor = 0;
+        while cursor < result.len() {
+            let slice = &result[cursor..];
+            let Some(rel) = find_ascii_case_insensitive(slice, &quoted_key) else {
+                out.push_str(slice);
+                break;
+            };
+            let abs = cursor + rel;
+            let after_key = abs + quoted_key.len();
+            let rest = &result[after_key..];
+            let ws1 = rest
+                .bytes()
+                .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                .count();
+            if !rest[ws1..].starts_with(':') {
+                out.push_str(&result[cursor..after_key]);
+                cursor = after_key;
+                continue;
+            }
+            let after_colon = &rest[ws1 + 1..];
+            let ws2 = after_colon
+                .bytes()
+                .take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                .count();
+            let val_start = after_key + ws1 + 1 + ws2;
+            out.push_str(&result[cursor..val_start]);
+            if result[val_start..].starts_with('"') {
+                let consumed = redact_value_into(&result[val_start..], &mut out, &[]);
+                cursor = val_start + consumed;
             } else {
                 cursor = val_start;
             }
@@ -263,15 +526,17 @@ fn redact_known_tokens(input: &str) -> String {
 
 fn redact_kv_secrets(input: &str) -> String {
     const KEYS: &[&str] = &[
-        "access_token=",
-        "refresh_token=",
-        "client_secret=",
-        "password=",
-        "passwd=",
-        "api_key=",
-        "apikey=",
-        "secret=",
-        "token=",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "client_secret",
+        "private_key",
+        "password",
+        "passwd",
+        "api_key",
+        "apikey",
+        "secret",
+        "token",
     ];
 
     let mut result = input.to_string();
@@ -285,30 +550,25 @@ fn redact_kv_secrets(input: &str) -> String {
                 break;
             };
             let abs = cursor + rel;
-            // Ensure word boundary before key (start of string or non-alphanumeric)
-            let boundary_ok = abs == 0
-                || !result.as_bytes()[abs - 1].is_ascii_alphanumeric()
-                    && result.as_bytes()[abs - 1] != b'_';
-            if !boundary_ok {
-                out.push_str(&result[cursor..abs + key.len()]);
-                cursor = abs + key.len();
+            let after_key = abs + key.len();
+            if !is_word_boundary_before(&result, abs) {
+                out.push_str(&result[cursor..after_key]);
+                cursor = after_key;
                 continue;
             }
-            out.push_str(&result[cursor..abs + key.len()]);
-            let val_start = abs + key.len();
-            let tail = &result[val_start..];
-            let val_len = tail
-                .find(|c: char| {
-                    c.is_whitespace()
-                        || matches!(c, '&' | ';' | ',' | '\'' | '"' | '`' | ')' | ']' | '}')
-                })
-                .unwrap_or(tail.len());
-            if val_len > 0 {
-                let _ = write!(out, "[REDACTED]");
-                cursor = val_start + val_len;
-            } else {
-                cursor = val_start;
+            let ws1 = count_leading_hspaces(&result[after_key..]);
+            let eq_pos = after_key + ws1;
+            if !result[eq_pos..].starts_with('=') {
+                out.push_str(&result[cursor..after_key]);
+                cursor = after_key;
+                continue;
             }
+            let after_eq = eq_pos + 1;
+            let ws2 = count_leading_hspaces(&result[after_eq..]);
+            let val_start = after_eq + ws2;
+            out.push_str(&result[cursor..val_start]);
+            let consumed = redact_value_into(&result[val_start..], &mut out, &['&']);
+            cursor = val_start + consumed;
         }
         result = out;
     }
@@ -395,5 +655,51 @@ mod tests {
         assert!(!safe.contains("xyz123"));
         assert!(safe.contains("password=[REDACTED]"));
         assert!(safe.contains("token=[REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_quoted_values_json_fields_token_scheme_case_variants_and_scp_urls() {
+        // Quoted KV secrets (including escaped quotes)
+        let quoted = r#"config password="my\"s3cr3t" token='xyz_secret_1' api_key = `key_999`"#;
+        let safe_q = redact_sensitive_text(quoted);
+        assert!(!safe_q.contains("s3cr3t"), "leaked password: {safe_q}");
+        assert!(!safe_q.contains("xyz_secret_1"), "leaked token: {safe_q}");
+        assert!(!safe_q.contains("key_999"), "leaked api_key: {safe_q}");
+        assert!(safe_q.contains(r#"password="[REDACTED]""#), "{safe_q}");
+        assert!(safe_q.contains("token='[REDACTED]'"), "{safe_q}");
+        assert!(safe_q.contains("api_key = `[REDACTED]`"), "{safe_q}");
+
+        // JSON response payload secrets
+        let json = r#"{"access_token": "tok_live_abc", "refresh_token":"ref_xyz", "client_secret": "cs_999", "ok": true, "empty": ""}"#;
+        let safe_json = redact_sensitive_text(json);
+        assert!(!safe_json.contains("tok_live_abc"), "{safe_json}");
+        assert!(!safe_json.contains("ref_xyz"), "{safe_json}");
+        assert!(!safe_json.contains("cs_999"), "{safe_json}");
+        assert!(safe_json.contains(r#""access_token": "[REDACTED]""#), "{safe_json}");
+        assert!(safe_json.contains(r#""ok": true"#), "{safe_json}");
+
+        // Uppercase BEARER / BASIC, quoted Bearer, and GitHub `Authorization: token ...` scheme
+        let headers = r#"Header Authorization: token classic_tok_42; BEARER "quoted_bearer_99"; BASIC dXNlcjpwYXNz=="; authorization: TOKEN upper_tok_77"#;
+        let safe_hdr = redact_sensitive_text(headers);
+        assert!(!safe_hdr.contains("classic_tok_42"), "{safe_hdr}");
+        assert!(!safe_hdr.contains("quoted_bearer_99"), "{safe_hdr}");
+        assert!(!safe_hdr.contains("dXNlcjpwYXNz"), "{safe_hdr}");
+        assert!(!safe_hdr.contains("upper_tok_77"), "{safe_hdr}");
+        assert!(safe_hdr.contains("Authorization: token [REDACTED]"), "{safe_hdr}");
+        assert!(safe_hdr.contains(r#"BEARER "[REDACTED]""#), "{safe_hdr}");
+        assert!(safe_hdr.contains("BASIC [REDACTED]"), "{safe_hdr}");
+
+        // Free-text SCP URL with embedded password vs benign SSH remote & email
+        let scp = "fatal: failed for git:leakpass123@github.com:org/repo.git (contact alice@example.com or git@github.com:org/repo.git)";
+        let safe_scp = redact_sensitive_text(scp);
+        assert!(!safe_scp.contains("leakpass123"), "{safe_scp}");
+        assert!(safe_scp.contains("github.com:org/repo.git"), "{safe_scp}");
+        assert!(safe_scp.contains("alice@example.com"), "{safe_scp}");
+        assert!(safe_scp.contains("git@github.com:org/repo.git"), "{safe_scp}");
+
+        // Idempotency check (must never produce `[REDACTED]]`)
+        let twice = redact_sensitive_text(&safe_hdr);
+        assert_eq!(twice, safe_hdr);
+        assert!(!twice.contains("[REDACTED]]"));
     }
 }

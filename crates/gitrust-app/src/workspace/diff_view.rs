@@ -196,7 +196,9 @@ impl CockpitWorkspace {
                                 ),
                         )
                     })
-                    .when(!is_commit_diff && selected_hunk_count > 0 && !ignore_ws, |el| {
+                    .when(
+                        !is_commit_diff && selected_hunk_count > 0 && !ignore_ws && !full_ctx,
+                        |el| {
                         el.child(
                             div()
                                 .id("diff-stage-selected-hunks")
@@ -473,6 +475,7 @@ impl CockpitWorkspace {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     this.diff_options.full_context = !this.diff_options.full_context;
+                                    this.changes.selected_hunks.clear();
                                     this.reload_active_diff(is_commit_diff, cx);
                                 }),
                             )
@@ -502,6 +505,7 @@ impl CockpitWorkspace {
                                 cx.listener(move |this, _, _, cx| {
                                     this.diff_options.ignore_whitespace =
                                         !this.diff_options.ignore_whitespace;
+                                    this.changes.selected_hunks.clear();
                                     this.reload_active_diff(is_commit_diff, cx);
                                 }),
                             )
@@ -973,7 +977,9 @@ impl CockpitWorkspace {
                     .as_ref()
                     .filter(|h| h.diff_fingerprint == d.raw_diff_fingerprint);
                 let line_h = this.typography.code_line_height_px.max(18.0);
-                let allow_stage_controls = !is_commit_diff && !this.diff_options.ignore_whitespace;
+                let allow_stage_controls = !is_commit_diff
+                    && !this.diff_options.ignore_whitespace
+                    && !this.diff_options.full_context;
                 let staged_view = this.viewing_staged_diff;
                 let scroll_x_px = this.diff_scroll_x;
                 let sel_range = match (this.diff_selection_anchor, this.diff_selection_end) {
@@ -1764,11 +1770,11 @@ impl CockpitWorkspace {
     #[allow(clippy::too_many_lines)]
     pub(super) fn render_readonly_diff_pane(
         &mut self,
-        diff_opt: Option<&ComputedDiff>,
+        diff_opt: Option<std::sync::Arc<ComputedDiff>>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let palette = active_palette();
-        let Some(diff) = diff_opt.cloned() else {
+        let Some(diff) = diff_opt else {
             return div()
                 .flex_1()
                 .flex()
@@ -1781,8 +1787,54 @@ impl CockpitWorkspace {
 
         let mode = self.diff_options.mode;
         let dark = palette.resolved.is_dark();
-        let hl = (!diff.is_binary && diff.split_rows.len() <= 1_500)
-            .then(|| highlight_computed_diff(&diff, dark, SyntaxHighlightConfig::default()));
+        let hl = if !diff.is_binary && diff.split_rows.len() <= 1_500 {
+            let key_matches = self.readonly_diff_highlight_key.as_ref().is_some_and(
+                |(fp, is_dark, path)| {
+                    *fp == diff.raw_diff_fingerprint
+                        && *is_dark == dark
+                        && path.as_str() == diff.path.as_str()
+                },
+            );
+            if key_matches {
+                self.readonly_diff_highlight.clone()
+            } else {
+                let in_flight_matches = self
+                    .readonly_diff_highlight_in_flight
+                    .as_ref()
+                    .is_some_and(|(fp, is_dark, path)| {
+                        *fp == diff.raw_diff_fingerprint
+                            && *is_dark == dark
+                            && path.as_str() == diff.path.as_str()
+                    });
+                if !in_flight_matches {
+                    let key_bg = (diff.raw_diff_fingerprint, dark, diff.path.clone());
+                    self.readonly_diff_highlight_in_flight = Some(key_bg.clone());
+                    let diff_bg = std::sync::Arc::clone(&diff);
+                    let hl_task = cx.background_executor().spawn(async move {
+                        std::sync::Arc::new(highlight_computed_diff(
+                            &diff_bg,
+                            dark,
+                            SyntaxHighlightConfig::default(),
+                        ))
+                    });
+                    cx.spawn(async move |this, cx| {
+                        let highlighted = hl_task.await;
+                        let _ = this.update(cx, |ws, cx| {
+                            if ws.readonly_diff_highlight_in_flight.as_ref() == Some(&key_bg) {
+                                ws.readonly_diff_highlight_in_flight = None;
+                                ws.readonly_diff_highlight_key = Some(key_bg);
+                                ws.readonly_diff_highlight = Some(highlighted);
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                None
+            }
+        } else {
+            None
+        };
         let row_count = match mode {
             DiffViewMode::Split => diff.split_rows.len(),
             DiffViewMode::Unified => diff.unified_rows.len(),
@@ -1790,7 +1842,7 @@ impl CockpitWorkspace {
         let typography = self.typography.clone();
         let line_h = typography.code_line_height_px.max(18.0);
         let scroll_x_px = self.diff_scroll_x;
-        let diff_for_list = diff.clone();
+        let diff_for_list = std::sync::Arc::clone(&diff);
         let list = build_virtual_list(
             "readonly-virtual-diff-list",
             row_count,
@@ -1804,11 +1856,11 @@ impl CockpitWorkspace {
                                 continue;
                             };
                             let left_hl = hl
-                                .as_ref()
+                                .as_deref()
                                 .and_then(|h| h.left_lines.get(row_idx))
                                 .map(Vec::as_slice);
                             let right_hl = hl
-                                .as_ref()
+                                .as_deref()
                                 .and_then(|h| h.right_lines.get(row_idx))
                                 .map(Vec::as_slice);
                             items.push(render_split_row(
@@ -1835,7 +1887,7 @@ impl CockpitWorkspace {
                                 continue;
                             };
                             let uni_hl = hl
-                                .as_ref()
+                                .as_deref()
                                 .and_then(|h| h.unified_lines.get(row_idx))
                                 .map(Vec::as_slice);
                             items.push(render_unified_row(
@@ -1883,7 +1935,7 @@ impl CockpitWorkspace {
                             .text_xs()
                             .text_color(palette.text.gpui())
                             .truncate()
-                            .child(diff.path),
+                            .child(diff.path.clone()),
                     )
                     .child(
                         div()
@@ -2179,7 +2231,7 @@ fn render_split_row(
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
-                                            this.apply_hunk_action(hunk_idx, false, true, cx);
+                                            this.request_discard_hunk_confirm(hunk_idx, cx);
                                         }),
                                     )
                                     .child(if locale == Locale::Tr {

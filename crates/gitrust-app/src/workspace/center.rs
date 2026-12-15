@@ -44,6 +44,7 @@ impl CockpitWorkspace {
         let palette = active_palette();
 
         if self.rail_tab == ActivityRailTab::Settings {
+            self.ensure_external_tools_scanned(cx);
             return div()
                 .flex_1()
                 .min_w_0()
@@ -1794,6 +1795,41 @@ impl CockpitWorkspace {
             )
     }
 
+    pub(crate) fn ensure_external_tools_scanned(&mut self, cx: &mut Context<Self>) {
+        if self.cached_detected_editors.is_none() && !self.external_tools_scan_in_flight {
+            self.scan_external_tools(false, cx);
+        }
+    }
+
+    pub(crate) fn scan_external_tools(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.external_tools_scan_in_flight {
+            return;
+        }
+        if !force
+            && self.cached_detected_editors.is_some()
+            && self.cached_detected_terminals.is_some()
+        {
+            return;
+        }
+        self.external_tools_scan_in_flight = true;
+        if force {
+            cx.notify();
+        }
+        let scan_task = cx
+            .background_executor()
+            .spawn(async move { (detect_installed_editors(), detect_installed_terminals()) });
+        cx.spawn(async move |this, cx| {
+            let (editors, terminals) = scan_task.await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.cached_detected_editors = Some(editors);
+                ws.cached_detected_terminals = Some(terminals);
+                ws.external_tools_scan_in_flight = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     #[allow(clippy::too_many_lines)]
     fn render_external_tools_settings_section(
         &self,
@@ -1802,7 +1838,9 @@ impl CockpitWorkspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let palette = active_palette();
-        let all_editors = detect_installed_editors();
+        let scan_in_flight = self.external_tools_scan_in_flight;
+        let editors_loaded = self.cached_detected_editors.is_some();
+        let all_editors = self.cached_detected_editors.as_deref().unwrap_or(&[]);
         let mut editors: Vec<_> = all_editors
             .iter()
             .filter(|ed| {
@@ -1810,13 +1848,17 @@ impl CockpitWorkspace {
             })
             .cloned()
             .collect();
-        if editors.is_empty() {
-            editors = all_editors.into_iter().take(4).collect();
+        if editors.is_empty() && editors_loaded {
+            editors = all_editors.iter().take(4).cloned().collect();
         }
-        let all_terminals = detect_installed_terminals();
-        let terminals: Vec<_> = all_terminals
-            .into_iter()
+        let terminals_loaded = self.cached_detected_terminals.is_some();
+        let terminals: Vec<_> = self
+            .cached_detected_terminals
+            .as_deref()
+            .unwrap_or(&[])
+            .iter()
             .filter(|t| t.installed || prefs.external_terminal == t.kind)
+            .cloned()
             .collect();
 
         div()
@@ -1844,6 +1886,7 @@ impl CockpitWorkspace {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .text_xs()
@@ -1857,13 +1900,56 @@ impl CockpitWorkspace {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(palette.subtle.gpui())
-                                    .child(if locale == Locale::Tr {
-                                        "Yalnızca sistemde kurulu olanlar listelenir"
-                                    } else {
-                                        "Showing editors detected on this PC"
-                                    }),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(palette.subtle.gpui())
+                                            .child(if !editors_loaded || scan_in_flight {
+                                                if locale == Locale::Tr {
+                                                    "Kurulu araçlar taranıyor…"
+                                                } else {
+                                                    "Scanning installed tools…"
+                                                }
+                                            } else if locale == Locale::Tr {
+                                                "Yalnızca sistemde kurulu olanlar listelenir"
+                                            } else {
+                                                "Showing editors detected on this PC"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("set-rescan-external-tools")
+                                            .px(px(7.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(palette.panel.gpui())
+                                            .border_1()
+                                            .border_color(palette.border.gpui())
+                                            .hover(|s| s.bg(palette.hover.gpui()))
+                                            .text_size(px(11.0))
+                                            .text_color(palette.text.gpui())
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.scan_external_tools(true, cx);
+                                                }),
+                                            )
+                                            .child(if scan_in_flight {
+                                                if locale == Locale::Tr {
+                                                    "Taranıyor…"
+                                                } else {
+                                                    "Scanning…"
+                                                }
+                                            } else if locale == Locale::Tr {
+                                                "Yeniden Tara"
+                                            } else {
+                                                "Rescan"
+                                            }),
+                                    ),
                             ),
                     )
                     .child(
@@ -1970,13 +2056,31 @@ impl CockpitWorkspace {
                     .gap(px(7.0))
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.text.gpui())
-                            .child(if locale == Locale::Tr {
-                                "Harici Terminal"
-                            } else {
-                                "External Terminal"
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.text.gpui())
+                                    .child(if locale == Locale::Tr {
+                                        "Harici Terminal"
+                                    } else {
+                                        "External Terminal"
+                                    }),
+                            )
+                            .when(!terminals_loaded, |row| {
+                                row.child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(palette.subtle.gpui())
+                                        .child(if locale == Locale::Tr {
+                                            "Taranıyor…"
+                                        } else {
+                                            "Scanning…"
+                                        }),
+                                )
                             }),
                     )
                     .child(

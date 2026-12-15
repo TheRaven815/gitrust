@@ -46,6 +46,8 @@ pub(crate) struct SidebarUi {
     pub(crate) repo_filter_input: Entity<TextField>,
     pub(crate) repo_filter_mode: repository_board::RepoFilterMode,
     pub(crate) repo_list_state: VirtualListState,
+    pub(crate) branches_docked_list_state: VirtualListState,
+    pub(crate) branches_detached_list_state: VirtualListState,
 }
 
 /// Working-tree changes list, staging state, and commit composer toggles.
@@ -68,6 +70,7 @@ pub(crate) struct ChangesUi {
     pub(crate) show_co_author_input: bool,
     pub(crate) show_recent_messages_menu: bool,
     pub(crate) confirm_before_commit: bool,
+    pub(crate) files_list_state: VirtualListState,
 }
 
 /// Commit graph history, pagination, search input, and commit inspector selection state.
@@ -89,6 +92,8 @@ pub(crate) struct HistoryUi {
     pub(crate) log_list_state: VirtualListState,
     pub(crate) log_scrollbar_hovered: bool,
     pub(crate) log_scrollbar_grab_offset: f32,
+    pub(crate) inspector_files_list_state: VirtualListState,
+    pub(crate) inspector_multi_files_list_state: VirtualListState,
     pub(crate) search_input: Entity<TextField>,
 }
 

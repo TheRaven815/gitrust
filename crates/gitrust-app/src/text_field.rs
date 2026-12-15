@@ -12,13 +12,15 @@
 
 #[cfg(feature = "gui")]
 use std::ops::Range;
+#[cfg(feature = "gui")]
+use std::sync::Arc;
 
 #[cfg(feature = "gui")]
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, ElementInputHandler, EntityInputHandler,
     EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    ScrollDelta, ScrollEvent, SharedString, Styled, TextAlign, TextRun, UTF16Selection,
+    ScrollDelta, ScrollEvent, ShapedLine, SharedString, Styled, TextAlign, TextRun, UTF16Selection,
     UnderlineStyle, Window, WrappedLine, actions, canvas, div, fill, point, prelude::FluentBuilder,
     px, rems, size,
 };
@@ -214,7 +216,9 @@ pub fn register_text_field_keybindings(cx: &mut App) {
 #[cfg(feature = "gui")]
 #[derive(Debug, Clone)]
 pub enum TextFieldEvent {
-    Changed(String),
+    /// Emitted when buffer text changes, carrying the monotonic revision counter to avoid
+    /// cloning potentially multi-megabyte editor buffers on every keystroke.
+    Changed(u64),
     Submitted(String),
     GutterMarkerClicked(usize),
 }
@@ -224,6 +228,38 @@ struct FieldLine {
     start: usize,
     top: Pixels,
     line: WrappedLine,
+}
+
+#[cfg(feature = "gui")]
+struct GutterLineLayout {
+    top: Pixels,
+    marker: Option<gitrust_core::GutterMarkerKind>,
+    shaped_number: ShapedLine,
+}
+
+#[cfg(feature = "gui")]
+struct BlameLineLayout {
+    top: Pixels,
+    shaped: ShapedLine,
+}
+
+#[cfg(feature = "gui")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LayoutCacheKey {
+    buffer_rev: u64,
+    tokens_rev: u64,
+    decorations_rev: u64,
+    style_rev: u64,
+    rem_size_bits: u32,
+    bounds_bits: [u32; 4],
+    scroll_y_bits: u32,
+    code_pan_x_bits: u32,
+    code_wrap: bool,
+    focused: bool,
+    follow_caret: bool,
+    caret: usize,
+    selection_if_nonempty: Option<(usize, usize)>,
+    marked_range: Option<(usize, usize)>,
 }
 
 #[cfg(feature = "gui")]
@@ -245,6 +281,8 @@ impl CodeTabBuffer {
 struct FieldLayout {
     bounds: Bounds<Pixels>,
     lines: Vec<FieldLine>,
+    gutter_lines: Vec<GutterLineLayout>,
+    blame_lines: Vec<BlameLineLayout>,
     pan: Point<Pixels>,
     line_height: Pixels,
     content_height: Pixels,
@@ -351,7 +389,11 @@ pub struct TextField {
     focus_handle: FocusHandle,
     monospace: bool,
     custom_height: Option<Pixels>,
-    layout: Option<FieldLayout>,
+    layout: Option<Arc<FieldLayout>>,
+    layout_key: Option<LayoutCacheKey>,
+    buffer_rev: u64,
+    tokens_rev: u64,
+    decorations_rev: u64,
     dragging: bool,
     scroll_y: Pixels,
     follow_caret: bool,
@@ -403,6 +445,10 @@ impl TextField {
             monospace: false,
             custom_height: None,
             layout: None,
+            layout_key: None,
+            buffer_rev: 0,
+            tokens_rev: 0,
+            decorations_rev: 0,
             dragging: false,
             scroll_y: px(0.0),
             follow_caret: true,
@@ -443,6 +489,8 @@ impl TextField {
         self.code_markers.clear();
         self.code_blame.clear();
         self.code_bookmarks.clear();
+        self.tokens_rev = self.tokens_rev.wrapping_add(1);
+        self.decorations_rev = self.decorations_rev.wrapping_add(1);
         self.emit_change(cx);
     }
 
@@ -460,6 +508,7 @@ impl TextField {
         self.scroll_y = tab.scroll_y;
         self.code_pan_x = tab.pan_x;
         self.code_bookmarks = tab.bookmarks;
+        self.decorations_rev = self.decorations_rev.wrapping_add(1);
         self.emit_change(cx);
         self.follow_caret = false;
     }
@@ -470,6 +519,7 @@ impl TextField {
         cx: &mut Context<Self>,
     ) {
         self.code_tokens = tokens;
+        self.tokens_rev = self.tokens_rev.wrapping_add(1);
         cx.notify();
     }
 
@@ -508,11 +558,13 @@ impl TextField {
             .iter()
             .map(|(&line, &(kind, _))| (line, kind))
             .collect();
+        self.decorations_rev = self.decorations_rev.wrapping_add(1);
         cx.notify();
     }
 
     pub(crate) fn set_code_blame(&mut self, lines: Vec<(usize, String)>, cx: &mut Context<Self>) {
         self.code_blame = lines;
+        self.decorations_rev = self.decorations_rev.wrapping_add(1);
         cx.notify();
     }
 
@@ -667,6 +719,7 @@ impl TextField {
         if self.custom_height != height {
             self.custom_height = height;
             self.layout = None;
+            self.layout_key = None;
             cx.notify();
         }
     }
@@ -677,12 +730,18 @@ impl TextField {
         cx: &mut Context<Self>,
     ) {
         self.placeholder = placeholder.into();
+        self.buffer_rev = self.buffer_rev.wrapping_add(1);
         self.layout = None;
+        self.layout_key = None;
         cx.notify();
     }
 
     pub fn text(&self) -> &str {
         self.buffer.text()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.buffer_rev
     }
 
     pub fn is_composing(&self) -> bool {
@@ -703,7 +762,7 @@ impl TextField {
     }
 
     fn emit_change(&mut self, cx: &mut Context<Self>) {
-        if self.code_editor {
+        if self.buffer.is_multiline() {
             self.code_line_starts.clear();
             self.code_line_starts.push(0);
             self.code_line_starts.extend(
@@ -712,22 +771,26 @@ impl TextField {
                     .match_indices('\n')
                     .map(|(index, _)| index + 1),
             );
-            self.code_longest_line = self
-                .code_line_starts
-                .windows(2)
-                .map(|window| window[1] - window[0] - 1)
-                .chain(
-                    self.code_line_starts
-                        .last()
-                        .map(|&start| self.text().len() - start),
-                )
-                .max()
-                .unwrap_or(0)
-                .min(8192);
+            if self.code_editor {
+                self.code_longest_line = self
+                    .code_line_starts
+                    .windows(2)
+                    .map(|window| window[1] - window[0] - 1)
+                    .chain(
+                        self.code_line_starts
+                            .last()
+                            .map(|&start| self.text().len() - start),
+                    )
+                    .max()
+                    .unwrap_or(0)
+                    .min(8192);
+            }
         }
+        self.buffer_rev = self.buffer_rev.wrapping_add(1);
         self.layout = None;
+        self.layout_key = None;
         self.follow_caret = true;
-        cx.emit(TextFieldEvent::Changed(self.buffer.text().to_string()));
+        cx.emit(TextFieldEvent::Changed(self.buffer_rev));
         cx.notify();
     }
 
@@ -915,6 +978,42 @@ impl TextField {
         cx.stop_propagation();
     }
 
+    fn make_layout_key(
+        &self,
+        bounds: Bounds<Pixels>,
+        focused: bool,
+        window: &Window,
+    ) -> LayoutCacheKey {
+        let selection = self.buffer.selection_utf8();
+        let selection_if_nonempty =
+            (!selection.is_empty()).then_some((selection.start, selection.end));
+        let marked_range = self
+            .buffer
+            .marked_range_utf8()
+            .map(|range| (range.start, range.end));
+        LayoutCacheKey {
+            buffer_rev: self.buffer_rev,
+            tokens_rev: self.tokens_rev,
+            decorations_rev: self.decorations_rev,
+            style_rev: crate::theme::active_style_rev(),
+            rem_size_bits: f32::from(window.rem_size()).to_bits(),
+            bounds_bits: [
+                f32::from(bounds.origin.x).to_bits(),
+                f32::from(bounds.origin.y).to_bits(),
+                f32::from(bounds.size.width).to_bits(),
+                f32::from(bounds.size.height).to_bits(),
+            ],
+            scroll_y_bits: f32::from(self.scroll_y).to_bits(),
+            code_pan_x_bits: f32::from(self.code_pan_x).to_bits(),
+            code_wrap: self.code_wrap,
+            focused,
+            follow_caret: self.follow_caret,
+            caret: self.buffer.cursor_utf8(),
+            selection_if_nonempty,
+            marked_range,
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn build_layout(&self, bounds: Bounds<Pixels>, focused: bool, window: &Window) -> FieldLayout {
         let palette = active_palette();
@@ -930,7 +1029,8 @@ impl TextField {
         } else {
             self.buffer.text()
         };
-        let no_wrap = self.code_editor && (!self.code_wrap || self.code_line_starts.len() > 2500);
+        let total_lines = self.code_line_starts.len().max(1);
+        let no_wrap = self.code_editor && (!self.code_wrap || total_lines > 2500);
         let gutter_width = if self.code_editor { px(48.0) } else { px(0.0) };
         let wrap = (self.buffer.is_multiline() && !no_wrap)
             .then_some((bounds.size.width - gutter_width - px(2.0)).max(px(1.0)));
@@ -938,36 +1038,92 @@ impl TextField {
         let selection = self.buffer.selection_utf8();
         let marked = self.buffer.marked_range_utf8();
         let caret = self.buffer.cursor_utf8();
-        let base_y = if no_wrap && focused && self.follow_caret {
-            let row = self
-                .code_line_starts
-                .partition_point(|&start| start <= caret)
-                .saturating_sub(1);
-            let y = line_height * row as f32;
-            self.scroll_y
-                .max(y + line_height - bounds.size.height)
-                .min(y)
-        } else {
-            self.scroll_y
-        };
-        let first_row = if no_wrap {
-            ((f32::from(base_y) / f32::from(line_height)) as usize)
+
+        let wrapped_virtualized =
+            !no_wrap && self.buffer.is_multiline() && !is_empty && total_lines > 120;
+        let mut wrapped_tail_height = px(0.0);
+
+        let (base_y, first_row, visible_rows, mut start, mut top) = if no_wrap {
+            let base_y = if focused && self.follow_caret {
+                let row = self
+                    .code_line_starts
+                    .partition_point(|&s| s <= caret)
+                    .saturating_sub(1);
+                let y = line_height * row as f32;
+                self.scroll_y
+                    .max(y + line_height - bounds.size.height)
+                    .min(y)
+            } else {
+                self.scroll_y
+            };
+            let first_row = ((f32::from(base_y) / f32::from(line_height)) as usize)
                 .saturating_sub(2)
-                .min(self.code_line_starts.len() - 1)
+                .min(total_lines - 1);
+            let visible_rows =
+                (f32::from(bounds.size.height) / f32::from(line_height)).ceil() as usize + 6;
+            (
+                base_y,
+                first_row,
+                visible_rows,
+                self.code_line_starts[first_row],
+                line_height * first_row as f32,
+            )
+        } else if wrapped_virtualized {
+            let wrap_w = wrap.unwrap_or(bounds.size.width);
+            let approx_cols =
+                ((f32::from(wrap_w) / (f32::from(font_size) * 0.62)).floor() as usize).max(16);
+            let mut est_tops = Vec::with_capacity(total_lines + 1);
+            let mut acc = px(0.0);
+            est_tops.push(acc);
+            for idx in 0..total_lines {
+                let line_start = self.code_line_starts[idx];
+                let line_end = self
+                    .code_line_starts
+                    .get(idx + 1)
+                    .map_or(display.len(), |&next| next.saturating_sub(1));
+                let line_len = line_end.saturating_sub(line_start).min(8192);
+                let visual_rows = (line_len.saturating_sub(1) / approx_cols) + 1;
+                acc += line_height * visual_rows as f32;
+                est_tops.push(acc);
+            }
+            let total_est = acc;
+            let caret_row = self
+                .code_line_starts
+                .partition_point(|&s| s <= caret)
+                .saturating_sub(1)
+                .min(total_lines - 1);
+            let base_y = if focused && self.follow_caret {
+                let cy = est_tops[caret_row];
+                let ch = (est_tops[caret_row + 1] - cy).max(line_height);
+                self.scroll_y
+                    .max(cy + ch - bounds.size.height)
+                    .min(cy)
+                    .max(px(0.0))
+            } else {
+                self.scroll_y
+            };
+            let overscan = line_height * 4.0;
+            let min_y = (base_y - overscan).max(px(0.0));
+            let max_y = base_y + bounds.size.height + overscan;
+            let first_row = est_tops
+                .partition_point(|&y| y < min_y)
+                .saturating_sub(1)
+                .min(total_lines - 1);
+            let last_row = est_tops
+                .partition_point(|&y| y <= max_y)
+                .clamp(first_row + 1, total_lines);
+            wrapped_tail_height = (total_est - est_tops[last_row]).max(px(0.0));
+            (
+                base_y,
+                first_row,
+                last_row - first_row,
+                self.code_line_starts[first_row],
+                est_tops[first_row],
+            )
         } else {
-            0
+            (self.scroll_y, 0, usize::MAX, 0, px(0.0))
         };
-        let visible_rows = if no_wrap {
-            (f32::from(bounds.size.height) / f32::from(line_height)).ceil() as usize + 6
-        } else {
-            usize::MAX
-        };
-        let mut start = if no_wrap {
-            self.code_line_starts[first_row]
-        } else {
-            0
-        };
-        let mut top = line_height * first_row as f32;
+
         let mut lines = Vec::new();
 
         for (row, full) in display
@@ -1074,7 +1230,9 @@ impl TextField {
             start += full.len() + 1;
         }
         if no_wrap {
-            top = line_height * self.code_line_starts.len() as f32;
+            top = line_height * total_lines as f32;
+        } else if wrapped_virtualized {
+            top += wrapped_tail_height;
         }
 
         let content_width = if no_wrap {
@@ -1087,9 +1245,78 @@ impl TextField {
         } else {
             bounds.size.width
         };
+
+        let (gutter_lines, blame_lines) = if self.code_editor {
+            let ui_font = window.text_style().font();
+            let mut gutters = Vec::with_capacity(lines.len());
+            let mut blames = Vec::new();
+            for field_line in &lines {
+                let number = self
+                    .code_line_starts
+                    .partition_point(|&offset| offset <= field_line.start);
+                let gutter_marker = self.code_markers.get(&number).copied();
+                let bookmark = self.code_bookmarks.contains(&number);
+                let num_str = number.to_string();
+                let num_len = num_str.len();
+                let shaped_number = window.text_system().shape_line(
+                    num_str.into(),
+                    px(11.0),
+                    &[TextRun {
+                        len: num_len,
+                        font: ui_font.clone(),
+                        color: if bookmark {
+                            palette.primary.gpui()
+                        } else {
+                            palette.muted.gpui()
+                        }
+                        .into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    }],
+                    None,
+                );
+                gutters.push(GutterLineLayout {
+                    top: field_line.top,
+                    marker: gutter_marker,
+                    shaped_number,
+                });
+                if !self.code_blame.is_empty()
+                    && let Ok(index) = self
+                        .code_blame
+                        .binary_search_by_key(&number, |(line, _)| *line)
+                {
+                    let text = self.code_blame[index].1.clone();
+                    let text_len = text.len();
+                    let shaped = window.text_system().shape_line(
+                        text.into(),
+                        px(10.0),
+                        &[TextRun {
+                            len: text_len,
+                            font: ui_font.clone(),
+                            color: palette.muted.gpui().into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                        None,
+                    );
+                    blames.push(BlameLineLayout {
+                        top: field_line.top,
+                        shaped,
+                    });
+                }
+            }
+            (gutters, blames)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
         let mut layout = FieldLayout {
             bounds,
             lines,
+            gutter_lines,
+            blame_lines,
             pan: point(px(0.0), px(0.0)),
             line_height,
             content_height: top,
@@ -1187,6 +1414,7 @@ impl EntityInputHandler for TextField {
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.buffer.unmark_text();
         self.layout = None;
+        self.layout_key = None;
         cx.notify();
     }
 
@@ -1296,11 +1524,24 @@ impl Render for TextField {
 
         let text_canvas = canvas(
             move |bounds, window, cx| {
-                measure_entity
-                    .read(cx)
-                    .build_layout(bounds, is_focused, window)
+                let field = measure_entity.read(cx);
+                let key = field.make_layout_key(bounds, is_focused, window);
+                if field.layout_key.as_ref() == Some(&key)
+                    && let Some(cached) = field.layout.as_ref()
+                {
+                    return (Arc::clone(cached), None);
+                }
+                let built = Arc::new(field.build_layout(bounds, is_focused, window));
+                let mut final_key = key;
+                if field.buffer.is_multiline() {
+                    final_key.scroll_y_bits = f32::from(built.pan.y).to_bits();
+                }
+                if field.code_editor {
+                    final_key.code_pan_x_bits = f32::from(built.pan.x).to_bits();
+                }
+                (built, Some(final_key))
             },
-            move |bounds, layout, window, cx| {
+            move |bounds, (layout, new_layout_key), window, cx| {
                 let (focus_handle, show_caret, caret_pos) = {
                     let field = paint_entity.read(cx);
                     let sel_empty = field.buffer.selection_utf8().is_empty();
@@ -1364,26 +1605,6 @@ impl Render for TextField {
                         point(bounds.origin.x - px(48.0), bounds.origin.y),
                         size(px(47.0), bounds.size.height),
                     );
-                    let numbers: Vec<_> = layout
-                        .lines
-                        .iter()
-                        .filter_map(|line| {
-                            let y = origin.y + line.top;
-                            (y + layout.line_height > bounds.top() && y < bounds.bottom()).then(
-                                || {
-                                    let number = field
-                                        .code_line_starts
-                                        .partition_point(|&offset| offset <= line.start);
-                                    (
-                                        y,
-                                        number,
-                                        field.code_markers.get(&number).copied(),
-                                        field.code_bookmarks.contains(&number),
-                                    )
-                                },
-                            )
-                        })
-                        .collect();
                     let whitespace: Vec<_> = if field.code_whitespace {
                         layout
                             .lines
@@ -1423,45 +1644,40 @@ impl Render for TextField {
                     } else {
                         Vec::new()
                     };
-                    let annotations: Vec<_> = if field.code_blame.is_empty() {
-                        Vec::new()
-                    } else {
-                        numbers
-                            .iter()
-                            .filter_map(|(y, number, _, _)| {
-                                let index = field
-                                    .code_blame
-                                    .binary_search_by_key(number, |(line, _)| *line)
-                                    .ok()?;
-                                Some((*y, field.code_blame[index].1.clone()))
-                            })
-                            .collect()
-                    };
-                    window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                        for (point, tab) in whitespace {
-                            window.paint_quad(fill(
-                                Bounds::new(point, size(px(if tab { 5.0 } else { 2.0 }), px(1.0))),
-                                palette.subtle.gpui(),
-                            ));
-                        }
-                    });
+                    if !whitespace.is_empty() {
+                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                            for (point, tab) in whitespace {
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point,
+                                        size(px(if tab { 5.0 } else { 2.0 }), px(1.0)),
+                                    ),
+                                    palette.subtle.gpui(),
+                                ));
+                            }
+                        });
+                    }
                     window.with_content_mask(Some(ContentMask { bounds: gutter }), |window| {
-                        let style = window.text_style();
-                        let font = style.font();
-                        for (y, number, marker, bookmark) in numbers {
-                            let color = match marker {
-                                Some(gitrust_core::GutterMarkerKind::Added) => {
-                                    palette.success.gpui()
-                                }
-                                Some(gitrust_core::GutterMarkerKind::Deleted) => {
-                                    palette.danger.gpui()
-                                }
-                                Some(gitrust_core::GutterMarkerKind::Modified) => {
-                                    palette.primary.gpui()
-                                }
-                                None => palette.border.gpui(),
-                            };
-                            if marker.is_some() {
+                        for entry in &layout.gutter_lines {
+                            let y = origin.y + entry.top;
+                            if y >= bounds.bottom() {
+                                break;
+                            }
+                            if y + layout.line_height <= bounds.top() {
+                                continue;
+                            }
+                            if let Some(marker) = entry.marker {
+                                let color = match marker {
+                                    gitrust_core::GutterMarkerKind::Added => {
+                                        palette.success.gpui()
+                                    }
+                                    gitrust_core::GutterMarkerKind::Deleted => {
+                                        palette.danger.gpui()
+                                    }
+                                    gitrust_core::GutterMarkerKind::Modified => {
+                                        palette.primary.gpui()
+                                    }
+                                };
                                 window.paint_quad(fill(
                                     Bounds::new(
                                         point(gutter.origin.x, y),
@@ -1470,28 +1686,8 @@ impl Render for TextField {
                                     color,
                                 ));
                             }
-                            let number = number.to_string();
-                            let len = number.len();
-                            let line_number = window.text_system().shape_line(
-                                number.into(),
-                                px(11.0),
-                                &[TextRun {
-                                    len,
-                                    font: font.clone(),
-                                    color: if bookmark {
-                                        palette.primary.gpui()
-                                    } else {
-                                        palette.muted.gpui()
-                                    }
-                                    .into(),
-                                    background_color: None,
-                                    underline: None,
-                                    strikethrough: None,
-                                }],
-                                None,
-                            );
-                            let _ = line_number.paint(
-                                point(bounds.origin.x - px(12.0) - line_number.width, y),
+                            let _ = entry.shaped_number.paint(
+                                point(bounds.origin.x - px(12.0) - entry.shaped_number.width, y),
                                 layout.line_height,
                                 TextAlign::Left,
                                 None,
@@ -1500,7 +1696,7 @@ impl Render for TextField {
                             );
                         }
                     });
-                    if !annotations.is_empty() && bounds.size.width >= px(320.0) {
+                    if !layout.blame_lines.is_empty() && bounds.size.width >= px(320.0) {
                         let left = bounds.right() - px(120.0);
                         let rail = Bounds::new(
                             point(left, bounds.top()),
@@ -1508,23 +1704,15 @@ impl Render for TextField {
                         );
                         window.with_content_mask(Some(ContentMask { bounds: rail }), |window| {
                             window.paint_quad(fill(rail, palette.chrome.gpui()));
-                            let style = window.text_style();
-                            for (y, text) in annotations {
-                                let len = text.len();
-                                let annotation = window.text_system().shape_line(
-                                    text.into(),
-                                    px(10.0),
-                                    &[TextRun {
-                                        len,
-                                        font: style.font(),
-                                        color: palette.muted.gpui().into(),
-                                        background_color: None,
-                                        underline: None,
-                                        strikethrough: None,
-                                    }],
-                                    None,
-                                );
-                                let _ = annotation.paint(
+                            for blame in &layout.blame_lines {
+                                let y = origin.y + blame.top;
+                                if y >= bounds.bottom() {
+                                    break;
+                                }
+                                if y + layout.line_height <= bounds.top() {
+                                    continue;
+                                }
+                                let _ = blame.shaped.paint(
                                     point(left + px(5.0), y),
                                     layout.line_height,
                                     TextAlign::Left,
@@ -1537,16 +1725,20 @@ impl Render for TextField {
                     }
                 }
 
-                let new_scroll_y = layout.pan.y;
-                paint_entity.update(cx, |field, _| {
-                    if field.buffer.is_multiline() {
-                        field.scroll_y = new_scroll_y;
-                    }
-                    if code_editor {
-                        field.code_pan_x = layout.pan.x;
-                    }
-                    field.layout = Some(layout);
-                });
+                if let Some(new_key) = new_layout_key {
+                    let new_scroll_y = layout.pan.y;
+                    let new_pan_x = layout.pan.x;
+                    paint_entity.update(cx, |field, _| {
+                        if field.buffer.is_multiline() {
+                            field.scroll_y = new_scroll_y;
+                        }
+                        if code_editor {
+                            field.code_pan_x = new_pan_x;
+                        }
+                        field.layout = Some(layout);
+                        field.layout_key = Some(new_key);
+                    });
+                }
             },
         );
 
@@ -1797,6 +1989,7 @@ impl Render for TextField {
                 if !this.code_bookmarks.remove(&line) {
                     this.code_bookmarks.insert(line);
                 }
+                this.decorations_rev = this.decorations_rev.wrapping_add(1);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &CodeNextBookmark, window, cx| {

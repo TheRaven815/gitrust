@@ -6,6 +6,11 @@
 //! - Fixed bottom strip: active `Upstream` (1-click connect when unbound) + last `Fetched` time.
 
 #[cfg(feature = "gui")]
+use std::collections::{BTreeMap, BTreeSet};
+#[cfg(feature = "gui")]
+use std::sync::Arc;
+
+#[cfg(feature = "gui")]
 use gpui::{
     Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
@@ -23,6 +28,8 @@ use crate::components::overlays::{CommandId, ContextMenuItem};
 #[cfg(feature = "gui")]
 use crate::components::ui_icons::{UiIcon, render_ui_icon};
 #[cfg(feature = "gui")]
+use crate::components::virtual_list::build_virtual_list;
+#[cfg(feature = "gui")]
 use crate::fuzzy::fuzzy_match;
 #[cfg(feature = "gui")]
 use crate::icons::icon_for_path;
@@ -33,10 +40,93 @@ use crate::theme::{ColorToken, active_palette};
 #[cfg(feature = "gui")]
 use crate::workspace::model::{
     ActivityRailTab, BranchEntry, CenterTab, ChangesListLayout, EffectiveLayout, FileChangeStatus,
-    RefKind, SidebarTab, group_branches_by_folder,
+    RefKind, SidebarTab,
 };
 #[cfg(feature = "gui")]
 use crate::workspace::{CockpitWorkspace, DragTarget};
+
+#[cfg(feature = "gui")]
+enum BranchDrawerRow {
+    SectionHeader {
+        title: &'static str,
+        count: usize,
+    },
+    FolderHeader {
+        folder: String,
+        count: usize,
+        collapsed: bool,
+    },
+    Branch {
+        branch_idx: usize,
+        indented: bool,
+    },
+}
+
+#[cfg(feature = "gui")]
+enum ChangesRow {
+    ClassicHeader {
+        staged: bool,
+        count: usize,
+        open: bool,
+    },
+    Directory {
+        name: String,
+        full_path: String,
+        depth: usize,
+        check_state: TriCheckState,
+        collapsed: bool,
+    },
+    File {
+        entry_idx: usize,
+        depth: usize,
+        classic_section_staged: Option<bool>,
+    },
+}
+
+#[cfg(feature = "gui")]
+fn flatten_status_tree_nodes(
+    nodes: &[StatusTreeNode],
+    depth: usize,
+    collapsed_dirs: &BTreeSet<String>,
+    classic_section_staged: Option<bool>,
+    out: &mut Vec<ChangesRow>,
+) {
+    for node in nodes {
+        match node {
+            StatusTreeNode::Directory {
+                name,
+                full_path,
+                check_state,
+                children,
+            } => {
+                let collapsed = collapsed_dirs.contains(full_path);
+                out.push(ChangesRow::Directory {
+                    name: name.clone(),
+                    full_path: full_path.clone(),
+                    depth,
+                    check_state: *check_state,
+                    collapsed,
+                });
+                if !collapsed {
+                    flatten_status_tree_nodes(
+                        children,
+                        depth + 1,
+                        collapsed_dirs,
+                        classic_section_staged,
+                        out,
+                    );
+                }
+            }
+            StatusTreeNode::File { entry_index, .. } => {
+                out.push(ChangesRow::File {
+                    entry_idx: *entry_index,
+                    depth,
+                    classic_section_staged,
+                });
+            }
+        }
+    }
+}
 
 #[cfg(feature = "gui")]
 impl CockpitWorkspace {
@@ -873,10 +963,11 @@ impl CockpitWorkspace {
         let strings = UiStrings::for_locale(active_locale());
         let query = self.sidebar.branch_filter_input.read(cx).text().to_string();
 
-        let filtered: Vec<&BranchEntry> = self
+        let filtered: Vec<(usize, &BranchEntry)> = self
             .branches
             .iter()
-            .filter(|b| {
+            .enumerate()
+            .filter(|(_, b)| {
                 if self.sidebar.branches_favorites_only && !b.favorite {
                     return false;
                 }
@@ -887,27 +978,27 @@ impl CockpitWorkspace {
             })
             .collect();
 
-        let favorites: Vec<&BranchEntry> =
-            filtered.iter().copied().filter(|b| b.favorite).collect();
-        let heads: Vec<&BranchEntry> = filtered
+        let favorites: Vec<(usize, &BranchEntry)> =
+            filtered.iter().copied().filter(|(_, b)| b.favorite).collect();
+        let heads: Vec<(usize, &BranchEntry)> = filtered
             .iter()
             .copied()
-            .filter(|b| b.kind == RefKind::Head)
+            .filter(|(_, b)| b.kind == RefKind::Head)
             .collect();
-        let locals: Vec<&BranchEntry> = filtered
+        let locals: Vec<(usize, &BranchEntry)> = filtered
             .iter()
             .copied()
-            .filter(|b| b.kind == RefKind::Local)
+            .filter(|(_, b)| b.kind == RefKind::Local)
             .collect();
-        let remotes: Vec<&BranchEntry> = filtered
+        let remotes: Vec<(usize, &BranchEntry)> = filtered
             .iter()
             .copied()
-            .filter(|b| b.kind == RefKind::Remote)
+            .filter(|(_, b)| b.kind == RefKind::Remote)
             .collect();
-        let tags: Vec<&BranchEntry> = filtered
+        let tags: Vec<(usize, &BranchEntry)> = filtered
             .iter()
             .copied()
-            .filter(|b| b.kind == RefKind::Tag)
+            .filter(|(_, b)| b.kind == RefKind::Tag)
             .collect();
 
         let header = div()
@@ -1103,80 +1194,78 @@ impl CockpitWorkspace {
         drawer = drawer.child(header);
 
         if detached || self.layout.branches_drawer_open {
-            let mut scroll_list = div()
-                .id(if detached {
-                    "branches-scroll-detached"
-                } else {
-                    "branches-scroll-docked"
-                })
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .overflow_y_scroll();
-
-            if filtered.is_empty() {
+            let scroll_list = if filtered.is_empty() {
                 let active_lang = active_locale();
-                scroll_list = scroll_list.child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(8.0))
-                        .text_xs()
-                        .text_color(palette.subtle.gpui())
-                        .child(if self.branches.is_empty() {
-                            if active_lang == Locale::Tr {
-                                "Henüz branch veya etiket yok (ilk commit bekleniyor)."
-                            } else {
-                                "No branches or tags yet (awaiting initial commit)."
-                            }
+                div()
+                    .id(if detached {
+                        "branches-scroll-detached"
+                    } else {
+                        "branches-scroll-docked"
+                    })
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(px(6.0))
+                    .py(px(8.0))
+                    .text_xs()
+                    .text_color(palette.subtle.gpui())
+                    .child(if self.branches.is_empty() {
+                        if active_lang == Locale::Tr {
+                            "Henüz branch veya etiket yok (ilk commit bekleniyor)."
                         } else {
-                            strings.no_matches
-                        }),
-                );
+                            "No branches or tags yet (awaiting initial commit)."
+                        }
+                    } else {
+                        strings.no_matches
+                    })
+                    .into_any_element()
             } else {
-                if !favorites.is_empty() {
-                    scroll_list = scroll_list.child(self.render_branch_section(
-                        "fav",
-                        strings.section_favorites,
-                        &favorites,
-                        cx,
-                    ));
-                }
-                if !heads.is_empty() {
-                    scroll_list = scroll_list.child(self.render_branch_section(
-                        "head",
-                        strings.section_head,
-                        &heads,
-                        cx,
-                    ));
-                }
-                if !locals.is_empty() {
-                    scroll_list = scroll_list.child(self.render_branch_section(
-                        "local",
-                        strings.section_local,
-                        &locals,
-                        cx,
-                    ));
-                }
-                if !remotes.is_empty() {
-                    scroll_list = scroll_list.child(self.render_branch_section(
-                        "remote",
-                        strings.section_remote,
-                        &remotes,
-                        cx,
-                    ));
-                }
-                if !tags.is_empty() {
-                    scroll_list = scroll_list.child(self.render_branch_section(
-                        "tags",
-                        strings.section_tags,
-                        &tags,
-                        cx,
-                    ));
-                }
-            }
+                let mut rows = Vec::with_capacity(filtered.len() + 16);
+                self.push_branch_section_rows(strings.section_favorites, &favorites, &mut rows);
+                self.push_branch_section_rows(strings.section_head, &heads, &mut rows);
+                self.push_branch_section_rows(strings.section_local, &locals, &mut rows);
+                self.push_branch_section_rows(strings.section_remote, &remotes, &mut rows);
+                self.push_branch_section_rows(strings.section_tags, &tags, &mut rows);
+                let row_count = rows.len();
+                let rows_arc = Arc::new(rows);
+                let list_state = if detached {
+                    &self.sidebar.branches_detached_list_state
+                } else {
+                    &self.sidebar.branches_docked_list_state
+                };
+                div()
+                    .id(if detached {
+                        "branches-scroll-detached"
+                    } else {
+                        "branches-scroll-docked"
+                    })
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(build_virtual_list(
+                        if detached {
+                            "branches-vlist-detached"
+                        } else {
+                            "branches-vlist-docked"
+                        },
+                        row_count,
+                        list_state,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                            let mut items = Vec::with_capacity(range.len());
+                            for row_idx in range {
+                                let Some(row) = rows_arc.get(row_idx) else {
+                                    continue;
+                                };
+                                items.push(this.render_branch_drawer_row(
+                                    row_idx, row, detached, cx,
+                                ));
+                            }
+                            items
+                        }),
+                    ))
+                    .into_any_element()
+            };
 
             let is_tr = active_locale() == Locale::Tr;
             let fav_only = self.sidebar.branches_favorites_only;
@@ -1375,82 +1464,144 @@ impl CockpitWorkspace {
         drawer
     }
 
-    #[allow(clippy::too_many_lines)]
-    fn render_branch_section(
+    fn push_branch_section_rows(
         &self,
-        key_prefix: &'static str,
         title: &'static str,
-        entries: &[&BranchEntry],
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let palette = active_palette();
-        let groups = if self.sidebar.branches_group_by_slash {
-            group_branches_by_folder(entries)
-        } else {
-            vec![crate::workspace::model::BranchFolderGroup {
-                folder: None,
-                items: entries.to_vec(),
-            }]
-        };
+        entries: &[(usize, &BranchEntry)],
+        out: &mut Vec<BranchDrawerRow>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        out.push(BranchDrawerRow::SectionHeader {
+            title,
+            count: entries.len(),
+        });
+        if !self.sidebar.branches_group_by_slash {
+            for &(branch_idx, _) in entries {
+                out.push(BranchDrawerRow::Branch {
+                    branch_idx,
+                    indented: false,
+                });
+            }
+            return;
+        }
 
-        let mut section = div().flex().flex_col().gap(px(1.0)).child(
-            div()
+        let mut root_items: Vec<usize> = Vec::new();
+        let mut folders: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for &(branch_idx, entry) in entries {
+            match entry.split_folder() {
+                (Some(folder), _) => folders.entry(folder.to_string()).or_default().push(branch_idx),
+                (None, _) => root_items.push(branch_idx),
+            }
+        }
+        for branch_idx in root_items {
+            out.push(BranchDrawerRow::Branch {
+                branch_idx,
+                indented: false,
+            });
+        }
+        for (folder, items) in folders {
+            let collapsed = self.sidebar.collapsed_branch_folders.contains(&folder);
+            out.push(BranchDrawerRow::FolderHeader {
+                folder,
+                count: items.len(),
+                collapsed,
+            });
+            if !collapsed {
+                for branch_idx in items {
+                    out.push(BranchDrawerRow::Branch {
+                        branch_idx,
+                        indented: true,
+                    });
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_branch_drawer_row(
+        &self,
+        row_idx: usize,
+        row: &BranchDrawerRow,
+        detached: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let palette = active_palette();
+        let id_prefix: &'static str = if detached { "br-det" } else { "br-doc" };
+        match row {
+            BranchDrawerRow::SectionHeader { title, count } => div()
+                .w_full()
+                .h(px(22.0))
                 .px(px(4.0))
+                .flex()
+                .items_end()
+                .pb(px(2.0))
                 .text_size(px(10.5))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(palette.subtle.gpui())
-                .child(format!("{title} ({})", entries.len())),
-        );
-
-        for (g_idx, group) in groups.into_iter().enumerate() {
-            if let Some(folder) = &group.folder {
-                let collapsed = self.sidebar.collapsed_branch_folders.contains(folder);
+                .child(format!("{title} ({count})"))
+                .into_any_element(),
+            BranchDrawerRow::FolderHeader {
+                folder,
+                count,
+                collapsed,
+            } => {
                 let folder_key = folder.clone();
-                section = section.child(
-                    div()
-                        .id((key_prefix, g_idx * 1000))
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .hover(|s| s.bg(palette.hover.gpui()))
-                        .text_xs()
-                        .text_color(palette.muted.gpui())
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if !this.sidebar.collapsed_branch_folders.remove(&folder_key) {
-                                    this.sidebar
-                                        .collapsed_branch_folders
-                                        .insert(folder_key.clone());
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(render_ui_icon(
-                            if collapsed {
-                                UiIcon::ChevronRight
-                            } else {
-                                UiIcon::ChevronDown
-                            },
-                            10.0,
-                            palette.muted.gpui(),
-                        ))
-                        .child(format!("{folder}/ ({})", group.items.len())),
-                );
-                if collapsed {
-                    continue;
-                }
+                let is_collapsed = *collapsed;
+                div()
+                    .w_full()
+                    .h(px(22.0))
+                    .pb(px(1.0))
+                    .child(
+                        div()
+                            .id((id_prefix, row_idx * 2))
+                            .w_full()
+                            .h_full()
+                            .px(px(6.0))
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .text_xs()
+                            .text_color(palette.muted.gpui())
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if !this.sidebar.collapsed_branch_folders.remove(&folder_key) {
+                                        this.sidebar
+                                            .collapsed_branch_folders
+                                            .insert(folder_key.clone());
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(render_ui_icon(
+                                if is_collapsed {
+                                    UiIcon::ChevronRight
+                                } else {
+                                    UiIcon::ChevronDown
+                                },
+                                10.0,
+                                palette.muted.gpui(),
+                            ))
+                            .child(format!("{folder}/ ({count})")),
+                    )
+                    .into_any_element()
             }
-
-            for (i_idx, branch) in group.items.into_iter().enumerate() {
+            BranchDrawerRow::Branch {
+                branch_idx,
+                indented,
+            } => {
+                let Some(branch) = self.branches.get(*branch_idx) else {
+                    return div().w_full().h(px(22.0)).into_any_element();
+                };
                 let branch_name = branch.name.clone();
                 let branch_name_star = branch.name.clone();
                 let (_, leaf) = branch.split_folder();
-                let indent = if group.folder.is_some() { 12.0 } else { 5.0 };
+                let indent = if *indented { 12.0 } else { 5.0 };
                 let is_head = branch.kind == RefKind::Head;
                 let is_remote = branch.kind == RefKind::Remote;
                 let is_tag = branch.kind == RefKind::Tag;
@@ -1557,88 +1708,68 @@ impl CockpitWorkspace {
                 let b_behind = branch.behind;
                 let b_upstream = branch.upstream.clone();
                 let b_gone = branch.upstream_gone;
-                section = section.child(
-                    div()
-                        .id((key_prefix, g_idx * 1000 + i_idx + 1))
-                        .pl(px(indent))
-                        .pr(px(5.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(if is_head {
-                            palette.select_soft.gpui()
-                        } else {
-                            gpui::rgba(0x0000_0000)
-                        })
-                        .hover(|s| s.bg(palette.hover.gpui()))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(4.0))
-                        .cursor_pointer()
-                        .on_hover(move |hovered, _, cx| {
-                            let hint = hovered.then(|| hover_hint.clone());
-                            status_bar_hover.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                if this.sidebar.branches_click_filters_log {
-                                    this.center_tab = CenterTab::Log;
-                                    this.execute_command(
-                                        CommandId::SetHistoryScope(
-                                            gitrust_core::HistoryScope::Ref(branch_name.clone()),
-                                        ),
-                                        window,
-                                        cx,
-                                    );
-                                } else {
-                                    this.checkout_branch(&branch_name, cx);
-                                }
-                            }),
-                        )
-                        .on_mouse_down(MouseButton::Right, {
-                            let bname = branch.name.clone();
-                            let bkind = branch.kind;
-                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                                let x: f32 = ev.position.x.into();
-                                let y: f32 = ev.position.y.into();
-                                let loc = active_locale();
-                                let mut items = Vec::new();
-                                if bkind == RefKind::Tag {
-                                    items.push(ContextMenuItem::Action {
-                                        id: CommandId::PushTag(bname.clone()),
-                                        label: if loc == Locale::Tr {
-                                            "Etiketi Remote'a Push Et...".to_string()
-                                        } else {
-                                            "Push Tag to Remote...".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: false,
-                                        enabled: true,
-                                        subtitle: None,
-                                        checked: None,
-                                    });
-                                    items.push(ContextMenuItem::Action {
-                                        id: CommandId::DeleteTagConfirm(bname.clone()),
-                                        label: if loc == Locale::Tr {
-                                            "Etiketi Sil...".to_string()
-                                        } else {
-                                            "Delete Tag...".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: true,
-                                        enabled: true,
-                                        subtitle: None,
-                                        checked: None,
-                                    });
-                                } else {
-                                    if bkind == RefKind::Local {
+                div()
+                    .w_full()
+                    .h(px(22.0))
+                    .pb(px(1.0))
+                    .child(
+                        div()
+                            .id((id_prefix, row_idx * 2))
+                            .w_full()
+                            .h_full()
+                            .pl(px(indent))
+                            .pr(px(5.0))
+                            .rounded(px(4.0))
+                            .bg(if is_head {
+                                palette.select_soft.gpui()
+                            } else {
+                                gpui::rgba(0x0000_0000)
+                            })
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .cursor_pointer()
+                            .on_hover(move |hovered, _, cx| {
+                                let hint = hovered.then(|| hover_hint.clone());
+                                status_bar_hover
+                                    .update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    if this.sidebar.branches_click_filters_log {
+                                        this.center_tab = CenterTab::Log;
+                                        this.execute_command(
+                                            CommandId::SetHistoryScope(
+                                                gitrust_core::HistoryScope::Ref(
+                                                    branch_name.clone(),
+                                                ),
+                                            ),
+                                            window,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.checkout_branch(&branch_name, cx);
+                                    }
+                                }),
+                            )
+                            .on_mouse_down(MouseButton::Right, {
+                                let bname = branch.name.clone();
+                                let bkind = branch.kind;
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    let x: f32 = ev.position.x.into();
+                                    let y: f32 = ev.position.y.into();
+                                    let loc = active_locale();
+                                    let mut items = Vec::new();
+                                    if bkind == RefKind::Tag {
                                         items.push(ContextMenuItem::Action {
-                                            id: CommandId::CheckoutBranch(bname.clone()),
+                                            id: CommandId::PushTag(bname.clone()),
                                             label: if loc == Locale::Tr {
-                                                "Branch'e Geç (Checkout)".to_string()
+                                                "Etiketi Remote'a Push Et...".to_string()
                                             } else {
-                                                "Checkout Branch".to_string()
+                                                "Push Tag to Remote...".to_string()
                                             },
                                             shortcut: None,
                                             danger: false,
@@ -1646,15 +1777,27 @@ impl CockpitWorkspace {
                                             subtitle: None,
                                             checked: None,
                                         });
-                                        if b_behind > 0 && b_upstream.is_some() && !b_gone {
+                                        items.push(ContextMenuItem::Action {
+                                            id: CommandId::DeleteTagConfirm(bname.clone()),
+                                            label: if loc == Locale::Tr {
+                                                "Etiketi Sil...".to_string()
+                                            } else {
+                                                "Delete Tag...".to_string()
+                                            },
+                                            shortcut: None,
+                                            danger: true,
+                                            enabled: true,
+                                            subtitle: None,
+                                            checked: None,
+                                        });
+                                    } else {
+                                        if bkind == RefKind::Local {
                                             items.push(ContextMenuItem::Action {
-                                                id: CommandId::FastForwardBranchInPlace(
-                                                    bname.clone(),
-                                                ),
+                                                id: CommandId::CheckoutBranch(bname.clone()),
                                                 label: if loc == Locale::Tr {
-                                                    "Checkout Olmadan Fast-Forward Pull".to_string()
+                                                    "Branch'e Geç (Checkout)".to_string()
                                                 } else {
-                                                    "Fast-Forward Pull (No Checkout)".to_string()
+                                                    "Checkout Branch".to_string()
                                                 },
                                                 shortcut: None,
                                                 danger: false,
@@ -1662,50 +1805,16 @@ impl CockpitWorkspace {
                                                 subtitle: None,
                                                 checked: None,
                                             });
-                                        }
-                                        if b_ahead > 0 || b_upstream.is_none() {
-                                            items.push(ContextMenuItem::Action {
-                                                id: CommandId::PushBranchInPlace(bname.clone()),
-                                                label: if loc == Locale::Tr {
-                                                    "Checkout Olmadan Push Et".to_string()
-                                                } else {
-                                                    "Push Branch (No Checkout)".to_string()
-                                                },
-                                                shortcut: None,
-                                                danger: false,
-                                                enabled: true,
-                                                subtitle: None,
-                                                checked: None,
-                                            });
-                                        }
-                                    } else if bkind == RefKind::Remote {
-                                        match &matching_local_menu {
-                                            Some((local, false)) => {
+                                            if b_behind > 0 && b_upstream.is_some() && !b_gone {
                                                 items.push(ContextMenuItem::Action {
-                                                    id: CommandId::CheckoutBranch(local.clone()),
-                                                    label: if loc == Locale::Tr {
-                                                        format!("Yerel '{local}' Dalına Geç")
-                                                    } else {
-                                                        format!("Switch to Local '{local}'")
-                                                    },
-                                                    shortcut: None,
-                                                    danger: false,
-                                                    enabled: true,
-                                                    subtitle: None,
-                                                    checked: None,
-                                                });
-                                            }
-                                            Some((_, true)) => {}
-                                            None => {
-                                                items.push(ContextMenuItem::Action {
-                                                    id: CommandId::OpenCreateBranchFromRemote(
+                                                    id: CommandId::FastForwardBranchInPlace(
                                                         bname.clone(),
                                                     ),
                                                     label: if loc == Locale::Tr {
-                                                        "Bu Uzak Daldan Yerel Dal Oluştur..."
+                                                        "Checkout Olmadan Fast-Forward Pull"
                                                             .to_string()
                                                     } else {
-                                                        "Create Local Branch from Remote..."
+                                                        "Fast-Forward Pull (No Checkout)"
                                                             .to_string()
                                                     },
                                                     shortcut: None,
@@ -1715,19 +1824,123 @@ impl CockpitWorkspace {
                                                     checked: None,
                                                 });
                                             }
+                                            if b_ahead > 0 || b_upstream.is_none() {
+                                                items.push(ContextMenuItem::Action {
+                                                    id: CommandId::PushBranchInPlace(bname.clone()),
+                                                    label: if loc == Locale::Tr {
+                                                        "Checkout Olmadan Push Et".to_string()
+                                                    } else {
+                                                        "Push Branch (No Checkout)".to_string()
+                                                    },
+                                                    shortcut: None,
+                                                    danger: false,
+                                                    enabled: true,
+                                                    subtitle: None,
+                                                    checked: None,
+                                                });
+                                            }
+                                        } else if bkind == RefKind::Remote {
+                                            match &matching_local_menu {
+                                                Some((local, false)) => {
+                                                    items.push(ContextMenuItem::Action {
+                                                        id: CommandId::CheckoutBranch(
+                                                            local.clone(),
+                                                        ),
+                                                        label: if loc == Locale::Tr {
+                                                            format!("Yerel '{local}' Dalına Geç")
+                                                        } else {
+                                                            format!("Switch to Local '{local}'")
+                                                        },
+                                                        shortcut: None,
+                                                        danger: false,
+                                                        enabled: true,
+                                                        subtitle: None,
+                                                        checked: None,
+                                                    });
+                                                }
+                                                Some((_, true)) => {}
+                                                None => {
+                                                    items.push(ContextMenuItem::Action {
+                                                        id: CommandId::OpenCreateBranchFromRemote(
+                                                            bname.clone(),
+                                                        ),
+                                                        label: if loc == Locale::Tr {
+                                                            "Bu Uzak Daldan Yerel Dal Oluştur..."
+                                                                .to_string()
+                                                        } else {
+                                                            "Create Local Branch from Remote..."
+                                                                .to_string()
+                                                        },
+                                                        shortcut: None,
+                                                        danger: false,
+                                                        enabled: true,
+                                                        subtitle: None,
+                                                        checked: None,
+                                                    });
+                                                }
+                                            }
                                         }
-                                    }
-                                    if bkind == RefKind::Local || bkind == RefKind::Head {
-                                        if let Some(ref up) = b_upstream {
+                                        if bkind == RefKind::Local || bkind == RefKind::Head {
+                                            if let Some(ref up) = b_upstream {
+                                                items.push(ContextMenuItem::Action {
+                                                    id: CommandId::SetBranchUpstream {
+                                                        branch: bname.clone(),
+                                                        upstream: None,
+                                                    },
+                                                    label: if loc == Locale::Tr {
+                                                        format!(
+                                                            "Upstream Bağlantısını Kaldır ({up})"
+                                                        )
+                                                    } else {
+                                                        format!("Unset Upstream ({up})")
+                                                    },
+                                                    shortcut: None,
+                                                    danger: false,
+                                                    enabled: true,
+                                                    subtitle: None,
+                                                    checked: None,
+                                                });
+                                            }
+                                            // Offer matching remote tracking branch as upstream target.
+                                            let candidate_remote = this
+                                                .branches
+                                                .iter()
+                                                .find(|r| {
+                                                    r.kind == RefKind::Remote
+                                                        && r.name
+                                                            .split_once('/')
+                                                            .is_some_and(|(_, tail)| tail == bname)
+                                                })
+                                                .map(|r| r.name.clone());
+                                            if let Some(cand) = candidate_remote
+                                                && b_upstream.as_deref() != Some(cand.as_str())
+                                            {
+                                                items.push(ContextMenuItem::Action {
+                                                    id: CommandId::SetBranchUpstream {
+                                                        branch: bname.clone(),
+                                                        upstream: Some(cand.clone()),
+                                                    },
+                                                    label: if loc == Locale::Tr {
+                                                        format!("Upstream Ayarla → {cand}")
+                                                    } else {
+                                                        format!("Set Upstream → {cand}")
+                                                    },
+                                                    shortcut: None,
+                                                    danger: false,
+                                                    enabled: true,
+                                                    subtitle: None,
+                                                    checked: None,
+                                                });
+                                            }
+                                        }
+                                        if bkind != RefKind::Head {
                                             items.push(ContextMenuItem::Action {
-                                                id: CommandId::SetBranchUpstream {
-                                                    branch: bname.clone(),
-                                                    upstream: None,
-                                                },
+                                                id: CommandId::OpenMergeDialog(Some(bname.clone())),
                                                 label: if loc == Locale::Tr {
-                                                    format!("Upstream Bağlantısını Kaldır ({up})")
+                                                    "Aktif Branch'e Birleştir (Merge)..."
+                                                        .to_string()
                                                 } else {
-                                                    format!("Unset Upstream ({up})")
+                                                    "Merge into Current Branch...".to_string()
                                                 },
                                                 shortcut: None,
                                                 danger: false,
@@ -1735,77 +1948,64 @@ impl CockpitWorkspace {
                                                 subtitle: None,
                                                 checked: None,
                                             });
-                                        }
-                                        // Offer matching remote tracking branch as upstream target.
-                                        let candidate_remote = this
-                                            .branches
-                                            .iter()
-                                            .find(|r| {
-                                                r.kind == RefKind::Remote
-                                                    && r.name
-                                                        .split_once('/')
-                                                        .is_some_and(|(_, tail)| tail == bname)
-                                            })
-                                            .map(|r| r.name.clone());
-                                        if let Some(cand) = candidate_remote
-                                            && b_upstream.as_deref() != Some(cand.as_str())
-                                        {
                                             items.push(ContextMenuItem::Action {
-                                                id: CommandId::SetBranchUpstream {
-                                                    branch: bname.clone(),
-                                                    upstream: Some(cand.clone()),
-                                                },
-                                                label: if loc == Locale::Tr {
-                                                    format!("Upstream Ayarla → {cand}")
-                                                } else {
-                                                    format!("Set Upstream → {cand}")
-                                                },
-                                                shortcut: None,
-                                                danger: false,
-                                                enabled: true,
-                                                subtitle: None,
-                                                checked: None,
-                                            });
-                                        }
-                                    }
-                                    if bkind != RefKind::Head {
-                                        items.push(ContextMenuItem::Action {
-                                            id: CommandId::OpenMergeDialog(Some(bname.clone())),
-                                            label: if loc == Locale::Tr {
-                                                "Aktif Branch'e Birleştir (Merge)...".to_string()
-                                            } else {
-                                                "Merge into Current Branch...".to_string()
-                                            },
-                                            shortcut: None,
-                                            danger: false,
-                                            enabled: true,
-                                            subtitle: None,
-                                            checked: None,
-                                        });
-                                        items.push(ContextMenuItem::Action {
-                                            id: CommandId::OpenStandardRebaseDialog(bname.clone()),
-                                            label: if loc == Locale::Tr {
-                                                "Aktif Branch'i Bunun Üzerine Rebase Et..."
-                                                    .to_string()
-                                            } else {
-                                                "Rebase Current Branch onto Here...".to_string()
-                                            },
-                                            shortcut: None,
-                                            danger: false,
-                                            enabled: true,
-                                            subtitle: None,
-                                            checked: None,
-                                        });
-                                        if bkind == RefKind::Local {
-                                            items.push(ContextMenuItem::Action {
-                                                id: CommandId::CheckoutAndRebaseOntoCurrent(
+                                                id: CommandId::OpenStandardRebaseDialog(
                                                     bname.clone(),
                                                 ),
                                                 label: if loc == Locale::Tr {
-                                                    "Geç ve Aktif Branch Üzerine Rebase Et"
+                                                    "Aktif Branch'i Bunun Üzerine Rebase Et..."
                                                         .to_string()
                                                 } else {
-                                                    "Checkout & Rebase onto Current".to_string()
+                                                    "Rebase Current Branch onto Here...".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: false,
+                                                enabled: true,
+                                                subtitle: None,
+                                                checked: None,
+                                            });
+                                            if bkind == RefKind::Local {
+                                                items.push(ContextMenuItem::Action {
+                                                    id: CommandId::CheckoutAndRebaseOntoCurrent(
+                                                        bname.clone(),
+                                                    ),
+                                                    label: if loc == Locale::Tr {
+                                                        "Geç ve Aktif Branch Üzerine Rebase Et"
+                                                            .to_string()
+                                                    } else {
+                                                        "Checkout & Rebase onto Current".to_string()
+                                                    },
+                                                    shortcut: None,
+                                                    danger: false,
+                                                    enabled: true,
+                                                    subtitle: None,
+                                                    checked: None,
+                                                });
+                                            }
+                                            items.push(ContextMenuItem::Action {
+                                                id: CommandId::OpenInteractiveRebaseDialog(
+                                                    bname.clone(),
+                                                ),
+                                                label: if loc == Locale::Tr {
+                                                    "Üzerine İnteraktif Rebase...".to_string()
+                                                } else {
+                                                    "Interactive Rebase onto Here...".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: false,
+                                                enabled: true,
+                                                subtitle: None,
+                                                checked: None,
+                                            });
+                                            items.push(ContextMenuItem::Action {
+                                                id: CommandId::OpenCompareTab {
+                                                    left: bname.clone(),
+                                                    right: "HEAD".to_string(),
+                                                },
+                                                label: if loc == Locale::Tr {
+                                                    "HEAD ile Karşılaştır".to_string()
+                                                } else {
+                                                    "Compare with HEAD".to_string()
                                                 },
                                                 shortcut: None,
                                                 danger: false,
@@ -1814,164 +2014,135 @@ impl CockpitWorkspace {
                                                 checked: None,
                                             });
                                         }
-                                        items.push(ContextMenuItem::Action {
-                                            id: CommandId::OpenInteractiveRebaseDialog(
-                                                bname.clone(),
-                                            ),
-                                            label: if loc == Locale::Tr {
-                                                "Üzerine İnteraktif Rebase...".to_string()
-                                            } else {
-                                                "Interactive Rebase onto Here...".to_string()
-                                            },
-                                            shortcut: None,
-                                            danger: false,
-                                            enabled: true,
-                                            subtitle: None,
-                                            checked: None,
-                                        });
-                                        items.push(ContextMenuItem::Action {
-                                            id: CommandId::OpenCompareTab {
-                                                left: bname.clone(),
-                                                right: "HEAD".to_string(),
-                                            },
-                                            label: if loc == Locale::Tr {
-                                                "HEAD ile Karşılaştır".to_string()
-                                            } else {
-                                                "Compare with HEAD".to_string()
-                                            },
-                                            shortcut: None,
-                                            danger: false,
-                                            enabled: true,
-                                            subtitle: None,
-                                            checked: None,
-                                        });
+                                        if bkind == RefKind::Local || bkind == RefKind::Head {
+                                            items.push(ContextMenuItem::Action {
+                                                id: CommandId::RenameBranch(Some(bname.clone())),
+                                                label: if loc == Locale::Tr {
+                                                    "Yeniden Adlandır".to_string()
+                                                } else {
+                                                    "Rename Branch".to_string()
+                                                },
+                                                shortcut: Some("F2".to_string()),
+                                                danger: false,
+                                                enabled: true,
+                                                subtitle: None,
+                                                checked: None,
+                                            });
+                                        }
+                                        if bkind == RefKind::Local {
+                                            items.push(ContextMenuItem::Separator);
+                                            items.push(ContextMenuItem::Action {
+                                                id: CommandId::DeleteBranchConfirm(bname.clone()),
+                                                label: if loc == Locale::Tr {
+                                                    "Branch'i Sil (-d)...".to_string()
+                                                } else {
+                                                    "Delete Branch (-d)...".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: true,
+                                                enabled: true,
+                                                subtitle: None,
+                                                checked: None,
+                                            });
+                                            items.push(ContextMenuItem::Action {
+                                                id: CommandId::DeleteBranchForceConfirm(
+                                                    bname.clone(),
+                                                ),
+                                                label: if loc == Locale::Tr {
+                                                    "Branch'i Zorla Sil (-D)...".to_string()
+                                                } else {
+                                                    "Force Delete Branch (-D)...".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: true,
+                                                enabled: true,
+                                                subtitle: None,
+                                                checked: None,
+                                            });
+                                        } else if bkind == RefKind::Remote {
+                                            items.push(ContextMenuItem::Separator);
+                                            items.push(ContextMenuItem::Action {
+                                                id: CommandId::DeleteRemoteBranchConfirm(
+                                                    bname.clone(),
+                                                ),
+                                                label: if loc == Locale::Tr {
+                                                    "Uzak Branch'i Sunucudan Sil...".to_string()
+                                                } else {
+                                                    "Delete Remote Branch...".to_string()
+                                                },
+                                                shortcut: None,
+                                                danger: true,
+                                                enabled: true,
+                                                subtitle: None,
+                                                checked: None,
+                                            });
+                                        }
                                     }
-                                    if bkind == RefKind::Local || bkind == RefKind::Head {
-                                        items.push(ContextMenuItem::Action {
-                                            id: CommandId::RenameBranch(Some(bname.clone())),
-                                            label: if loc == Locale::Tr {
-                                                "Yeniden Adlandır".to_string()
-                                            } else {
-                                                "Rename Branch".to_string()
-                                            },
-                                            shortcut: Some("F2".to_string()),
-                                            danger: false,
-                                            enabled: true,
-                                            subtitle: None,
-                                            checked: None,
-                                        });
-                                    }
-                                    if bkind == RefKind::Local {
-                                        items.push(ContextMenuItem::Separator);
-                                        items.push(ContextMenuItem::Action {
-                                            id: CommandId::DeleteBranchConfirm(bname.clone()),
-                                            label: if loc == Locale::Tr {
-                                                "Branch'i Sil (-d)...".to_string()
-                                            } else {
-                                                "Delete Branch (-d)...".to_string()
-                                            },
-                                            shortcut: None,
-                                            danger: true,
-                                            enabled: true,
-                                            subtitle: None,
-                                            checked: None,
-                                        });
-                                        items.push(ContextMenuItem::Action {
-                                            id: CommandId::DeleteBranchForceConfirm(bname.clone()),
-                                            label: if loc == Locale::Tr {
-                                                "Branch'i Zorla Sil (-D)...".to_string()
-                                            } else {
-                                                "Force Delete Branch (-D)...".to_string()
-                                            },
-                                            shortcut: None,
-                                            danger: true,
-                                            enabled: true,
-                                            subtitle: None,
-                                            checked: None,
-                                        });
-                                    } else if bkind == RefKind::Remote {
-                                        items.push(ContextMenuItem::Separator);
-                                        items.push(ContextMenuItem::Action {
-                                            id: CommandId::DeleteRemoteBranchConfirm(bname.clone()),
-                                            label: if loc == Locale::Tr {
-                                                "Uzak Branch'i Sunucudan Sil...".to_string()
-                                            } else {
-                                                "Delete Remote Branch...".to_string()
-                                            },
-                                            shortcut: None,
-                                            danger: true,
-                                            enabled: true,
-                                            subtitle: None,
-                                            checked: None,
-                                        });
-                                    }
-                                }
-                                this.open_context_menu(x, y, items, cx);
+                                    this.open_context_menu(x, y, items, cx);
+                                })
                             })
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_xs()
-                                .font_family(crate::theme::active_code_font())
-                                .text_color(if is_head {
-                                    palette.primary.gpui()
-                                } else if is_remote {
-                                    palette.muted.gpui()
-                                } else {
-                                    palette.text.gpui()
-                                })
-                                .truncate()
-                                .child(leaf.to_string()),
-                        )
-                        .when_some(sync_badge, |el, badge| {
-                            el.child(
+                            .child(
                                 div()
-                                    .flex_shrink_0()
-                                    .text_size(px(10.0))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
                                     .font_family(crate::theme::active_code_font())
-                                    .text_color(palette.subtle.gpui())
-                                    .child(badge),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id((key_prefix, g_idx * 1000 + i_idx + 500))
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(if branch.favorite {
-                                    palette.warning.gpui()
-                                } else {
-                                    palette.subtle.gpui()
-                                })
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.toggle_branch_favorite(&branch_name_star, cx);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child(render_ui_icon(
-                                    if branch.favorite {
-                                        UiIcon::StarFilled
+                                    .text_color(if is_head {
+                                        palette.primary.gpui()
+                                    } else if is_remote {
+                                        palette.muted.gpui()
                                     } else {
-                                        UiIcon::Star
-                                    },
-                                    11.0,
-                                    if branch.favorite {
+                                        palette.text.gpui()
+                                    })
+                                    .truncate()
+                                    .child(leaf.to_string()),
+                            )
+                            .when_some(sync_badge, |el, badge| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.0))
+                                        .font_family(crate::theme::active_code_font())
+                                        .text_color(palette.subtle.gpui())
+                                        .child(badge),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id((id_prefix, row_idx * 2 + 1))
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(if branch.favorite {
                                         palette.warning.gpui()
                                     } else {
                                         palette.subtle.gpui()
-                                    },
-                                )),
-                        ),
-                );
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle_branch_favorite(&branch_name_star, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(render_ui_icon(
+                                        if branch.favorite {
+                                            UiIcon::StarFilled
+                                        } else {
+                                            UiIcon::Star
+                                        },
+                                        11.0,
+                                        if branch.favorite {
+                                            palette.warning.gpui()
+                                        } else {
+                                            palette.subtle.gpui()
+                                        },
+                                    )),
+                            ),
+                    )
+                    .into_any_element()
             }
         }
-
-        section
     }
 
     #[allow(clippy::too_many_lines)]
@@ -2166,276 +2337,152 @@ impl CockpitWorkspace {
                     ),
             );
 
-        let mut files_area = div()
-            .id("changes-files-scroll")
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .overflow_y_scroll();
-
-        if self.changes.working_files.is_empty() {
-            files_area = files_area.child(
-                div()
-                    .p(px(10.0))
-                    .text_xs()
-                    .text_color(palette.subtle.gpui())
-                    .child(if locale == Locale::Tr {
-                        "Çalışma ağacı temiz — bekleyen değişiklik yok."
-                    } else {
-                        "Working tree clean — no local changes."
-                    }),
-            );
-        } else if staging_mode == StagingMode::Classic {
-            // Classic Mode: dedicated collapsible Staged Changes and Unstaged Changes sections
-            let staged_indices: Vec<(usize, &gitrust_core::StatusEntry)> = self
-                .changes
-                .status_entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.has_staged())
-                .collect();
-            let unstaged_indices: Vec<(usize, &gitrust_core::StatusEntry)> = self
-                .changes
-                .status_entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.has_unstaged() || e.is_untracked)
-                .collect();
-
-            let mut row_counter = 0usize;
-            // Section 1: Staged Changes
-            let staged_hdr = div()
-                .id("classic-staged-hdr")
-                .px(px(5.0))
-                .py(px(2.5))
-                .rounded(px(4.0))
-                .bg(palette.chrome.gpui())
-                .flex()
-                .items_center()
-                .justify_between()
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.changes.classic_staged_open = !this.changes.classic_staged_open;
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(palette.success.gpui())
-                        .child(format!(
-                            "{} {} ({})",
-                            if self.changes.classic_staged_open {
-                                "▾"
-                            } else {
-                                "▸"
-                            },
-                            if locale == Locale::Tr {
-                                "Hazırlananlar (Staged)"
-                            } else {
-                                "Staged Changes"
-                            },
-                            staged_indices.len()
-                        )),
-                )
-                .when(!staged_indices.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .id("classic-unstage-all-btn")
-                            .px(px(5.0))
-                            .py(px(0.5))
-                            .rounded(px(3.0))
-                            .bg(palette.card.gpui())
-                            .border_1()
-                            .border_color(palette.border.gpui())
-                            .text_size(px(10.0))
-                            .text_color(palette.muted.gpui())
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.execute_command(CommandId::UnstageAllStaged, window, cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child(if locale == Locale::Tr {
-                                "− Tümünü Kaldır"
-                            } else {
-                                "− Unstage All"
-                            }),
-                    )
-                });
-            files_area = files_area.child(staged_hdr);
-            if self.changes.classic_staged_open {
-                if list_layout == ChangesListLayout::Tree && !staged_indices.is_empty() {
-                    let tree = build_filtered_compacted_status_tree(&staged_indices, |_| {
-                        TriCheckState::Checked
-                    });
-                    for node in &tree {
-                        files_area = files_area.child(self.render_status_tree_node(
-                            node,
-                            0,
-                            is_dark,
-                            staging_mode,
-                            Some(true),
-                            &mut row_counter,
-                            cx,
-                        ));
-                    }
+        let files_area = if self.changes.working_files.is_empty() {
+            div()
+                .id("changes-files-scroll")
+                .flex_1()
+                .min_h_0()
+                .p(px(10.0))
+                .text_xs()
+                .text_color(palette.subtle.gpui())
+                .child(if locale == Locale::Tr {
+                    "Çalışma ağacı temiz — bekleyen değişiklik yok."
                 } else {
-                    for (idx, _) in &staged_indices {
-                        files_area = files_area.child(self.render_change_file_row_for_section(
-                            *idx,
-                            0,
-                            is_dark,
-                            staging_mode,
-                            Some(true),
-                            &mut row_counter,
-                            cx,
-                        ));
-                    }
-                }
-            }
-
-            // Section 2: Unstaged Changes
-            let unstaged_hdr = div()
-                .id("classic-unstaged-hdr")
-                .mt(px(3.0))
-                .px(px(5.0))
-                .py(px(2.5))
-                .rounded(px(4.0))
-                .bg(palette.chrome.gpui())
-                .flex()
-                .items_center()
-                .justify_between()
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.changes.classic_unstaged_open = !this.changes.classic_unstaged_open;
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(palette.warning.gpui())
-                        .child(format!(
-                            "{} {} ({})",
-                            if self.changes.classic_unstaged_open {
-                                "▾"
-                            } else {
-                                "▸"
-                            },
-                            if locale == Locale::Tr {
-                                "Değiştirilenler (Unstaged)"
-                            } else {
-                                "Unstaged Changes"
-                            },
-                            unstaged_indices.len()
-                        )),
-                )
-                .when(!unstaged_indices.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .id("classic-stage-all-btn")
-                            .px(px(5.0))
-                            .py(px(0.5))
-                            .rounded(px(3.0))
-                            .bg(palette.card.gpui())
-                            .border_1()
-                            .border_color(palette.border.gpui())
-                            .text_size(px(10.0))
-                            .text_color(palette.primary.gpui())
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.execute_command(CommandId::StageAllUnstaged, window, cx);
-                                    cx.stop_propagation();
-                                }),
-                            )
-                            .child(if locale == Locale::Tr {
-                                "+ Tümünü Stage Et"
-                            } else {
-                                "+ Stage All"
-                            }),
-                    )
-                });
-            files_area = files_area.child(unstaged_hdr);
-            if self.changes.classic_unstaged_open {
-                if list_layout == ChangesListLayout::Tree && !unstaged_indices.is_empty() {
-                    let tree = build_filtered_compacted_status_tree(&unstaged_indices, |_| {
-                        TriCheckState::Unchecked
-                    });
-                    for node in &tree {
-                        files_area = files_area.child(self.render_status_tree_node(
-                            node,
-                            0,
-                            is_dark,
-                            staging_mode,
-                            Some(false),
-                            &mut row_counter,
-                            cx,
-                        ));
-                    }
-                } else {
-                    for (idx, _) in &unstaged_indices {
-                        files_area = files_area.child(self.render_change_file_row_for_section(
-                            *idx,
-                            0,
-                            is_dark,
-                            staging_mode,
-                            Some(false),
-                            &mut row_counter,
-                            cx,
-                        ));
-                    }
-                }
-            }
-        } else if list_layout == ChangesListLayout::Tree && !self.changes.status_entries.is_empty()
-        {
-            let unified_sel = &self.changes.unified_selection;
-            let tree =
-                compact_status_tree(build_status_tree(&self.changes.status_entries, |entry| {
-                    if unified_sel.is_selected(&entry.path) {
-                        TriCheckState::Checked
-                    } else {
-                        TriCheckState::Unchecked
-                    }
-                }));
-            let mut row_counter = 0usize;
-            for node in &tree {
-                files_area = files_area.child(self.render_status_tree_node(
-                    node,
-                    0,
-                    is_dark,
-                    staging_mode,
-                    None,
-                    &mut row_counter,
-                    cx,
-                ));
-            }
+                    "Working tree clean — no local changes."
+                })
         } else {
-            let mut row_counter = 0usize;
-            for idx in 0..self.changes.working_files.len() {
-                files_area = files_area.child(self.render_change_file_row_for_section(
-                    idx,
+            let mut rows = Vec::with_capacity(self.changes.working_files.len() + 8);
+            if staging_mode == StagingMode::Classic {
+                let staged_indices: Vec<(usize, &gitrust_core::StatusEntry)> = self
+                    .changes
+                    .status_entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.has_staged())
+                    .collect();
+                let unstaged_indices: Vec<(usize, &gitrust_core::StatusEntry)> = self
+                    .changes
+                    .status_entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.has_unstaged() || e.is_untracked)
+                    .collect();
+
+                rows.push(ChangesRow::ClassicHeader {
+                    staged: true,
+                    count: staged_indices.len(),
+                    open: self.changes.classic_staged_open,
+                });
+                if self.changes.classic_staged_open {
+                    if list_layout == ChangesListLayout::Tree && !staged_indices.is_empty() {
+                        let tree = build_filtered_compacted_status_tree(&staged_indices, |_| {
+                            TriCheckState::Checked
+                        });
+                        flatten_status_tree_nodes(
+                            &tree,
+                            0,
+                            &self.changes.collapsed_change_dirs,
+                            Some(true),
+                            &mut rows,
+                        );
+                    } else {
+                        for (idx, _) in &staged_indices {
+                            rows.push(ChangesRow::File {
+                                entry_idx: *idx,
+                                depth: 0,
+                                classic_section_staged: Some(true),
+                            });
+                        }
+                    }
+                }
+
+                rows.push(ChangesRow::ClassicHeader {
+                    staged: false,
+                    count: unstaged_indices.len(),
+                    open: self.changes.classic_unstaged_open,
+                });
+                if self.changes.classic_unstaged_open {
+                    if list_layout == ChangesListLayout::Tree && !unstaged_indices.is_empty() {
+                        let tree = build_filtered_compacted_status_tree(&unstaged_indices, |_| {
+                            TriCheckState::Unchecked
+                        });
+                        flatten_status_tree_nodes(
+                            &tree,
+                            0,
+                            &self.changes.collapsed_change_dirs,
+                            Some(false),
+                            &mut rows,
+                        );
+                    } else {
+                        for (idx, _) in &unstaged_indices {
+                            rows.push(ChangesRow::File {
+                                entry_idx: *idx,
+                                depth: 0,
+                                classic_section_staged: Some(false),
+                            });
+                        }
+                    }
+                }
+            } else if list_layout == ChangesListLayout::Tree
+                && !self.changes.status_entries.is_empty()
+            {
+                let unified_sel = &self.changes.unified_selection;
+                let tree =
+                    compact_status_tree(build_status_tree(&self.changes.status_entries, |entry| {
+                        if unified_sel.is_selected(&entry.path) {
+                            TriCheckState::Checked
+                        } else {
+                            TriCheckState::Unchecked
+                        }
+                    }));
+                flatten_status_tree_nodes(
+                    &tree,
                     0,
-                    is_dark,
-                    staging_mode,
+                    &self.changes.collapsed_change_dirs,
                     None,
-                    &mut row_counter,
-                    cx,
-                ));
+                    &mut rows,
+                );
+            } else {
+                for idx in 0..self.changes.working_files.len() {
+                    rows.push(ChangesRow::File {
+                        entry_idx: idx,
+                        depth: 0,
+                        classic_section_staged: None,
+                    });
+                }
             }
-        }
+
+            let row_count = rows.len();
+            let rows_arc = Arc::new(rows);
+            div()
+                .id("changes-files-scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(build_virtual_list(
+                    "changes-files-vlist",
+                    row_count,
+                    &self.changes.files_list_state,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let mut items = Vec::with_capacity(range.len());
+                        for row_idx in range {
+                            let Some(row) = rows_arc.get(row_idx) else {
+                                continue;
+                            };
+                            items.push(this.render_changes_row(
+                                row_idx,
+                                row,
+                                is_dark,
+                                staging_mode,
+                                locale,
+                                cx,
+                            ));
+                        }
+                        items
+                    }),
+                ))
+        };
 
         // Resizable Commit Composer (Conventional prefixes, 50/72 soft guide, recent recall,
         // Co-author, Amend, Sign-off, --no-verify, Commit, Commit & Push, 1-click Undo)
@@ -2915,113 +2962,230 @@ impl CockpitWorkspace {
             .child(composer)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn render_status_tree_node(
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn render_changes_row(
         &self,
-        node: &StatusTreeNode,
-        depth: usize,
+        row_uid: usize,
+        row: &ChangesRow,
         is_dark: bool,
         staging_mode: StagingMode,
-        classic_section_staged: Option<bool>,
-        row_counter: &mut usize,
+        locale: Locale,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let palette = active_palette();
-        match node {
-            StatusTreeNode::Directory {
+        match row {
+            ChangesRow::ClassicHeader {
+                staged,
+                count,
+                open,
+            } => {
+                let is_staged = *staged;
+                let is_open = *open;
+                let item_count = *count;
+                div()
+                    .w_full()
+                    .h(px(24.0))
+                    .pb(px(2.0))
+                    .child(
+                        div()
+                            .id(if is_staged {
+                                "classic-staged-hdr"
+                            } else {
+                                "classic-unstaged-hdr"
+                            })
+                            .w_full()
+                            .h_full()
+                            .px(px(5.0))
+                            .rounded(px(4.0))
+                            .bg(palette.chrome.gpui())
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if is_staged {
+                                        this.changes.classic_staged_open =
+                                            !this.changes.classic_staged_open;
+                                    } else {
+                                        this.changes.classic_unstaged_open =
+                                            !this.changes.classic_unstaged_open;
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if is_staged {
+                                        palette.success.gpui()
+                                    } else {
+                                        palette.warning.gpui()
+                                    })
+                                    .child(format!(
+                                        "{} {} ({})",
+                                        if is_open { "▾" } else { "▸" },
+                                        if is_staged {
+                                            if locale == Locale::Tr {
+                                                "Hazırlananlar (Staged)"
+                                            } else {
+                                                "Staged Changes"
+                                            }
+                                        } else if locale == Locale::Tr {
+                                            "Değiştirilenler (Unstaged)"
+                                        } else {
+                                            "Unstaged Changes"
+                                        },
+                                        item_count
+                                    )),
+                            )
+                            .when(item_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .id(if is_staged {
+                                            "classic-unstage-all-btn"
+                                        } else {
+                                            "classic-stage-all-btn"
+                                        })
+                                        .px(px(5.0))
+                                        .py(px(0.5))
+                                        .rounded(px(3.0))
+                                        .bg(palette.card.gpui())
+                                        .border_1()
+                                        .border_color(palette.border.gpui())
+                                        .text_size(px(10.0))
+                                        .text_color(if is_staged {
+                                            palette.muted.gpui()
+                                        } else {
+                                            palette.primary.gpui()
+                                        })
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, window, cx| {
+                                                let cmd = if is_staged {
+                                                    CommandId::UnstageAllStaged
+                                                } else {
+                                                    CommandId::StageAllUnstaged
+                                                };
+                                                this.execute_command(cmd, window, cx);
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(if is_staged {
+                                            if locale == Locale::Tr {
+                                                "− Tümünü Kaldır"
+                                            } else {
+                                                "− Unstage All"
+                                            }
+                                        } else if locale == Locale::Tr {
+                                            "+ Tümünü Stage Et"
+                                        } else {
+                                            "+ Stage All"
+                                        }),
+                                )
+                            }),
+                    )
+                    .into_any_element()
+            }
+            ChangesRow::Directory {
                 name,
                 full_path,
+                depth,
                 check_state,
-                children,
+                collapsed,
             } => {
-                let id_num = *row_counter;
-                *row_counter += 1;
                 let dir_path = full_path.clone();
                 let dir_collapse_key = full_path.clone();
-                let collapsed = self.changes.collapsed_change_dirs.contains(full_path);
-                let mut col = div().flex().flex_col().gap(px(1.0)).child(
-                    div()
-                        .id(("status-dir-node", id_num))
-                        .pl(px(4.0 + (depth as f32) * 10.0))
-                        .pr(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .hover(|s| s.bg(palette.hover.gpui()))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if !this.changes.collapsed_change_dirs.remove(&dir_collapse_key) {
-                                    this.changes
-                                        .collapsed_change_dirs
-                                        .insert(dir_collapse_key.clone());
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .id(("status-dir-chk", id_num))
-                                .w(px(14.0))
-                                .h(px(14.0))
-                                .rounded(px(3.0))
-                                .border_1()
-                                .border_color(palette.border_strong.gpui())
-                                .bg(if *check_state == TriCheckState::Unchecked {
-                                    palette.panel.gpui()
-                                } else {
-                                    palette.select_soft.gpui()
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .text_color(palette.primary.gpui())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.toggle_directory_check(&dir_path, cx);
-                                        cx.stop_propagation();
-                                    }),
-                                )
-                                .child(check_state.symbol()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.muted.gpui())
-                                .truncate()
-                                .child(format!("{} {name}/", if collapsed { "▸" } else { "▾" })),
-                        ),
-                );
-                if !collapsed {
-                    for child in children {
-                        col = col.child(self.render_status_tree_node(
-                            child,
-                            depth + 1,
-                            is_dark,
-                            staging_mode,
-                            classic_section_staged,
-                            row_counter,
-                            cx,
-                        ));
-                    }
-                }
-                col.into_any_element()
+                let is_collapsed = *collapsed;
+                div()
+                    .w_full()
+                    .h(px(24.0))
+                    .pb(px(2.0))
+                    .child(
+                        div()
+                            .id(("status-dir-node", row_uid))
+                            .w_full()
+                            .h_full()
+                            .pl(px(4.0 + (*depth as f32) * 10.0))
+                            .pr(px(6.0))
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    if !this.changes.collapsed_change_dirs.remove(&dir_collapse_key)
+                                    {
+                                        this.changes
+                                            .collapsed_change_dirs
+                                            .insert(dir_collapse_key.clone());
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .id(("status-dir-chk", row_uid))
+                                    .w(px(14.0))
+                                    .h(px(14.0))
+                                    .rounded(px(3.0))
+                                    .border_1()
+                                    .border_color(palette.border_strong.gpui())
+                                    .bg(if *check_state == TriCheckState::Unchecked {
+                                        palette.panel.gpui()
+                                    } else {
+                                        palette.select_soft.gpui()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(palette.primary.gpui())
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.toggle_directory_check(&dir_path, cx);
+                                            cx.stop_propagation();
+                                        }),
+                                    )
+                                    .child(check_state.symbol()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.muted.gpui())
+                                    .truncate()
+                                    .child(format!(
+                                        "{} {name}/",
+                                        if is_collapsed { "▸" } else { "▾" }
+                                    )),
+                            ),
+                    )
+                    .into_any_element()
             }
-            StatusTreeNode::File { entry_index, .. } => self
-                .render_change_file_row_for_section(
-                    *entry_index,
-                    depth,
+            ChangesRow::File {
+                entry_idx,
+                depth,
+                classic_section_staged,
+            } => div()
+                .w_full()
+                .h(px(24.0))
+                .pb(px(2.0))
+                .child(self.render_change_file_row_for_section(
+                    *entry_idx,
+                    *depth,
                     is_dark,
                     staging_mode,
-                    classic_section_staged,
-                    row_counter,
+                    *classic_section_staged,
+                    row_uid,
                     cx,
-                )
+                ))
                 .into_any_element(),
         }
     }
@@ -3034,11 +3198,9 @@ impl CockpitWorkspace {
         is_dark: bool,
         staging_mode: StagingMode,
         classic_section_staged: Option<bool>,
-        row_counter: &mut usize,
+        row_uid: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let row_uid = *row_counter;
-        *row_counter += 1;
         let palette = active_palette();
         let Some(file) = self.changes.working_files.get(idx) else {
             return div().id(("sidebar-change-empty", row_uid));
@@ -3089,9 +3251,10 @@ impl CockpitWorkspace {
 
         div()
             .id(("sidebar-change-item", row_uid))
+            .w_full()
+            .h_full()
             .pl(px(5.0 + (depth as f32) * 10.0))
             .pr(px(5.0))
-            .py(px(2.0))
             .rounded(px(4.0))
             .bg(if selected {
                 palette.select_soft.gpui()

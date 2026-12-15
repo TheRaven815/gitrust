@@ -22,6 +22,8 @@ use gitrust_core::{
 #[cfg(feature = "gui")]
 use crate::components::overlays::CommandId;
 #[cfg(feature = "gui")]
+use crate::components::virtual_list::build_virtual_list;
+#[cfg(feature = "gui")]
 use crate::theme::active_palette;
 #[cfg(feature = "gui")]
 use crate::workspace::CockpitWorkspace;
@@ -205,8 +207,68 @@ impl CockpitWorkspace {
                 );
         };
 
-        // Left conflicted file list
-        let mut file_sidebar = div()
+        // Left conflicted file list (virtualized for large merge/rebase conflicts)
+        let conflict_count = op.conflicted_files.len();
+        let conflict_list = build_virtual_list(
+            "conflict-file-vlist",
+            conflict_count,
+            &self.conflict_files_list_state,
+            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                let palette = active_palette();
+                let mut items = Vec::with_capacity(range.len());
+                let Some(op) = this.in_progress_op.as_ref() else {
+                    return items;
+                };
+                for i in range {
+                    let Some(path) = op.conflicted_files.get(i) else {
+                        continue;
+                    };
+                    let active = this.active_conflict_path.as_deref() == Some(path.as_str());
+                    let p_clone = path.clone();
+                    items.push(
+                        div()
+                            .w_full()
+                            .h(px(27.0))
+                            .pb(px(3.0))
+                            .child(
+                                div()
+                                    .id(("conflict-file-row", i))
+                                    .w_full()
+                                    .h_full()
+                                    .px(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(if active {
+                                        palette.select_soft.gpui()
+                                    } else {
+                                        palette.card.gpui()
+                                    })
+                                    .border_1()
+                                    .border_color(if active {
+                                        palette.active_border.gpui()
+                                    } else {
+                                        palette.border.gpui()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .text_xs()
+                                    .font_family(crate::theme::active_code_font())
+                                    .text_color(palette.text.gpui())
+                                    .truncate()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.load_conflict_file(&p_clone, cx);
+                                        }),
+                                    )
+                                    .child(path.clone()),
+                            ),
+                    );
+                }
+                items
+            }),
+        );
+        let file_sidebar = div()
             .id("conflict-file-list")
             .w(px(210.0))
             .h_full()
@@ -217,9 +279,10 @@ impl CockpitWorkspace {
             .flex()
             .flex_col()
             .gap(px(3.0))
-            .overflow_y_scroll()
+            .overflow_hidden()
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(px(10.5))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(palette.subtle.gpui())
@@ -231,44 +294,10 @@ impl CockpitWorkspace {
                         } else {
                             "Conflicted Files"
                         },
-                        op.conflicted_files.len()
+                        conflict_count
                     )),
-            );
-
-        for (i, path) in op.conflicted_files.iter().enumerate() {
-            let active = self.active_conflict_path.as_deref() == Some(path.as_str());
-            let p_clone = path.clone();
-            file_sidebar = file_sidebar.child(
-                div()
-                    .id(("conflict-file-row", i))
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .rounded(px(4.0))
-                    .bg(if active {
-                        palette.select_soft.gpui()
-                    } else {
-                        palette.card.gpui()
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        palette.active_border.gpui()
-                    } else {
-                        palette.border.gpui()
-                    })
-                    .text_xs()
-                    .font_family(crate::theme::active_code_font())
-                    .text_color(palette.text.gpui())
-                    .truncate()
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.load_conflict_file(&p_clone, cx);
-                        }),
-                    )
-                    .child(path.clone()),
-            );
-        }
+            )
+            .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(conflict_list));
 
         // Right 3-way resolution workspace
         let right_pane = if let Some(conflict) = self.active_conflict.clone() {
@@ -997,7 +1026,9 @@ impl CockpitWorkspace {
                         )),
                 );
 
-            let mut file_list = div()
+            let active_count = active_files.len();
+            let stash_ref_list = stash_ref.clone();
+            let file_list = div()
                 .id("stash-layer-files")
                 .w(px(210.0))
                 .h_full()
@@ -1007,53 +1038,86 @@ impl CockpitWorkspace {
                 .p(px(6.0))
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
-                .overflow_y_scroll();
-            for (idx, f) in active_files.iter().enumerate() {
-                let sref = stash_ref.clone();
-                let fpath = f.path.clone();
-                let is_sel = self.selected_stash_file.as_deref() == Some(f.path.as_str());
-                file_list = file_list.child(
+                .overflow_hidden()
+                .child(if active_count == 0 {
                     div()
-                        .id(("stash-f-row", idx))
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .rounded(px(4.0))
-                        .bg(if is_sel {
-                            palette.select_soft.gpui()
-                        } else {
-                            gpui::rgba(0x0000_0000)
-                        })
-                        .hover(|s| s.bg(palette.hover.gpui()))
                         .text_xs()
-                        .font_family(crate::theme::active_code_font())
-                        .text_color(palette.text.gpui())
-                        .truncate()
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.load_stash_layer_diff_for_file(
-                                    &sref,
-                                    active_layer,
-                                    &fpath,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .child(f.path.clone()),
-                );
-            }
-            if active_files.is_empty() {
-                file_list =
-                    file_list.child(div().text_xs().text_color(palette.subtle.gpui()).child(
-                        if is_tr {
+                        .text_color(palette.subtle.gpui())
+                        .child(if is_tr {
                             "Bu katmanda dosya yok."
                         } else {
                             "No files in this layer."
-                        },
-                    ));
-            }
+                        })
+                        .into_any_element()
+                } else {
+                    build_virtual_list(
+                        "stash-layer-files-vlist",
+                        active_count,
+                        &self.stash_files_list_state,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                            let palette = active_palette();
+                            let mut items = Vec::with_capacity(range.len());
+                            let Some(preview) = this.selected_stash_preview.as_ref() else {
+                                return items;
+                            };
+                            let files = match active_layer {
+                                StashLayerKind::Staged => &preview.staged_files,
+                                StashLayerKind::Unstaged => &preview.unstaged_files,
+                                StashLayerKind::Untracked => &preview.untracked_files,
+                            };
+                            for idx in range {
+                                let Some(f) = files.get(idx) else {
+                                    continue;
+                                };
+                                let sref = stash_ref_list.clone();
+                                let fpath = f.path.clone();
+                                let is_sel =
+                                    this.selected_stash_file.as_deref() == Some(f.path.as_str());
+                                items.push(
+                                    div()
+                                        .w_full()
+                                        .h(px(24.0))
+                                        .pb(px(2.0))
+                                        .child(
+                                            div()
+                                                .id(("stash-f-row", idx))
+                                                .w_full()
+                                                .h_full()
+                                                .px(px(6.0))
+                                                .rounded(px(4.0))
+                                                .bg(if is_sel {
+                                                    palette.select_soft.gpui()
+                                                } else {
+                                                    gpui::rgba(0x0000_0000)
+                                                })
+                                                .hover(|s| s.bg(palette.hover.gpui()))
+                                                .flex()
+                                                .items_center()
+                                                .text_xs()
+                                                .font_family(crate::theme::active_code_font())
+                                                .text_color(palette.text.gpui())
+                                                .truncate()
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.load_stash_layer_diff_for_file(
+                                                            &sref,
+                                                            active_layer,
+                                                            &fpath,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(f.path.clone()),
+                                        ),
+                                );
+                            }
+                            items
+                        }),
+                    )
+                    .into_any_element()
+                });
 
             return div()
                 .flex_1()
@@ -1071,8 +1135,8 @@ impl CockpitWorkspace {
                         .overflow_hidden()
                         .child(file_list)
                         .child({
-                            let diff_clone = self.active_stash_diff.clone();
-                            self.render_readonly_diff_pane(diff_clone.as_ref(), cx)
+                            let diff_arc = self.active_stash_diff.clone();
+                            self.render_readonly_diff_pane(diff_arc, cx)
                         }),
                 );
         }
@@ -1212,7 +1276,9 @@ impl CockpitWorkspace {
                         )),
                 );
 
-            let mut file_list = div()
+            let shelf_id_list = shelf.id.clone();
+            let shelf_file_count = shelf.files.len();
+            let file_list = div()
                 .id("shelf-file-list")
                 .w(px(210.0))
                 .h_full()
@@ -1222,84 +1288,115 @@ impl CockpitWorkspace {
                 .p(px(6.0))
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
-                .overflow_y_scroll();
-            for (idx, f) in shelf.files.iter().enumerate() {
-                let sid = shelf.id.clone();
-                let fpath = f.path.clone();
-                let fpath_chk = f.path.clone();
-                let is_sel = self.selected_stash_file.as_deref() == Some(f.path.as_str());
-                let is_checked = self.selected_shelf_files.contains(&f.path);
-                file_list = file_list.child(
-                    div()
-                        .id(("shelf-f-row", idx))
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .rounded(px(4.0))
-                        .bg(if is_sel {
-                            palette.select_soft.gpui()
-                        } else {
-                            gpui::rgba(0x0000_0000)
-                        })
-                        .hover(|s| s.bg(palette.hover.gpui()))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.load_shelf_diff_for_file(&sid, &fpath, cx);
-                            }),
-                        )
-                        .child(
-                            div()
-                                .id(("shelf-f-chk", idx))
-                                .w(px(14.0))
-                                .h(px(14.0))
-                                .flex_shrink_0()
-                                .rounded(px(3.0))
-                                .bg(if is_checked {
-                                    palette.primary.gpui()
-                                } else {
-                                    palette.card.gpui()
-                                })
-                                .border_1()
-                                .border_color(if is_checked {
-                                    palette.primary.gpui()
-                                } else {
-                                    palette.border.gpui()
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(9.5))
-                                .font_weight(gpui::FontWeight::BOLD)
-                                .text_color(palette.primary_text.gpui())
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        if !this.selected_shelf_files.remove(&fpath_chk) {
-                                            this.selected_shelf_files.insert(fpath_chk.clone());
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(if is_checked { "✓" } else { "" }),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .font_family(crate::theme::active_code_font())
-                                .text_color(palette.text.gpui())
-                                .child(format!("[{}] {}", f.status, f.path)),
-                        ),
-                );
-            }
+                .overflow_hidden()
+                .child(build_virtual_list(
+                    "shelf-file-vlist",
+                    shelf_file_count,
+                    &self.shelf_files_list_state,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let palette = active_palette();
+                        let mut items = Vec::with_capacity(range.len());
+                        let Some(active_shelf) =
+                            this.shelves.iter().find(|s| s.id == shelf_id_list)
+                        else {
+                            return items;
+                        };
+                        for idx in range {
+                            let Some(f) = active_shelf.files.get(idx) else {
+                                continue;
+                            };
+                            let sid = active_shelf.id.clone();
+                            let fpath = f.path.clone();
+                            let fpath_chk = f.path.clone();
+                            let is_sel =
+                                this.selected_stash_file.as_deref() == Some(f.path.as_str());
+                            let is_checked = this.selected_shelf_files.contains(&f.path);
+                            items.push(
+                                div()
+                                    .w_full()
+                                    .h(px(24.0))
+                                    .pb(px(2.0))
+                                    .child(
+                                        div()
+                                            .id(("shelf-f-row", idx))
+                                            .w_full()
+                                            .h_full()
+                                            .px(px(6.0))
+                                            .rounded(px(4.0))
+                                            .bg(if is_sel {
+                                                palette.select_soft.gpui()
+                                            } else {
+                                                gpui::rgba(0x0000_0000)
+                                            })
+                                            .hover(|s| s.bg(palette.hover.gpui()))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.load_shelf_diff_for_file(
+                                                        &sid, &fpath, cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("shelf-f-chk", idx))
+                                                    .w(px(14.0))
+                                                    .h(px(14.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(3.0))
+                                                    .bg(if is_checked {
+                                                        palette.primary.gpui()
+                                                    } else {
+                                                        palette.card.gpui()
+                                                    })
+                                                    .border_1()
+                                                    .border_color(if is_checked {
+                                                        palette.primary.gpui()
+                                                    } else {
+                                                        palette.border.gpui()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(9.5))
+                                                    .font_weight(gpui::FontWeight::BOLD)
+                                                    .text_color(palette.primary_text.gpui())
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            if !this
+                                                                .selected_shelf_files
+                                                                .remove(&fpath_chk)
+                                                            {
+                                                                this.selected_shelf_files
+                                                                    .insert(fpath_chk.clone());
+                                                            }
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(if is_checked { "✓" } else { "" }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .font_family(crate::theme::active_code_font())
+                                                    .text_color(palette.text.gpui())
+                                                    .child(format!("[{}] {}", f.status, f.path)),
+                                            ),
+                                    ),
+                            );
+                        }
+                        items
+                    }),
+                ));
 
             return div()
                 .flex_1()
@@ -1317,8 +1414,8 @@ impl CockpitWorkspace {
                         .overflow_hidden()
                         .child(file_list)
                         .child({
-                            let diff_clone = self.active_stash_diff.clone();
-                            self.render_readonly_diff_pane(diff_clone.as_ref(), cx)
+                            let diff_arc = self.active_stash_diff.clone();
+                            self.render_readonly_diff_pane(diff_arc, cx)
                         }),
                 );
         }
@@ -1455,205 +1552,248 @@ impl CockpitWorkspace {
 
         let now = current_unix_secs();
         let body = if show_blame {
-            let mut rows = div()
-                .id("blame-scroll")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col();
-            for (idx, line) in self.file_blame_lines.iter().take(2_500).enumerate() {
-                let color_idx = line
-                    .sha
-                    .bytes()
-                    .fold(0_usize, |acc, b| acc.wrapping_add(b as usize))
-                    % palette.graph_lanes.len();
-                let lane_color = palette.graph_lanes[color_idx].gpui();
-                let rel = format_relative_timestamp(line.author_time, now, "", locale);
-                let sha = line.sha.clone();
-                rows = rows.child(
-                    div()
-                        .id(("blame-ln", idx))
-                        .w_full()
-                        .h(px(20.0))
-                        .px(px(6.0))
-                        .border_b_1()
-                        .border_color(if line.is_group_start {
-                            palette.border.gpui()
-                        } else {
-                            gpui::rgba(0x0000_0000)
-                        })
-                        .hover(|s| s.bg(palette.hover.gpui()))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(div().w(px(3.0)).h_full().bg(lane_color).flex_shrink_0())
-                        .child(
-                            div()
-                                .id(("blame-jump", idx))
-                                .w(px(196.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.jump_to_commit_sha(&sha, cx);
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(50.0))
-                                        .font_family(crate::theme::active_code_font())
-                                        .text_size(px(10.5))
-                                        .text_color(if line.is_group_start {
-                                            palette.primary.gpui()
-                                        } else {
-                                            palette.subtle.gpui()
-                                        })
-                                        .child(if line.is_group_start {
-                                            line.short_sha.clone()
-                                        } else {
-                                            String::new()
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_size(px(10.5))
-                                        .text_color(palette.muted.gpui())
-                                        .truncate()
-                                        .child(if line.is_group_start {
-                                            line.author.clone()
-                                        } else {
-                                            String::new()
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(56.0))
-                                        .text_size(px(10.0))
-                                        .text_color(palette.subtle.gpui())
-                                        .truncate()
-                                        .child(if line.is_group_start {
-                                            rel
-                                        } else {
-                                            String::new()
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(px(36.0))
-                                .flex_shrink_0()
-                                .font_family(crate::theme::active_code_font())
-                                .text_size(px(10.5))
-                                .text_color(palette.subtle.gpui())
-                                .child(format!("{}", line.line_no)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(crate::theme::active_code_font())
-                                .text_size(px(11.5))
-                                .text_color(palette.text.gpui())
-                                .truncate()
-                                .child(line.content.clone()),
-                        ),
-                );
-            }
             if self.file_blame_lines.is_empty() {
-                rows = rows.child(
-                    div()
-                        .p(px(12.0))
-                        .text_xs()
-                        .text_color(palette.subtle.gpui())
-                        .child(if is_tr {
-                            "Bu dosya için blame verisi yok."
-                        } else {
-                            "No blame data available for this file."
+                div()
+                    .id("blame-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .p(px(12.0))
+                    .text_xs()
+                    .text_color(palette.subtle.gpui())
+                    .child(if is_tr {
+                        "Bu dosya için blame verisi yok."
+                    } else {
+                        "No blame data available for this file."
+                    })
+                    .into_any_element()
+            } else {
+                div()
+                    .id("blame-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(build_virtual_list(
+                        "blame-vlist",
+                        self.file_blame_lines.len(),
+                        &self.blame_list_state,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                            let palette = active_palette();
+                            let mut items = Vec::with_capacity(range.len());
+                            for idx in range {
+                                let Some(line) = this.file_blame_lines.get(idx) else {
+                                    continue;
+                                };
+                                let color_idx = line
+                                    .sha
+                                    .bytes()
+                                    .fold(0_usize, |acc, b| acc.wrapping_add(b as usize))
+                                    % palette.graph_lanes.len();
+                                let lane_color = palette.graph_lanes[color_idx].gpui();
+                                let rel = if line.is_group_start {
+                                    format_relative_timestamp(line.author_time, now, "", locale)
+                                } else {
+                                    String::new()
+                                };
+                                let sha = line.sha.clone();
+                                items.push(
+                                    div()
+                                        .id(("blame-ln", idx))
+                                        .w_full()
+                                        .h(px(20.0))
+                                        .px(px(6.0))
+                                        .border_b_1()
+                                        .border_color(if line.is_group_start {
+                                            palette.border.gpui()
+                                        } else {
+                                            gpui::rgba(0x0000_0000)
+                                        })
+                                        .hover(|s| s.bg(palette.hover.gpui()))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .w(px(3.0))
+                                                .h_full()
+                                                .bg(lane_color)
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("blame-jump", idx))
+                                                .w(px(196.0))
+                                                .flex_shrink_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.jump_to_commit_sha(&sha, cx);
+                                                    }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(50.0))
+                                                        .font_family(
+                                                            crate::theme::active_code_font(),
+                                                        )
+                                                        .text_size(px(10.5))
+                                                        .text_color(if line.is_group_start {
+                                                            palette.primary.gpui()
+                                                        } else {
+                                                            palette.subtle.gpui()
+                                                        })
+                                                        .child(if line.is_group_start {
+                                                            line.short_sha.clone()
+                                                        } else {
+                                                            String::new()
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .text_size(px(10.5))
+                                                        .text_color(palette.muted.gpui())
+                                                        .truncate()
+                                                        .child(if line.is_group_start {
+                                                            line.author.clone()
+                                                        } else {
+                                                            String::new()
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(56.0))
+                                                        .text_size(px(10.0))
+                                                        .text_color(palette.subtle.gpui())
+                                                        .truncate()
+                                                        .child(rel),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(36.0))
+                                                .flex_shrink_0()
+                                                .font_family(crate::theme::active_code_font())
+                                                .text_size(px(10.5))
+                                                .text_color(palette.subtle.gpui())
+                                                .child(format!("{}", line.line_no)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .font_family(crate::theme::active_code_font())
+                                                .text_size(px(11.5))
+                                                .text_color(palette.text.gpui())
+                                                .truncate()
+                                                .child(line.content.clone()),
+                                        ),
+                                );
+                            }
+                            items
                         }),
-                );
+                    ))
+                    .into_any_element()
             }
-            rows.into_any_element()
         } else {
-            let mut rows = div()
+            div()
                 .id("file-history-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .w_full()
                 .p(px(6.0))
-                .flex()
-                .flex_col()
-                .gap(px(2.0));
-            for (idx, commit) in self.file_history_commits.iter().enumerate() {
-                let sha = commit.sha.clone();
-                let rel = format_relative_timestamp(
-                    commit.author_timestamp,
-                    now,
-                    &commit.author_date_iso,
-                    locale,
-                );
-                rows = rows.child(
-                    div()
-                        .id(("fhist-row", idx))
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(px(5.0))
-                        .bg(palette.card.gpui())
-                        .border_1()
-                        .border_color(palette.border.gpui())
-                        .hover(|s| s.bg(palette.hover.gpui()))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.jump_to_commit_sha(&sha, cx);
-                            }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .min_w_0()
-                                .flex_1()
-                                .child(
-                                    div()
-                                        .font_family(crate::theme::active_code_font())
-                                        .text_xs()
-                                        .text_color(palette.primary.gpui())
-                                        .child(commit.short_sha.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.text.gpui())
-                                        .truncate()
-                                        .child(commit.summary.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(palette.subtle.gpui())
-                                .child(commit.author.clone())
-                                .child(rel),
-                        ),
-                );
-            }
-            rows.into_any_element()
+                .overflow_hidden()
+                .child(build_virtual_list(
+                    "file-history-vlist",
+                    self.file_history_commits.len(),
+                    &self.file_history_list_state,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let palette = active_palette();
+                        let mut items = Vec::with_capacity(range.len());
+                        for idx in range {
+                            let Some(commit) = this.file_history_commits.get(idx) else {
+                                continue;
+                            };
+                            let sha = commit.sha.clone();
+                            let rel = format_relative_timestamp(
+                                commit.author_timestamp,
+                                now,
+                                &commit.author_date_iso,
+                                locale,
+                            );
+                            items.push(
+                                div()
+                                    .w_full()
+                                    .h(px(30.0))
+                                    .pb(px(3.0))
+                                    .child(
+                                        div()
+                                            .id(("fhist-row", idx))
+                                            .w_full()
+                                            .h_full()
+                                            .px(px(8.0))
+                                            .rounded(px(5.0))
+                                            .bg(palette.card.gpui())
+                                            .border_1()
+                                            .border_color(palette.border.gpui())
+                                            .hover(|s| s.bg(palette.hover.gpui()))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.jump_to_commit_sha(&sha, cx);
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .child(
+                                                        div()
+                                                            .font_family(
+                                                                crate::theme::active_code_font(),
+                                                            )
+                                                            .text_xs()
+                                                            .text_color(palette.primary.gpui())
+                                                            .child(commit.short_sha.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(palette.text.gpui())
+                                                            .truncate()
+                                                            .child(commit.summary.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(8.0))
+                                                    .flex_shrink_0()
+                                                    .text_xs()
+                                                    .text_color(palette.subtle.gpui())
+                                                    .child(commit.author.clone())
+                                                    .child(rel),
+                                            ),
+                                    ),
+                            );
+                        }
+                        items
+                    }),
+                ))
+                .into_any_element()
         };
 
         div()
@@ -1756,67 +1896,110 @@ impl CockpitWorkspace {
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .overflow_y_scroll();
+            .overflow_hidden();
 
         if let Some(ref summary) = self.compare_summary {
-            left_files = left_files.child(
-                div()
-                    .pb(px(4.0))
-                    .text_size(px(10.5))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(palette.muted.gpui())
-                    .child(format!(
-                        "{} files · +{} -{} · {} commits",
-                        summary.files.len(),
-                        summary.total_additions,
-                        summary.total_deletions,
-                        summary.commits_between.len()
-                    )),
-            );
-            for (idx, f) in summary.files.iter().enumerate() {
-                let fp = f.path.clone();
-                let is_sel = self.compare_selected_file.as_deref() == Some(f.path.as_str());
-                left_files = left_files.child(
+            let cmp_file_count = summary.files.len();
+            left_files = left_files
+                .child(
                     div()
-                        .id(("cmp-file-row", idx))
-                        .px(px(6.0))
-                        .py(px(3.0))
-                        .rounded(px(4.0))
-                        .bg(if is_sel {
-                            palette.select_soft.gpui()
-                        } else {
-                            gpui::rgba(0x0000_0000)
-                        })
-                        .hover(|s| s.bg(palette.hover.gpui()))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(4.0))
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.select_compare_file(&fp, cx);
+                        .flex_shrink_0()
+                        .pb(px(4.0))
+                        .text_size(px(10.5))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(palette.muted.gpui())
+                        .child(format!(
+                            "{} files · +{} -{} · {} commits",
+                            cmp_file_count,
+                            summary.total_additions,
+                            summary.total_deletions,
+                            summary.commits_between.len()
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(build_virtual_list(
+                            "cmp-files-vlist",
+                            cmp_file_count,
+                            &self.compare_files_list_state,
+                            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                                let palette = active_palette();
+                                let mut items = Vec::with_capacity(range.len());
+                                let Some(summary) = this.compare_summary.as_ref() else {
+                                    return items;
+                                };
+                                for idx in range {
+                                    let Some(f) = summary.files.get(idx) else {
+                                        continue;
+                                    };
+                                    let fp = f.path.clone();
+                                    let is_sel = this.compare_selected_file.as_deref()
+                                        == Some(f.path.as_str());
+                                    items.push(
+                                        div()
+                                            .w_full()
+                                            .h(px(24.0))
+                                            .pb(px(2.0))
+                                            .child(
+                                                div()
+                                                    .id(("cmp-file-row", idx))
+                                                    .w_full()
+                                                    .h_full()
+                                                    .px(px(6.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(if is_sel {
+                                                        palette.select_soft.gpui()
+                                                    } else {
+                                                        gpui::rgba(0x0000_0000)
+                                                    })
+                                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(4.0))
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.select_compare_file(&fp, cx);
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .flex_1()
+                                                            .text_xs()
+                                                            .font_family(
+                                                                crate::theme::active_code_font(),
+                                                            )
+                                                            .text_color(palette.text.gpui())
+                                                            .truncate()
+                                                            .child(f.path.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .text_size(px(10.5))
+                                                            .font_family(
+                                                                crate::theme::active_code_font(),
+                                                            )
+                                                            .text_color(palette.subtle.gpui())
+                                                            .child(format!(
+                                                                "+{} -{}",
+                                                                f.additions, f.deletions
+                                                            )),
+                                                    ),
+                                            ),
+                                    );
+                                }
+                                items
                             }),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_family(crate::theme::active_code_font())
-                                .text_color(palette.text.gpui())
-                                .truncate()
-                                .child(f.path.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(10.5))
-                                .font_family(crate::theme::active_code_font())
-                                .text_color(palette.subtle.gpui())
-                                .child(format!("+{} -{}", f.additions, f.deletions)),
-                        ),
+                        )),
                 );
-            }
         } else {
             left_files = left_files.child(div().text_xs().text_color(palette.subtle.gpui()).child(
                 if is_tr {
@@ -1843,8 +2026,8 @@ impl CockpitWorkspace {
                     .overflow_hidden()
                     .child(left_files)
                     .child({
-                        let diff_clone = self.compare_file_diff.clone();
-                        self.render_readonly_diff_pane(diff_clone.as_ref(), cx)
+                        let diff_arc = self.compare_file_diff.clone();
+                        self.render_readonly_diff_pane(diff_arc, cx)
                     }),
             )
     }

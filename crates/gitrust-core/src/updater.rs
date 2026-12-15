@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,20 @@ pub const CURRENT_APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Default cooldown interval between automatic background update checks (1 hour).
 pub const AUTO_CHECK_INTERVAL_SECS: u64 = 60 * 60;
+
+/// Maximum permitted size for a downloaded release package (512 MiB) to prevent disk exhaustion.
+pub const MAX_UPDATE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum permitted size for update API metadata / checksum manifests (16 MiB).
+const MAX_UPDATE_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum total uncompressed size permitted when extracting a portable update ZIP (1 GiB).
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_EXTRACTED_ZIP_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Maximum number of entries permitted inside a portable update ZIP archive.
+#[cfg_attr(not(windows), allow(dead_code))]
+const MAX_ZIP_ENTRIES: usize = 4096;
 
 /// Returns the GitHub Releases web page URL for `repo_slug`.
 pub fn releases_page_url(repo_slug: &str) -> String {
@@ -710,6 +724,15 @@ pub fn download_and_verify_release_asset_with_progress(
             asset.name
         )));
     }
+    validate_update_url(&asset.download_url)?;
+    if asset.size_bytes > MAX_UPDATE_BYTES {
+        return Err(CoreError::invalid_input(format!(
+            "refusing to download release asset `{}`: declared size ({}) exceeds maximum allowed limit ({})",
+            asset.name,
+            format_update_bytes(asset.size_bytes),
+            format_update_bytes(MAX_UPDATE_BYTES),
+        )));
+    }
     let safe_name = validate_safe_single_segment(&asset.name, "release asset filename")?;
     if safe_name.starts_with('.') {
         return Err(CoreError::invalid_input(format!(
@@ -732,16 +755,19 @@ pub fn download_and_verify_release_asset_with_progress(
     let total_hint = (asset.size_bytes > 0).then_some(asset.size_bytes);
     let expected_lower = expected_hex.to_ascii_lowercase();
 
-    // Reuse an existing verified cached package when its SHA-256 matches.
+    // Reuse an existing verified cached package when its size and SHA-256 match.
     if final_path.is_file() {
+        let within_cap = std::fs::metadata(&final_path)
+            .is_ok_and(|m| m.len() <= MAX_UPDATE_BYTES);
         on_progress(UpdateDownloadProgress {
             downloaded_bytes: asset.size_bytes,
             total_bytes: total_hint,
             percent: Some(100),
             stage: UpdateDownloadStage::VerifyingChecksum,
         });
-        if sha256_file(&final_path)
-            .is_ok_and(|actual| constant_time_eq_ascii(&actual, &expected_lower))
+        if within_cap
+            && sha256_file(&final_path)
+                .is_ok_and(|actual| constant_time_eq_ascii(&actual, &expected_lower))
         {
             return Ok(final_path);
         }
@@ -823,6 +849,27 @@ fn stream_download_once(
     cancel: Option<&CancellationToken>,
     on_progress: &mut impl FnMut(UpdateDownloadProgress),
 ) -> CoreResult<(String, u64)> {
+    stream_download_once_with_cap(
+        url,
+        part_path,
+        total_hint,
+        proxy,
+        MAX_UPDATE_BYTES,
+        cancel,
+        on_progress,
+    )
+}
+
+fn stream_download_once_with_cap(
+    url: &str,
+    part_path: &Path,
+    total_hint: Option<u64>,
+    proxy: Option<&str>,
+    max_bytes: u64,
+    cancel: Option<&CancellationToken>,
+    on_progress: &mut impl FnMut(UpdateDownloadProgress),
+) -> CoreResult<(String, u64)> {
+    validate_update_url(url)?;
     let agent = build_update_http_agent_with_proxy(proxy, Duration::from_secs(60));
     let resp = agent
         .get(url)
@@ -830,11 +877,23 @@ fn stream_download_once(
         .call()
         .map_err(map_ureq_err)?;
 
-    let content_len = resp
+    // Re-validate the final URL after any HTTP redirects so a redirect cannot downgrade HTTPS -> HTTP.
+    validate_update_url(resp.get_url())?;
+
+    let header_len = resp
         .header("Content-Length")
         .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .or(total_hint);
+        .filter(|&n| n > 0);
+    if let Some(len) = header_len
+        && len > max_bytes
+    {
+        return Err(CoreError::invalid_input(format!(
+            "update download size ({}) exceeds maximum allowed limit ({})",
+            format_update_bytes(len),
+            format_update_bytes(max_bytes),
+        )));
+    }
+    let content_len = header_len.or(total_hint);
 
     on_progress(UpdateDownloadProgress {
         downloaded_bytes: 0,
@@ -862,13 +921,22 @@ fn stream_download_once(
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                let next_downloaded = downloaded.saturating_add(n as u64);
+                if next_downloaded > max_bytes {
+                    drop(file);
+                    let _ = std::fs::remove_file(part_path);
+                    return Err(CoreError::invalid_input(format!(
+                        "update download exceeded maximum allowed size ({})",
+                        format_update_bytes(max_bytes),
+                    )));
+                }
                 hasher.update(&buf[..n]);
                 if let Err(e) = file.write_all(&buf[..n]) {
                     drop(file);
                     let _ = std::fs::remove_file(part_path);
                     return Err(CoreError::io("writing downloaded update asset", e));
                 }
-                downloaded = downloaded.saturating_add(n as u64);
+                downloaded = next_downloaded;
                 if last_emit.elapsed() >= Duration::from_millis(60) {
                     last_emit = Instant::now();
                     let percent = content_len
@@ -972,6 +1040,7 @@ pub fn apply_downloaded_update(prepared: &PreparedUpdate) -> CoreResult<UpdateIn
                 path: staged_exe.clone(),
             });
         }
+        verify_windows_authenticode_signature(staged_exe)?;
         spawn_windows_portable_replace_and_relaunch(staged_exe, target_exe)?;
         return Ok(UpdateInstallAction::RestartNow);
     }
@@ -1031,10 +1100,15 @@ fn prepare_platform_staging(
                 percent: Some(100),
                 stage: UpdateDownloadStage::Extracting,
             });
-            if let Ok(staged_exe) = extract_windows_portable_zip(package_path, version_dir, cancel)
-            {
-                return Ok((Some(staged_exe), Some(target_exe)));
-            }
+            let staged_exe = extract_windows_portable_zip(package_path, version_dir, cancel)?;
+            on_progress(UpdateDownloadProgress {
+                downloaded_bytes: asset_size,
+                total_bytes: (asset_size > 0).then_some(asset_size),
+                percent: Some(100),
+                stage: UpdateDownloadStage::VerifyingSignature,
+            });
+            verify_windows_authenticode_signature(&staged_exe)?;
+            return Ok((Some(staged_exe), Some(target_exe)));
         }
         Ok((None, None))
     }
@@ -1095,43 +1169,561 @@ fn extract_windows_portable_zip(
     version_dir: &Path,
     cancel: Option<&CancellationToken>,
 ) -> CoreResult<PathBuf> {
+    let extract_dir = version_dir.join("extracted");
+    extract_zip_safely_with_limit(zip_path, &extract_dir, MAX_EXTRACTED_ZIP_BYTES, cancel)?;
+    let candidate = extract_dir.join("gitrust.exe");
+    let is_regular = std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_file());
+    if is_regular {
+        Ok(candidate)
+    } else {
+        Err(CoreError::PathNotFound { path: candidate })
+    }
+}
+
+/// Validates that an update download/manifest URL uses HTTPS (allowing strict loopback HTTP only
+/// inside unit tests). Rejects cleartext HTTP, userinfo (`@`), and control characters.
+fn validate_update_url(url: &str) -> CoreResult<()> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(CoreError::invalid_input(
+            "update URL is empty or contains invalid characters",
+        ));
+    }
+    if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
+        let rest = &trimmed[8..];
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty() || authority.contains(['@', '\\']) {
+            return Err(CoreError::invalid_input(
+                "update HTTPS URL has an invalid host authority",
+            ));
+        }
+        return Ok(());
+    }
+    #[cfg(test)]
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        let rest = &trimmed[7..];
+        let authority = rest.split('/').next().unwrap_or("");
+        if !authority.contains(['@', '?', '#', '\\'])
+            && let Some((host, port_str)) = authority.split_once(':')
+            && !port_str.is_empty()
+            && port_str.bytes().all(|b| b.is_ascii_digit())
+            && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+            && (host.eq_ignore_ascii_case("127.0.0.1") || host.eq_ignore_ascii_case("localhost"))
+        {
+            return Ok(());
+        }
+    }
+    Err(CoreError::invalid_input(format!(
+        "refusing non-HTTPS update URL `{}`",
+        redact_sensitive_text(trimmed)
+    )))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+struct ZipCdEntry {
+    name: String,
+    compression_method: u16,
+    crc32: u32,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    local_header_offset: u64,
+    is_dir: bool,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_u16_le(bytes: &[u8], off: usize) -> CoreResult<u16> {
+    let slice = bytes
+        .get(off..off + 2)
+        .ok_or_else(|| CoreError::invalid_input("truncated ZIP header"))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn read_u32_le(bytes: &[u8], off: usize) -> CoreResult<u32> {
+    let slice = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| CoreError::invalid_input("truncated ZIP header"))?;
+    Ok(u32::from_le_bytes([
+        slice[0], slice[1], slice[2], slice[3],
+    ]))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn find_zip_eocd(file: &mut File, file_len: u64) -> CoreResult<(usize, u64, u64)> {
+    if file_len < 22 {
+        return Err(CoreError::invalid_input("invalid ZIP archive: too small"));
+    }
+    let search_len = file_len.min(65_535 + 22) as usize;
+    let start_pos = file_len - search_len as u64;
+    file.seek(SeekFrom::Start(start_pos))
+        .map_err(|e| CoreError::io("seeking ZIP end of central directory", e))?;
+    let mut tail = vec![0u8; search_len];
+    file.read_exact(&mut tail)
+        .map_err(|e| CoreError::io("reading ZIP end of central directory", e))?;
+
+    let mut pos = tail.len().saturating_sub(22);
+    loop {
+        if tail.get(pos..pos + 4) == Some(&[0x50, 0x4b, 0x05, 0x06]) {
+            let comment_len = usize::from(read_u16_le(&tail, pos + 20)?);
+            if pos + 22 + comment_len == tail.len() {
+                let entry_count = usize::from(read_u16_le(&tail, pos + 10)?);
+                let cd_size = u64::from(read_u32_le(&tail, pos + 12)?);
+                let cd_offset = u64::from(read_u32_le(&tail, pos + 16)?);
+                if entry_count == usize::from(u16::MAX)
+                    || cd_size == u64::from(u32::MAX)
+                    || cd_offset == u64::from(u32::MAX)
+                {
+                    return Err(CoreError::invalid_input(
+                        "ZIP64 update archives are not supported",
+                    ));
+                }
+                return Ok((entry_count, cd_offset, cd_size));
+            }
+        }
+        if pos == 0 {
+            break;
+        }
+        pos -= 1;
+    }
+    Err(CoreError::invalid_input(
+        "invalid ZIP archive: missing end of central directory record",
+    ))
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_zip_central_directory(file: &mut File, file_len: u64) -> CoreResult<Vec<ZipCdEntry>> {
+    let (entry_count, cd_offset, cd_size) = find_zip_eocd(file, file_len)?;
+    if entry_count > MAX_ZIP_ENTRIES {
+        return Err(CoreError::invalid_input(format!(
+            "ZIP archive contains too many entries ({entry_count} > {MAX_ZIP_ENTRIES})"
+        )));
+    }
+    if cd_offset.saturating_add(cd_size) > file_len || cd_size > MAX_UPDATE_METADATA_BYTES {
+        return Err(CoreError::invalid_input(
+            "ZIP central directory bounds are invalid",
+        ));
+    }
+    file.seek(SeekFrom::Start(cd_offset))
+        .map_err(|e| CoreError::io("seeking ZIP central directory", e))?;
+    let mut cd_buf = vec![0u8; cd_size as usize];
+    file.read_exact(&mut cd_buf)
+        .map_err(|e| CoreError::io("reading ZIP central directory", e))?;
+
+    let mut entries = Vec::with_capacity(entry_count);
+    let mut off = 0usize;
+    for _ in 0..entry_count {
+        if cd_buf.get(off..off + 4) != Some(&[0x50, 0x4b, 0x01, 0x02]) || off + 46 > cd_buf.len() {
+            return Err(CoreError::invalid_input(
+                "corrupted ZIP central directory entry",
+            ));
+        }
+        let version_made_by = read_u16_le(&cd_buf, off + 4)?;
+        let flags = read_u16_le(&cd_buf, off + 8)?;
+        if flags & 0x0001 != 0 {
+            return Err(CoreError::invalid_input(
+                "encrypted ZIP update entries are not supported",
+            ));
+        }
+        let compression_method = read_u16_le(&cd_buf, off + 10)?;
+        let crc32 = read_u32_le(&cd_buf, off + 16)?;
+        let compressed_size = u64::from(read_u32_le(&cd_buf, off + 20)?);
+        let uncompressed_size = u64::from(read_u32_le(&cd_buf, off + 24)?);
+        let name_len = usize::from(read_u16_le(&cd_buf, off + 28)?);
+        let extra_len = usize::from(read_u16_le(&cd_buf, off + 30)?);
+        let comment_len = usize::from(read_u16_le(&cd_buf, off + 32)?);
+        let external_attr = read_u32_le(&cd_buf, off + 38)?;
+        let local_header_offset = u64::from(read_u32_le(&cd_buf, off + 42)?);
+
+        // Reject Unix symlinks (`S_IFLNK = 0o120000`) to prevent symlink-based Zip Slip escapes.
+        if (version_made_by >> 8) == 3 && ((external_attr >> 16) & 0o170_000) == 0o120_000 {
+            return Err(CoreError::invalid_input(
+                "refusing symbolic link entry in update ZIP archive",
+            ));
+        }
+
+        let name_start = off + 46;
+        let name_end = name_start + name_len;
+        let next_off = name_end + extra_len + comment_len;
+        if next_off > cd_buf.len() {
+            return Err(CoreError::invalid_input(
+                "truncated ZIP central directory filename",
+            ));
+        }
+        let name = std::str::from_utf8(&cd_buf[name_start..name_end])
+            .map_err(|_| CoreError::invalid_input("non-UTF-8 filename in update ZIP archive"))?
+            .to_string();
+        let is_dir = name.ends_with('/') || name.ends_with('\\');
+
+        entries.push(ZipCdEntry {
+            name,
+            compression_method,
+            crc32,
+            compressed_size,
+            uncompressed_size,
+            local_header_offset,
+            is_dir,
+        });
+        off = next_off;
+    }
+    Ok(entries)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_windows_reserved_device_name(component: &str) -> bool {
+    let stem = component.split('.').next().unwrap_or(component);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// Strictly validates a ZIP entry path against Zip Slip traversal, absolute paths, drive letters,
+/// NTFS Alternate Data Streams (`:`), control characters, and reserved Windows device names.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn validate_zip_entry_relative_path(raw_name: &str) -> CoreResult<PathBuf> {
+    if raw_name.is_empty()
+        || raw_name.starts_with('/')
+        || raw_name.starts_with('\\')
+        || raw_name.contains(':')
+        || raw_name.chars().any(char::is_control)
+    {
+        return Err(CoreError::invalid_input(format!(
+            "unsafe ZIP entry path `{raw_name}`"
+        )));
+    }
+    let trimmed = raw_name.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return Err(CoreError::invalid_input(format!(
+            "unsafe empty ZIP entry path `{raw_name}`"
+        )));
+    }
+    let mut rel = PathBuf::new();
+    for segment in trimmed.split(['/', '\\']) {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.ends_with(['.', ' '])
+            || is_windows_reserved_device_name(segment)
+        {
+            return Err(CoreError::invalid_input(format!(
+                "unsafe ZIP entry path `{raw_name}`"
+            )));
+        }
+        rel.push(segment);
+    }
+    Ok(rel)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn extract_single_zip_file_entry(
+    file: &mut File,
+    entry: &ZipCdEntry,
+    dest_path: &Path,
+    remaining_budget: u64,
+) -> CoreResult<u64> {
+    file.seek(SeekFrom::Start(entry.local_header_offset))
+        .map_err(|e| CoreError::io("seeking ZIP local file header", e))?;
+    let mut lh = [0u8; 30];
+    file.read_exact(&mut lh)
+        .map_err(|e| CoreError::io("reading ZIP local file header", e))?;
+    if lh[0..4] != [0x50, 0x4b, 0x03, 0x04] {
+        return Err(CoreError::invalid_input(
+            "corrupted ZIP local file header signature",
+        ));
+    }
+    let lh_name_len = u64::from(read_u16_le(&lh, 26)?);
+    let lh_extra_len = u64::from(read_u16_le(&lh, 28)?);
+    let data_offset = entry
+        .local_header_offset
+        .checked_add(30 + lh_name_len + lh_extra_len)
+        .ok_or_else(|| CoreError::invalid_input("ZIP local header offset overflow"))?;
+    file.seek(SeekFrom::Start(data_offset))
+        .map_err(|e| CoreError::io("seeking ZIP entry data", e))?;
+
+    let mut limited = file.take(entry.compressed_size);
+    let mut out_file =
+        File::create(dest_path).map_err(|e| CoreError::io("creating extracted ZIP file", e))?;
+
+    let mut crc = flate2::Crc::new();
+    let mut written = 0u64;
+    let mut copy_with_limits = |reader: &mut dyn Read| -> CoreResult<()> {
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| CoreError::io("decompressing update ZIP entry", e))?;
+            if n == 0 {
+                break;
+            }
+            written = written.saturating_add(n as u64);
+            if written > remaining_budget || written > entry.uncompressed_size {
+                return Err(CoreError::invalid_input(
+                    "ZIP entry exceeded declared or maximum allowed uncompressed size",
+                ));
+            }
+            crc.update(&buf[..n]);
+            out_file
+                .write_all(&buf[..n])
+                .map_err(|e| CoreError::io("writing extracted update file", e))?;
+        }
+        Ok(())
+    };
+
+    match entry.compression_method {
+        0 => copy_with_limits(&mut limited)?,
+        8 => {
+            let mut decoder = flate2::read::DeflateDecoder::new(&mut limited);
+            copy_with_limits(&mut decoder)?;
+        }
+        other => {
+            return Err(CoreError::invalid_input(format!(
+                "unsupported ZIP compression method {other}"
+            )));
+        }
+    }
+
+    if written != entry.uncompressed_size {
+        return Err(CoreError::invalid_input(format!(
+            "ZIP entry `{}` size mismatch (expected {}, got {written})",
+            entry.name, entry.uncompressed_size
+        )));
+    }
+    if crc.sum() != entry.crc32 {
+        return Err(CoreError::invalid_input(format!(
+            "ZIP entry `{}` CRC-32 checksum mismatch",
+            entry.name
+        )));
+    }
+    out_file
+        .flush()
+        .map_err(|e| CoreError::io("flushing extracted update file", e))?;
+    Ok(written)
+}
+
+/// Safely extracts a ZIP archive into `extract_dir` in pure Rust with strict Zip Slip canonical
+/// containment, symlink rejection, CRC-32 verification, and total uncompressed byte capping.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn extract_zip_safely_with_limit(
+    zip_path: &Path,
+    extract_dir: &Path,
+    max_total_bytes: u64,
+    cancel: Option<&CancellationToken>,
+) -> CoreResult<()> {
     if cancel.is_some_and(CancellationToken::is_cancelled) {
         return Err(CoreError::Cancelled {
             reason: "update extraction cancelled".to_string(),
         });
     }
-    let extract_dir = version_dir.join("extracted");
-    let _ = std::fs::remove_dir_all(&extract_dir);
-    std::fs::create_dir_all(&extract_dir)
+    let _ = std::fs::remove_dir_all(extract_dir);
+    std::fs::create_dir_all(extract_dir)
         .map_err(|e| CoreError::io("creating update extraction directory", e))?;
+    let canonical_root = std::fs::canonicalize(extract_dir)
+        .map_err(|e| CoreError::io("canonicalizing update extraction directory", e))?;
 
+    let mut zip_file =
+        File::open(zip_path).map_err(|e| CoreError::io("opening update ZIP archive", e))?;
+    let file_len = zip_file
+        .metadata()
+        .map_err(|e| CoreError::io("reading update ZIP metadata", e))?
+        .len();
+    let entries = parse_zip_central_directory(&mut zip_file, file_len)?;
+
+    let mut total_written = 0u64;
+    for entry in &entries {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            let _ = std::fs::remove_dir_all(extract_dir);
+            return Err(CoreError::Cancelled {
+                reason: "update extraction cancelled".to_string(),
+            });
+        }
+        let rel = match validate_zip_entry_relative_path(&entry.name) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(extract_dir);
+                return Err(err);
+            }
+        };
+        let dest_path = canonical_root.join(&rel);
+        if entry.is_dir {
+            std::fs::create_dir_all(&dest_path)
+                .map_err(|e| CoreError::io("creating extracted ZIP subdirectory", e))?;
+            let canon_dir = std::fs::canonicalize(&dest_path)
+                .map_err(|e| CoreError::io("canonicalizing extracted ZIP subdirectory", e))?;
+            if !canon_dir.starts_with(&canonical_root) {
+                let _ = std::fs::remove_dir_all(extract_dir);
+                return Err(CoreError::invalid_input(format!(
+                    "ZIP entry `{}` escaped extraction directory",
+                    entry.name
+                )));
+            }
+            continue;
+        }
+        let Some(parent) = dest_path.parent() else {
+            let _ = std::fs::remove_dir_all(extract_dir);
+            return Err(CoreError::invalid_input("ZIP entry has no parent directory"));
+        };
+        std::fs::create_dir_all(parent)
+            .map_err(|e| CoreError::io("creating parent directory for ZIP entry", e))?;
+        let canon_parent = std::fs::canonicalize(parent)
+            .map_err(|e| CoreError::io("canonicalizing parent directory for ZIP entry", e))?;
+        if !canon_parent.starts_with(&canonical_root) {
+            let _ = std::fs::remove_dir_all(extract_dir);
+            return Err(CoreError::invalid_input(format!(
+                "ZIP entry `{}` escaped extraction directory",
+                entry.name
+            )));
+        }
+
+        let remaining = max_total_bytes.saturating_sub(total_written);
+        match extract_single_zip_file_entry(&mut zip_file, entry, &dest_path, remaining) {
+            Ok(written) => total_written = total_written.saturating_add(written),
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(extract_dir);
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parsed Authenticode signature metadata returned by Windows `Get-AuthenticodeSignature`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+struct WindowsAuthenticodeInfo {
+    status: String,
+    thumbprint: Option<String>,
+    subject: Option<String>,
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_windows_authenticode_json(raw_json: &str) -> CoreResult<WindowsAuthenticodeInfo> {
+    #[derive(Deserialize)]
+    struct RawSig {
+        #[serde(rename = "Status")]
+        status: String,
+        #[serde(rename = "Thumbprint")]
+        thumbprint: Option<String>,
+        #[serde(rename = "Subject")]
+        subject: Option<String>,
+    }
+    let parsed: RawSig =
+        serde_json::from_str(raw_json.trim()).map_err(|e| CoreError::Serialization {
+            context: "parsing Windows Authenticode signature output".to_string(),
+            detail: e.to_string(),
+        })?;
+    Ok(WindowsAuthenticodeInfo {
+        status: parsed.status.trim().to_string(),
+        thumbprint: parsed
+            .thumbprint
+            .map(|s| s.trim().to_ascii_uppercase())
+            .filter(|s| !s.is_empty()),
+        subject: parsed
+            .subject
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+    })
+}
+
+/// Validates a candidate Windows update binary's Authenticode signature against the currently
+/// running binary:
+/// - Always rejects tampered / untrusted signatures (`HashMismatch`, `NotTrusted`, etc.).
+/// - When the running binary is validly signed, requires the update to also be `Valid` and signed
+///   by the same certificate thumbprint or publisher subject (preventing unsigned or third-party
+///   replacement).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn validate_windows_authenticode_match(
+    current: Option<&WindowsAuthenticodeInfo>,
+    candidate: &WindowsAuthenticodeInfo,
+) -> CoreResult<()> {
+    let cand_valid = candidate.status.eq_ignore_ascii_case("Valid");
+    let cand_not_signed = candidate.status.eq_ignore_ascii_case("NotSigned");
+    if !cand_valid && !cand_not_signed {
+        return Err(CoreError::invalid_input(format!(
+            "Windows Authenticode verification failed with status `{}`",
+            candidate.status
+        )));
+    }
+
+    if let Some(cur) = current
+        && cur.status.eq_ignore_ascii_case("Valid")
+    {
+        if !cand_valid {
+            return Err(CoreError::invalid_input(
+                "refusing unsigned Windows update package when current installation is Authenticode-signed",
+            ));
+        }
+        let thumb_matches = cur
+            .thumbprint
+            .as_deref()
+            .zip(candidate.thumbprint.as_deref())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        let subject_matches = cur
+            .subject
+            .as_deref()
+            .zip(candidate.subject.as_deref())
+            .is_some_and(|(a, b)| a == b);
+        if !thumb_matches && !subject_matches {
+            return Err(CoreError::invalid_input(
+                "Windows Authenticode signer identity does not match the current installation",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn query_windows_authenticode(path: &Path) -> CoreResult<WindowsAuthenticodeInfo> {
     let mut cmd = std::process::Command::new("powershell.exe");
     configure_background_command(&mut cmd);
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        "Expand-Archive -LiteralPath $env:GITRUST_UPD_ZIP -DestinationPath $env:GITRUST_UPD_DEST -Force",
+        "$s = Get-AuthenticodeSignature -LiteralPath $env:GITRUST_SIG_PATH; [PSCustomObject]@{ Status = $s.Status.ToString(); Thumbprint = if ($s.SignerCertificate) { $s.SignerCertificate.Thumbprint } else { $null }; Subject = if ($s.SignerCertificate) { $s.SignerCertificate.Subject } else { $null } } | ConvertTo-Json -Compress",
     ])
-    .env("GITRUST_UPD_ZIP", zip_path)
-    .env("GITRUST_UPD_DEST", &extract_dir)
+    .env("GITRUST_SIG_PATH", path)
     .stdin(std::process::Stdio::null());
-
     let output = cmd
         .output()
-        .map_err(|e| CoreError::io("extracting Windows portable update ZIP", e))?;
+        .map_err(|e| CoreError::io("verifying Windows Authenticode signature", e))?;
     if !output.status.success() {
         return Err(CoreError::invalid_input(format!(
-            "failed to extract update ZIP: {}",
+            "Windows Authenticode check failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    let candidate = extract_dir.join("gitrust.exe");
-    if candidate.is_file() {
-        Ok(candidate)
-    } else {
-        Err(CoreError::PathNotFound { path: candidate })
-    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_windows_authenticode_json(&stdout)
+}
+
+#[cfg(windows)]
+fn verify_windows_authenticode_signature(staged_exe: &Path) -> CoreResult<()> {
+    let candidate = query_windows_authenticode(staged_exe)?;
+    let current = std::env::current_exe()
+        .ok()
+        .and_then(|exe| query_windows_authenticode(&exe).ok());
+    validate_windows_authenticode_match(current.as_ref(), &candidate)
 }
 
 #[cfg(windows)]
@@ -1267,6 +1859,125 @@ fn extract_macos_app_from_dmg(
     Ok(staged_app)
 }
 
+/// Parsed `codesign -dvv` signing identity metadata for a macOS `.app` bundle.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct MacOsCodesignIdentity {
+    adhoc: bool,
+    team_id: Option<String>,
+    identifier: Option<String>,
+    authorities: Vec<String>,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn parse_macos_codesign_identity(codesign_output: &str) -> MacOsCodesignIdentity {
+    let mut id = MacOsCodesignIdentity::default();
+    for raw_line in codesign_output.lines() {
+        let line = raw_line.trim();
+        if let Some(sig) = line.strip_prefix("Signature=") {
+            if sig.trim().eq_ignore_ascii_case("adhoc") {
+                id.adhoc = true;
+            }
+        } else if let Some(team) = line.strip_prefix("TeamIdentifier=") {
+            let trimmed = team.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("not set") {
+                id.team_id = Some(trimmed.to_string());
+            }
+        } else if let Some(bundle_id) = line.strip_prefix("Identifier=") {
+            let trimmed = bundle_id.trim();
+            if !trimmed.is_empty() {
+                id.identifier = Some(trimmed.to_string());
+            }
+        } else if let Some(auth) = line.strip_prefix("Authority=") {
+            let trimmed = auth.trim();
+            if !trimmed.is_empty() {
+                id.authorities.push(trimmed.to_string());
+            }
+        }
+    }
+    id
+}
+
+/// Validates a candidate macOS `.app` bundle's signing identity:
+/// - Always rejects ad-hoc signatures (`codesign -s -`), missing `TeamIdentifier`, or empty
+///   certificate authority chains.
+/// - When the currently running `.app` bundle has a `TeamIdentifier` / bundle `Identifier`,
+///   requires the candidate update bundle to match both exactly.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn validate_macos_codesign_match(
+    current: Option<&MacOsCodesignIdentity>,
+    candidate: &MacOsCodesignIdentity,
+) -> CoreResult<()> {
+    if candidate.adhoc {
+        return Err(CoreError::invalid_input(
+            "refusing ad-hoc signed macOS update bundle",
+        ));
+    }
+    let Some(cand_team) = candidate.team_id.as_deref() else {
+        return Err(CoreError::invalid_input(
+            "macOS update bundle is missing a valid Apple TeamIdentifier",
+        ));
+    };
+    if candidate.authorities.is_empty() {
+        return Err(CoreError::invalid_input(
+            "macOS update bundle has no valid code-signing authority chain",
+        ));
+    }
+    if let Some(cur) = current {
+        if let Some(cur_team) = cur.team_id.as_deref()
+            && cur_team != cand_team
+        {
+            return Err(CoreError::invalid_input(format!(
+                "macOS update TeamIdentifier `{cand_team}` does not match running app `{cur_team}`"
+            )));
+        }
+        if let (Some(cur_id), Some(cand_id)) =
+            (cur.identifier.as_deref(), candidate.identifier.as_deref())
+            && cur_id != cand_id
+        {
+            return Err(CoreError::invalid_input(format!(
+                "macOS update bundle Identifier `{cand_id}` does not match running app `{cur_id}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn query_macos_codesign_identity(app_bundle: &Path) -> CoreResult<MacOsCodesignIdentity> {
+    let output = std::process::Command::new("codesign")
+        .args(["-dvv"])
+        .arg(app_bundle)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| CoreError::io("inspecting macOS code signature identity", e))?;
+    if !output.status.success() {
+        return Err(CoreError::invalid_input(format!(
+            "macOS code signature inspection failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout),
+    );
+    Ok(parse_macos_codesign_identity(&combined))
+}
+
+#[cfg(target_os = "macos")]
+fn detect_running_macos_app_bundle() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let mut cur = exe.parent();
+    while let Some(dir) = cur {
+        if dir.extension().is_some_and(|e| e == "app") {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
 #[cfg(target_os = "macos")]
 fn verify_macos_app_signature(app_bundle: &Path) -> CoreResult<()> {
     let output = std::process::Command::new("codesign")
@@ -1281,7 +1992,10 @@ fn verify_macos_app_signature(app_bundle: &Path) -> CoreResult<()> {
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    Ok(())
+    let candidate = query_macos_codesign_identity(app_bundle)?;
+    let current = detect_running_macos_app_bundle()
+        .and_then(|running| query_macos_codesign_identity(&running).ok());
+    validate_macos_codesign_match(current.as_ref(), &candidate)
 }
 
 #[cfg(target_os = "macos")]
@@ -1502,6 +2216,7 @@ fn http_get_string_with_retry(url: &str, cancel: Option<&CancellationToken>) -> 
 }
 
 fn http_get_string(agent: &ureq::Agent, url: &str) -> CoreResult<String> {
+    validate_update_url(url)?;
     let resp = agent
         .get(url)
         .set("Accept", "application/vnd.github+json")
@@ -1509,7 +2224,18 @@ fn http_get_string(agent: &ureq::Agent, url: &str) -> CoreResult<String> {
         .set("User-Agent", concat!("GitRust/", env!("CARGO_PKG_VERSION")))
         .call()
         .map_err(map_ureq_err)?;
-    resp.into_string()
+    validate_update_url(resp.get_url())?;
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(MAX_UPDATE_METADATA_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| CoreError::network(None, redact_sensitive_text(&e.to_string())))?;
+    if bytes.len() as u64 > MAX_UPDATE_METADATA_BYTES {
+        return Err(CoreError::invalid_input(
+            "update metadata response exceeded maximum allowed size",
+        ));
+    }
+    String::from_utf8(bytes)
         .map_err(|e| CoreError::network(None, redact_sensitive_text(&e.to_string())))
 }
 
@@ -2260,5 +2986,264 @@ mod tests {
         assert!(matches!(err, CoreError::Cancelled { .. }));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    fn build_test_zip(entries: &[(&str, &[u8], u16, u16, u32)]) -> Vec<u8> {
+        let mut archive = Vec::new();
+        let mut central = Vec::new();
+
+        for &(name, raw_data, method, version_made_by, external_attr) in entries {
+            let mut crc = flate2::Crc::new();
+            crc.update(raw_data);
+            let crc_val = crc.sum();
+
+            let compressed = if method == 8 {
+                let mut enc = flate2::write::DeflateEncoder::new(
+                    Vec::new(),
+                    flate2::Compression::default(),
+                );
+                enc.write_all(raw_data).expect("deflate");
+                enc.finish().expect("finish deflate")
+            } else {
+                raw_data.to_vec()
+            };
+
+            let local_off = archive.len() as u32;
+            let name_bytes = name.as_bytes();
+            let comp_len = compressed.len() as u32;
+            let uncomp_len = raw_data.len() as u32;
+
+            // Local file header
+            archive.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            archive.extend_from_slice(&20u16.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&method.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&crc_val.to_le_bytes());
+            archive.extend_from_slice(&comp_len.to_le_bytes());
+            archive.extend_from_slice(&uncomp_len.to_le_bytes());
+            archive.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(name_bytes);
+            archive.extend_from_slice(&compressed);
+
+            // Central directory header
+            central.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            central.extend_from_slice(&version_made_by.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&method.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&crc_val.to_le_bytes());
+            central.extend_from_slice(&comp_len.to_le_bytes());
+            central.extend_from_slice(&uncomp_len.to_le_bytes());
+            central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&external_attr.to_le_bytes());
+            central.extend_from_slice(&local_off.to_le_bytes());
+            central.extend_from_slice(name_bytes);
+        }
+
+        let cd_offset = archive.len() as u32;
+        let cd_size = central.len() as u32;
+        let count = entries.len() as u16;
+        archive.extend_from_slice(&central);
+
+        // End of central directory
+        archive.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive.extend_from_slice(&count.to_le_bytes());
+        archive.extend_from_slice(&count.to_le_bytes());
+        archive.extend_from_slice(&cd_size.to_le_bytes());
+        archive.extend_from_slice(&cd_offset.to_le_bytes());
+        archive.extend_from_slice(&0u16.to_le_bytes());
+        archive
+    }
+
+    #[test]
+    fn updater_enforces_https_and_max_download_size_cap() {
+        use std::io::BufRead;
+        use std::net::TcpListener;
+
+        assert!(validate_update_url("https://github.com/org/repo/releases/download/v1/app.zip").is_ok());
+        assert!(validate_update_url("http://127.0.0.1:8080/app.zip").is_ok());
+        for bad in [
+            "http://example.com/app.zip",
+            "http://127.0.0.1:80@evil.com/app.zip",
+            "http://localhost:80@evil.com/app.zip",
+            "https://user:pass@evil.com/app.zip",
+            "file:///C:/Windows/System32/calc.exe",
+            "https://github.com/app.zip\r\nInjected: 1",
+            "",
+        ] {
+            assert!(
+                validate_update_url(bad).is_err(),
+                "expected validate_update_url({bad:?}) to fail"
+            );
+        }
+
+        // Declared size exceeding MAX_UPDATE_BYTES is rejected before network I/O.
+        let oversized = ReleaseAsset {
+            name: "huge.zip".to_string(),
+            download_url: "https://example.invalid/huge.zip".to_string(),
+            size_bytes: MAX_UPDATE_BYTES + 1,
+            sha256: Some(sha256_hex(b"x")),
+        };
+        let tmp = std::env::temp_dir().join(format!("gitrust_upd_cap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(download_and_verify_release_asset(&oversized, &tmp).is_err());
+
+        // Streaming body exceeding cap aborts and cleans up `.part`.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind cap server");
+        let addr = listener.local_addr().expect("addr");
+        let body = vec![b'A'; 4096];
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut reader = std::io::BufReader::new(stream.try_clone().expect("clone"));
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    line.clear();
+                }
+                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+        let part = tmp.join("over.part");
+        let res = stream_download_once_with_cap(
+            &format!("http://{addr}/over.zip"),
+            &part,
+            None,
+            None,
+            1024,
+            None,
+            &mut |_| {},
+        );
+        assert!(res.is_err());
+        assert!(!part.exists());
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn zip_extractor_handles_valid_archives_and_blocks_zip_slip_symlinks_and_bombs() {
+        let tmp = std::env::temp_dir().join(format!("gitrust_upd_zip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+
+        // Valid archive with stored + deflated entries
+        let valid_zip = build_test_zip(&[
+            ("gitrust.exe", b"MZ-valid-stored", 0, 20, 0),
+            ("sub/readme.txt", b"deflated-hello-world-repeated-repeated", 8, 20, 0),
+        ]);
+        let valid_path = tmp.join("valid.zip");
+        let valid_out = tmp.join("out_valid");
+        std::fs::write(&valid_path, &valid_zip).expect("write valid zip");
+        extract_zip_safely_with_limit(&valid_path, &valid_out, 1024 * 1024, None)
+            .expect("extract valid zip");
+        assert_eq!(
+            std::fs::read(valid_out.join("gitrust.exe")).expect("read exe"),
+            b"MZ-valid-stored"
+        );
+        assert_eq!(
+            std::fs::read(valid_out.join("sub").join("readme.txt")).expect("read sub"),
+            b"deflated-hello-world-repeated-repeated"
+        );
+
+        // Zip Slip & ADS traversal entries must be rejected cleanly
+        for bad_name in [
+            "../evil.exe",
+            "sub/../../evil.exe",
+            "/abs/evil.exe",
+            r"C:\evil.exe",
+            "gitrust.exe:ads",
+            "CON.txt",
+        ] {
+            let bad_zip = build_test_zip(&[(bad_name, b"pwn", 0, 20, 0)]);
+            let bad_path = tmp.join("bad.zip");
+            let bad_out = tmp.join("out_bad");
+            std::fs::write(&bad_path, &bad_zip).expect("write bad zip");
+            assert!(
+                extract_zip_safely_with_limit(&bad_path, &bad_out, 1024 * 1024, None).is_err(),
+                "expected Zip Slip entry {bad_name:?} to be rejected"
+            );
+            assert!(!tmp.join("evil.exe").exists());
+        }
+
+        // Unix symlink entry (`version_made_by` Unix=3, `S_IFLNK = 0o120000`) must be rejected
+        let symlink_zip = build_test_zip(&[("link.exe", b"/etc/passwd", 0, 3 << 8, 0o120_777 << 16)]);
+        let sym_path = tmp.join("sym.zip");
+        std::fs::write(&sym_path, &symlink_zip).expect("write sym zip");
+        assert!(extract_zip_safely_with_limit(&sym_path, &tmp.join("out_sym"), 1024 * 1024, None).is_err());
+
+        // Zip bomb exceeding total uncompressed byte limit must be rejected
+        let bomb_payload = vec![b'0'; 8192];
+        let bomb_zip = build_test_zip(&[("gitrust.exe", &bomb_payload, 8, 20, 0)]);
+        let bomb_path = tmp.join("bomb.zip");
+        std::fs::write(&bomb_path, &bomb_zip).expect("write bomb zip");
+        assert!(extract_zip_safely_with_limit(&bomb_path, &tmp.join("out_bomb"), 1024, None).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn macos_codesign_and_windows_authenticode_validators_reject_untrusted_identities() {
+        let adhoc = parse_macos_codesign_identity(
+            "Executable=/tmp/GitRust.app/Contents/MacOS/gitrust\nIdentifier=com.gitrust.app\nSignature=adhoc\nTeamIdentifier=not set\n",
+        );
+        assert!(adhoc.adhoc);
+        assert!(adhoc.team_id.is_none());
+        assert!(validate_macos_codesign_match(None, &adhoc).is_err());
+
+        let official = parse_macos_codesign_identity(
+            "Identifier=com.gitrust.app\nAuthority=Developer ID Application: GitRust (TEAM123456)\nAuthority=Developer ID Certification Authority\nTeamIdentifier=TEAM123456\n",
+        );
+        let attacker = parse_macos_codesign_identity(
+            "Identifier=com.gitrust.app\nAuthority=Developer ID Application: Evil Corp (EVIL999999)\nTeamIdentifier=EVIL999999\n",
+        );
+        let wrong_bundle = parse_macos_codesign_identity(
+            "Identifier=com.other.app\nAuthority=Developer ID Application: GitRust (TEAM123456)\nTeamIdentifier=TEAM123456\n",
+        );
+        assert!(validate_macos_codesign_match(Some(&official), &official).is_ok());
+        assert!(validate_macos_codesign_match(Some(&official), &attacker).is_err());
+        assert!(validate_macos_codesign_match(Some(&official), &wrong_bundle).is_err());
+        assert!(validate_macos_codesign_match(Some(&official), &adhoc).is_err());
+
+        // Windows Authenticode JSON parsing & publisher matching
+        let win_official = parse_windows_authenticode_json(
+            r#"{"Status":"Valid","Thumbprint":"AABBCCDD","Subject":"CN=GitRust Contributors"}"#,
+        )
+        .expect("parse valid");
+        let win_unsigned = parse_windows_authenticode_json(
+            r#"{"Status":"NotSigned","Thumbprint":null,"Subject":null}"#,
+        )
+        .expect("parse unsigned");
+        let win_tampered = parse_windows_authenticode_json(
+            r#"{"Status":"HashMismatch","Thumbprint":"AABBCCDD","Subject":"CN=GitRust Contributors"}"#,
+        )
+        .expect("parse tampered");
+        let win_other_signer = parse_windows_authenticode_json(
+            r#"{"Status":"Valid","Thumbprint":"11223344","Subject":"CN=Unknown Publisher"}"#,
+        )
+        .expect("parse other");
+
+        assert!(validate_windows_authenticode_match(Some(&win_official), &win_official).is_ok());
+        assert!(validate_windows_authenticode_match(Some(&win_official), &win_unsigned).is_err());
+        assert!(validate_windows_authenticode_match(Some(&win_official), &win_other_signer).is_err());
+        assert!(validate_windows_authenticode_match(Some(&win_official), &win_tampered).is_err());
+        assert!(validate_windows_authenticode_match(Some(&win_unsigned), &win_tampered).is_err());
+        assert!(validate_windows_authenticode_match(Some(&win_unsigned), &win_unsigned).is_ok());
+        assert!(validate_windows_authenticode_match(Some(&win_unsigned), &win_official).is_ok());
     }
 }

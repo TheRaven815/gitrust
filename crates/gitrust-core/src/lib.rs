@@ -175,8 +175,9 @@ pub use security::{redact_sensitive_text, redact_url_secrets};
 pub use staging::{
     ChangeBlockRange, GitIndexLock, MergeFileSplitResult, RawFilePatch, RawPatchHunk, RawPatchLine,
     RawPatchLineKind, build_block_patch, build_hunk_patch, build_multi_hunk_patch, discard_block,
-    discard_hunk, fingerprint_bytes, load_raw_file_patch, parse_raw_file_patch, stage_block,
-    stage_hunk, stage_partial_with_merge_file, unstage_block, unstage_hunk, update_index_hunks,
+    discard_hunk, discard_hunk_with_snapshot, fingerprint_bytes, load_raw_file_patch,
+    parse_raw_file_patch, stage_block, stage_hunk, stage_partial_with_merge_file, unstage_block,
+    unstage_hunk, update_index_hunks,
 };
 pub use stash_shelf::{
     DetailedStashEntry, ShelfEntry, ShelfFileRecord, StashLayerFile, StashLayerKind,

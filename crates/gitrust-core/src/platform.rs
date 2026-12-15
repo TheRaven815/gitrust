@@ -809,6 +809,7 @@ pub fn detect_installed_editors() -> Vec<DetectedEditor> {
         },
     ];
 
+    let path_dirs: Vec<PathBuf> = std::env::split_paths(crate::git_env::enriched_path()).collect();
     let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     let mut results = Vec::with_capacity(SPECS.len());
 
@@ -817,7 +818,11 @@ pub fn detect_installed_editors() -> Vec<DetectedEditor> {
 
         #[cfg(windows)]
         {
-            if let Some(bin) = spec.win_bins.iter().find(|b| command_exists_in_path(b)) {
+            if let Some(bin) = spec
+                .win_bins
+                .iter()
+                .find(|b| command_exists_in_dirs(&path_dirs, b))
+            {
                 found_cmd = Some((*bin).to_string());
             } else if let Some(ref lad) = local_app_data {
                 for rel in spec.win_local_paths {
@@ -835,7 +840,11 @@ pub fn detect_installed_editors() -> Vec<DetectedEditor> {
             let _ = &local_app_data;
             let _ = spec.win_bins;
             let _ = spec.win_local_paths;
-            if let Some(bin) = spec.unix_bins.iter().find(|b| command_exists_in_path(b)) {
+            if let Some(bin) = spec
+                .unix_bins
+                .iter()
+                .find(|b| command_exists_in_dirs(&path_dirs, b))
+            {
                 found_cmd = Some((*bin).to_string());
             } else {
                 #[cfg(target_os = "macos")]
@@ -866,6 +875,7 @@ pub fn detect_installed_editors() -> Vec<DetectedEditor> {
 
 /// Detects available external terminals for the current OS so Settings can offer 1-click presets.
 pub fn detect_installed_terminals() -> Vec<DetectedTerminal> {
+    let path_dirs: Vec<PathBuf> = std::env::split_paths(crate::git_env::enriched_path()).collect();
     #[cfg(windows)]
     {
         vec![
@@ -877,12 +887,12 @@ pub fn detect_installed_terminals() -> Vec<DetectedTerminal> {
             DetectedTerminal {
                 kind: TerminalKind::WindowsTerminal,
                 display_name: "Windows Terminal",
-                installed: command_exists_in_path("wt.exe"),
+                installed: command_exists_in_dirs(&path_dirs, "wt.exe"),
             },
             DetectedTerminal {
                 kind: TerminalKind::PowerShell7,
                 display_name: "PowerShell 7 (pwsh)",
-                installed: command_exists_in_path("pwsh.exe"),
+                installed: command_exists_in_dirs(&path_dirs, "pwsh.exe"),
             },
             DetectedTerminal {
                 kind: TerminalKind::GitBash,
@@ -892,7 +902,7 @@ pub fn detect_installed_terminals() -> Vec<DetectedTerminal> {
             DetectedTerminal {
                 kind: TerminalKind::PowerShell,
                 display_name: "Windows PowerShell",
-                installed: command_exists_in_path("powershell.exe"),
+                installed: command_exists_in_dirs(&path_dirs, "powershell.exe"),
             },
             DetectedTerminal {
                 kind: TerminalKind::Cmd,
@@ -924,7 +934,7 @@ pub fn detect_installed_terminals() -> Vec<DetectedTerminal> {
                 kind: TerminalKind::Ghostty,
                 display_name: "Ghostty",
                 installed: Path::new("/Applications/Ghostty.app").exists()
-                    || command_exists_in_path("ghostty"),
+                    || command_exists_in_dirs(&path_dirs, "ghostty"),
             },
         ]
     }
@@ -940,27 +950,27 @@ pub fn detect_installed_terminals() -> Vec<DetectedTerminal> {
             DetectedTerminal {
                 kind: TerminalKind::Ghostty,
                 display_name: "Ghostty",
-                installed: command_exists_in_path("ghostty"),
+                installed: command_exists_in_dirs(&path_dirs, "ghostty"),
             },
             DetectedTerminal {
                 kind: TerminalKind::Alacritty,
                 display_name: "Alacritty",
-                installed: command_exists_in_path("alacritty"),
+                installed: command_exists_in_dirs(&path_dirs, "alacritty"),
             },
             DetectedTerminal {
                 kind: TerminalKind::Kitty,
                 display_name: "Kitty",
-                installed: command_exists_in_path("kitty"),
+                installed: command_exists_in_dirs(&path_dirs, "kitty"),
             },
             DetectedTerminal {
                 kind: TerminalKind::GnomeTerminal,
                 display_name: "GNOME Terminal",
-                installed: command_exists_in_path("gnome-terminal"),
+                installed: command_exists_in_dirs(&path_dirs, "gnome-terminal"),
             },
             DetectedTerminal {
                 kind: TerminalKind::Konsole,
                 display_name: "Konsole",
-                installed: command_exists_in_path("konsole"),
+                installed: command_exists_in_dirs(&path_dirs, "konsole"),
             },
         ]
     }
@@ -1058,6 +1068,11 @@ pub fn default_app_data_dir() -> PathBuf {
     }
 
     std::env::temp_dir().join("gitrust")
+}
+
+fn command_exists_in_dirs(dirs: &[PathBuf], binary: impl AsRef<OsStr>) -> bool {
+    let bin = binary.as_ref();
+    dirs.iter().any(|dir| dir.join(bin).is_file())
 }
 
 /// Checks whether an executable name exists on the current `PATH` without spawning a subprocess.

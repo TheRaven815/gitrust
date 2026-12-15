@@ -9,6 +9,8 @@
 
 #[cfg(feature = "gui")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "gui")]
+use std::sync::Arc;
 
 #[cfg(feature = "gui")]
 use gpui::{
@@ -1242,6 +1244,42 @@ impl CockpitWorkspace {
                 cx.notify();
             }
             CommandId::DropCommitFile { commit_sha, path } => {
+                let is_tr = active_locale() == Locale::Tr;
+                let short: String = commit_sha.chars().take(7).collect();
+                self.overlay = Some(ActiveOverlay::ConfirmDialog(ConfirmDialogSpec {
+                    severity: ConfirmSeverity::Danger,
+                    title: if is_tr {
+                        "Commit'ten Dosya Değişikliğini Düşür".to_string()
+                    } else {
+                        "Drop File Changes from Commit".to_string()
+                    },
+                    message: if is_tr {
+                        format!(
+                            "`{path}` dosyasındaki değişiklikler `{short}` commit'inden çıkarılacak ve sonraki commit'ler rebase ile yeniden yazılacaktır."
+                        )
+                    } else {
+                        format!(
+                            "Changes to `{path}` will be removed from commit `{short}` and descendant commits will be rewritten via rebase."
+                        )
+                    },
+                    target_summary: Some(format!("{short} · {path}")),
+                    safety_note: Some(if is_tr {
+                        "Uyarı: Bu işlem Git geçmişini yeniden yazar. Paylaşılan dallarda dikkatli kullanın."
+                            .to_string()
+                    } else {
+                        "Warning: This rewrites Git history. Avoid rewriting commits already pushed to shared branches."
+                            .to_string()
+                    }),
+                    confirm_label: if is_tr {
+                        "Değişikliği Düşür".to_string()
+                    } else {
+                        "Drop Changes".to_string()
+                    },
+                    on_confirm: CommandId::ExecuteDropCommitFile { commit_sha, path },
+                }));
+                cx.notify();
+            }
+            CommandId::ExecuteDropCommitFile { commit_sha, path } => {
                 if let Some(repo) = self.active_real_repo_path() {
                     self.run_repo_mutation(
                         "Drop commit file changes",
@@ -1309,6 +1347,53 @@ impl CockpitWorkspace {
                 }
             }
             CommandId::GetFileFromRevision { commit_sha, path } => {
+                let is_tr = active_locale() == Locale::Tr;
+                let short: String = commit_sha.chars().take(7).collect();
+                let is_dirty = self.changes.status_entries.iter().any(|e| e.path == path);
+                self.overlay = Some(ActiveOverlay::ConfirmDialog(ConfirmDialogSpec {
+                    severity: ConfirmSeverity::Danger,
+                    title: if is_tr {
+                        "Revizyondaki Dosyayı Çalışma Ağacına Yaz".to_string()
+                    } else {
+                        "Overwrite File from Revision".to_string()
+                    },
+                    message: if is_tr {
+                        if is_dirty {
+                            format!(
+                                "`{path}` dosyasında kaydedilmemiş yerel değişiklikler var! `{short}` revizyonundaki sürümle değiştirilecek (veya o revizyonda yoksa silinecek) ve yerel düzenlemeleriniz kalıcı olarak kaybolacaktır."
+                            )
+                        } else {
+                            format!(
+                                "Çalışma ağacındaki `{path}` dosyası `{short}` revizyonundaki sürümle değiştirilecektir (dosya o revizyonda yoksa çalışma ağacından silinir)."
+                            )
+                        }
+                    } else if is_dirty {
+                        format!(
+                            "`{path}` currently has uncommitted local edits! Replacing it from revision `{short}` (or removing it if absent in that revision) will permanently overwrite your local changes."
+                        )
+                    } else {
+                        format!(
+                            "The working-tree copy of `{path}` will be overwritten with its contents at revision `{short}` (or removed if it did not exist in that revision)."
+                        )
+                    },
+                    target_summary: Some(format!("{short} → {path}")),
+                    safety_note: Some(if is_tr {
+                        "İpucu: Yerel değişiklikleri kaybetmemek için öncesinde Stash alabilirsiniz."
+                            .to_string()
+                    } else {
+                        "Tip: Create a Stash first if you may need the current working-tree version."
+                            .to_string()
+                    }),
+                    confirm_label: if is_tr {
+                        "Üzerine Yaz".to_string()
+                    } else {
+                        "Overwrite File".to_string()
+                    },
+                    on_confirm: CommandId::ExecuteGetFileFromRevision { commit_sha, path },
+                }));
+                cx.notify();
+            }
+            CommandId::ExecuteGetFileFromRevision { commit_sha, path } => {
                 if let Some(repo) = self.active_real_repo_path() {
                     self.run_repo_mutation(
                         "Get file from revision",
@@ -1870,7 +1955,7 @@ impl CockpitWorkspace {
             &self.diff_options,
         ) {
             Ok(diff) => {
-                self.active_stash_diff = Some(diff);
+                self.active_stash_diff = Some(Arc::new(diff));
                 cx.notify();
             }
             Err(err) => self.push_error_notice(err.to_string(), cx),
@@ -1912,7 +1997,7 @@ impl CockpitWorkspace {
         self.selected_stash_file = Some(file_path.to_string());
         match load_shelf_file_diff(&repo_path, shelf_id, file_path, &self.diff_options) {
             Ok(diff) => {
-                self.active_stash_diff = Some(diff);
+                self.active_stash_diff = Some(Arc::new(diff));
                 cx.notify();
             }
             Err(err) => self.push_error_notice(err.to_string(), cx),
@@ -2039,7 +2124,7 @@ impl CockpitWorkspace {
                 Ok((summary, first_diff)) => {
                     ws.compare_selected_file = summary.files.first().map(|f| f.path.clone());
                     ws.compare_summary = Some(summary);
-                    ws.compare_file_diff = first_diff;
+                    ws.compare_file_diff = first_diff.map(Arc::new);
                     cx.notify();
                 }
                 Err(err) => ws.push_error_notice(err.to_string(), cx),
@@ -2064,7 +2149,7 @@ impl CockpitWorkspace {
             &self.diff_options,
         ) {
             Ok(diff) => {
-                self.compare_file_diff = Some(diff);
+                self.compare_file_diff = Some(Arc::new(diff));
                 cx.notify();
             }
             Err(err) => self.push_error_notice(err.to_string(), cx),

@@ -27,8 +27,9 @@ use gitrust_core::{
     PushPlan, RepoFileWatcher, StagingMode, SyntaxHighlightConfig, UnifiedSelection, active_locale,
     add_local_repo, add_to_gitignore, apply_working_tree_block, audit_registered_repos,
     checkout_branch, clone_repository, configured_remotes, create_branch, create_commit,
-    create_tag, delete_branch, delete_remote_branch, delete_tag, discard_block, discard_hunk,
-    discard_paths, execute_push, fast_forward_branch_in_place, fetch_remote,
+    create_tag, delete_branch, delete_remote_branch, delete_tag, discard_block,
+    discard_hunk_with_snapshot, discard_paths, execute_push, fast_forward_branch_in_place,
+    fetch_remote,
     highlight_computed_diff, init_repository, list_branches_and_tags, load_commit_detail,
     load_commit_file_diff, load_commit_history, load_working_diff,
     platform::{open_in_external_editor, open_in_terminal, reveal_in_file_manager},
@@ -827,15 +828,32 @@ impl CockpitWorkspace {
         self.reload_active_diff(false, cx);
     }
 
-    pub(crate) fn apply_selected_hunks(&mut self, stage: bool, cx: &mut Context<Self>) {
+    pub(crate) fn guard_diff_patch_options(&mut self, cx: &mut Context<Self>) -> bool {
         if self.diff_options.ignore_whitespace {
-            self.status_bar.update(cx, |bar, cx| {
-                bar.push_notice(
-                    NoticeLevel::Warning,
-                    "Disable Ignore Whitespace (-w) before staging/unstaging selected hunks",
-                    cx,
-                );
-            });
+            let msg = if active_locale() == Locale::Tr {
+                "Boşlukları yoksay (-w) açıkken hunk/blok işlemi devre dışı — önce boşlukları gösterin."
+            } else {
+                "Ignore whitespace (-w) is active — disable it before staging, committing, or discarding hunks/blocks."
+            };
+            self.status_bar
+                .update(cx, |bar, cx| bar.push_notice(NoticeLevel::Warning, msg, cx));
+            return false;
+        }
+        if self.diff_options.full_context {
+            let msg = if active_locale() == Locale::Tr {
+                "Tam Bağlam (Full Ctx) açıkken hunk/blok işlemi devre dışı — doğru hunk eşleşmesi için Tam Bağlam'ı kapatın."
+            } else {
+                "Full Context mode is active — disable Full Ctx before staging, committing, or discarding hunks/blocks."
+            };
+            self.status_bar
+                .update(cx, |bar, cx| bar.push_notice(NoticeLevel::Warning, msg, cx));
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn apply_selected_hunks(&mut self, stage: bool, cx: &mut Context<Self>) {
+        if !self.guard_diff_patch_options(cx) {
             return;
         }
         let (Some(repo_path), Some(diff)) = (
@@ -850,7 +868,7 @@ impl CockpitWorkspace {
         }
         let path = diff.path;
         let expected_head = self.active_head_oid.clone();
-        let expected_fp = (!self.diff_options.full_context).then_some(diff.raw_diff_fingerprint);
+        let expected_fp = Some(diff.raw_diff_fingerprint);
         let label = if stage {
             format!("Staging {} hunk(s) in {path}...", hunk_indices.len())
         } else {
@@ -1080,6 +1098,113 @@ impl CockpitWorkspace {
         }
     }
 
+    pub(crate) fn request_discard_hunk_confirm(
+        &mut self,
+        hunk_index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.guard_diff_patch_options(cx) {
+            return;
+        }
+        let Some(diff) = self.active_working_diff.clone() else {
+            return;
+        };
+        let locale = active_locale();
+        let path = diff.path;
+        let expected_diff_fingerprint = diff.raw_diff_fingerprint;
+        self.overlay = Some(ActiveOverlay::ConfirmDialog(
+            crate::components::overlays::ConfirmDialogSpec {
+                severity: crate::components::overlays::ConfirmSeverity::Danger,
+                title: if locale == Locale::Tr {
+                    "Hunk Değişikliğini Geri Al".to_string()
+                } else {
+                    "Discard Hunk Changes".to_string()
+                },
+                message: if locale == Locale::Tr {
+                    format!(
+                        "`{path}` dosyasındaki #{} numaralı hunk'ta bulunan kaydedilmemiş değişiklikler çalışma ağacından geri alınacaktır.",
+                        hunk_index + 1
+                    )
+                } else {
+                    format!(
+                        "Uncommitted working-tree changes in hunk #{} of `{path}` will be discarded.",
+                        hunk_index + 1
+                    )
+                },
+                target_summary: Some(format!("{path} · Hunk #{}", hunk_index + 1)),
+                safety_note: Some(if locale == Locale::Tr {
+                    "Geri aldıktan sonra diff araç çubuğundaki ↺ Geri Al butonu ile işlemi geri alabilirsiniz."
+                        .to_string()
+                } else {
+                    "You can revert this discard using the ↺ Undo button in the diff toolbar."
+                        .to_string()
+                }),
+                confirm_label: if locale == Locale::Tr {
+                    "Hunk'ı Geri Al".to_string()
+                } else {
+                    "Discard Hunk".to_string()
+                },
+                on_confirm: CommandId::ExecuteDiscardHunk {
+                    path,
+                    hunk_index,
+                    expected_diff_fingerprint,
+                },
+            },
+        ));
+        cx.notify();
+    }
+
+    pub(crate) fn execute_discard_hunk_with_undo(
+        &mut self,
+        path: String,
+        hunk_index: usize,
+        expected_diff_fingerprint: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo_path) = self.active_real_repo_path() else {
+            return;
+        };
+        let path_for_undo = path.clone();
+        self.spawn_repo_write(
+            format!("Discarding hunk #{} in {path}...", hunk_index + 1),
+            move || {
+                discard_hunk_with_snapshot(
+                    &repo_path,
+                    &path,
+                    hunk_index,
+                    Some(expected_diff_fingerprint),
+                )
+            },
+            move |ws, res, cx| match res {
+                Ok(snapshot) => {
+                    let has_undo = if let Some(bytes) = snapshot {
+                        ws.block_undo_stack.push(path_for_undo.clone(), bytes);
+                        true
+                    } else {
+                        false
+                    };
+                    let msg = if active_locale() == Locale::Tr {
+                        if has_undo {
+                            format!("{path_for_undo} içindeki hunk geri alındı (↺ Geri Al kullanılabilir)")
+                        } else {
+                            format!("{path_for_undo} içindeki hunk geri alındı")
+                        }
+                    } else if has_undo {
+                        format!("Discarded hunk in {path_for_undo} (Undo available)")
+                    } else {
+                        format!("Discarded hunk in {path_for_undo}")
+                    };
+                    ws.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(NoticeLevel::Success, msg, cx);
+                    });
+                    ws.refresh_active_repo(cx);
+                }
+                Err(err) => ws.report_core_error(&err, cx),
+            },
+            cx,
+        );
+    }
+
     pub(crate) fn apply_hunk_action(
         &mut self,
         hunk_index: usize,
@@ -1087,14 +1212,7 @@ impl CockpitWorkspace {
         discard: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.diff_options.ignore_whitespace {
-            let msg = if active_locale() == Locale::Tr {
-                "Boşlukları yoksay (-w) açıkken hunk işlemi devre dışı — önce boşlukları gösterin."
-            } else {
-                "Ignore whitespace (-w) is active — disable it before staging or discarding hunks."
-            };
-            self.status_bar
-                .update(cx, |bar, cx| bar.push_notice(NoticeLevel::Warning, msg, cx));
+        if !self.guard_diff_patch_options(cx) {
             return;
         }
         let Some(repo_path) = self.active_real_repo_path() else {
@@ -1103,15 +1221,17 @@ impl CockpitWorkspace {
         let Some(diff) = self.active_working_diff.clone() else {
             return;
         };
+        if discard {
+            self.execute_discard_hunk_with_undo(diff.path, hunk_index, diff.raw_diff_fingerprint, cx);
+            return;
+        }
         let expected_head = self.active_head_oid.clone();
-        let expected_fp = (!self.diff_options.full_context).then_some(diff.raw_diff_fingerprint);
+        let expected_fp = Some(diff.raw_diff_fingerprint);
         let path = diff.path;
         self.spawn_repo_write(
             "",
             move || {
-                if discard {
-                    discard_hunk(&repo_path, &path, hunk_index, expected_fp)
-                } else if is_staged_view {
+                if is_staged_view {
                     unstage_hunk(
                         &repo_path,
                         &path,
@@ -1145,14 +1265,7 @@ impl CockpitWorkspace {
         discard: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.diff_options.ignore_whitespace {
-            let msg = if active_locale() == Locale::Tr {
-                "Boşlukları yoksay (-w) açıkken blok işlemi devre dışı — önce boşlukları gösterin."
-            } else {
-                "Ignore whitespace (-w) is active — disable it before staging or discarding blocks."
-            };
-            self.status_bar
-                .update(cx, |bar, cx| bar.push_notice(NoticeLevel::Warning, msg, cx));
+        if !self.guard_diff_patch_options(cx) {
             return;
         }
         let Some(repo_path) = self.active_real_repo_path() else {
@@ -1162,7 +1275,7 @@ impl CockpitWorkspace {
             return;
         };
         let expected_head = self.active_head_oid.clone();
-        let expected_fp = (!self.diff_options.full_context).then_some(diff.raw_diff_fingerprint);
+        let expected_fp = Some(diff.raw_diff_fingerprint);
         let path = diff.path;
         self.spawn_repo_write(
             "",
@@ -1206,14 +1319,7 @@ impl CockpitWorkspace {
         mode: BlockApplyMode,
         cx: &mut Context<Self>,
     ) {
-        if self.diff_options.ignore_whitespace {
-            self.status_bar.update(cx, |bar, cx| {
-                bar.push_notice(
-                    NoticeLevel::Warning,
-                    "Disable Ignore Whitespace (-w) before applying block edits",
-                    cx,
-                );
-            });
+        if !self.guard_diff_patch_options(cx) {
             return;
         }
         let (Some(repo_path), Some(diff)) = (
@@ -1224,7 +1330,7 @@ impl CockpitWorkspace {
         };
         let path = diff.path;
         let path_for_undo = path.clone();
-        let expected_fp = (!self.diff_options.full_context).then_some(diff.raw_diff_fingerprint);
+        let expected_fp = Some(diff.raw_diff_fingerprint);
         let label = match mode {
             BlockApplyMode::Replace => format!("Discarding block in {path}..."),
             BlockApplyMode::Append => format!("Appending old block into {path}..."),
@@ -2092,8 +2198,9 @@ impl CockpitWorkspace {
         self.modal_subscriptions.clear();
         if matches!(mode, RepoDialogMode::CloneUrl) {
             let dest_for_url = secondary_input.clone();
-            let sub_url = cx.subscribe(&primary_input, move |this, _, event, cx| {
-                if let crate::text_field::TextFieldEvent::Changed(url) = event {
+            let sub_url = cx.subscribe(&primary_input, move |this, field, event, cx| {
+                if matches!(event, crate::text_field::TextFieldEvent::Changed(_)) {
+                    let url = field.read(cx).text().to_string();
                     let (prev_inferred, dest_edited) = match this.overlay.as_ref() {
                         Some(ActiveOverlay::RepoDialog {
                             mode: RepoDialogMode::CloneUrl,
@@ -2106,7 +2213,7 @@ impl CockpitWorkspace {
                     if dest_edited {
                         return;
                     }
-                    let inferred = gitrust_core::infer_repo_dir_name(url);
+                    let inferred = gitrust_core::infer_repo_dir_name(&url);
                     let current_dest = dest_for_url.read(cx).text().trim().to_string();
                     let base_dir = if current_dest.is_empty() {
                         this.active_repo()
@@ -2605,6 +2712,9 @@ impl CockpitWorkspace {
                 );
             }
             CommandId::CommitSelectedHunks => {
+                if !self.guard_diff_patch_options(cx) {
+                    return true;
+                }
                 if let Some(diff) = self.active_working_diff.clone() {
                     let hunk_indices: Vec<usize> =
                         self.changes.selected_hunks.iter().copied().collect();
@@ -2653,6 +2763,13 @@ impl CockpitWorkspace {
                         on_confirm: CommandId::ExecuteDiscardFile(path),
                     },
                 ));
+            }
+            CommandId::ExecuteDiscardHunk {
+                path,
+                hunk_index,
+                expected_diff_fingerprint,
+            } => {
+                self.execute_discard_hunk_with_undo(path, hunk_index, expected_diff_fingerprint, cx);
             }
             CommandId::ExecuteDiscardFile(path) => {
                 if let Some(repo) = self.active_real_repo_path()

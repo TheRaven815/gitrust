@@ -18,6 +18,8 @@ use crate::components::status_bar::NoticeLevel;
 #[cfg(feature = "gui")]
 use crate::components::ui_icons::{UiIcon, render_ui_icon};
 #[cfg(feature = "gui")]
+use crate::components::virtual_list::build_virtual_list;
+#[cfg(feature = "gui")]
 use crate::icons::icon_for_path;
 #[cfg(feature = "gui")]
 use crate::strings::UiStrings;
@@ -122,110 +124,8 @@ impl CockpitWorkspace {
                 .collect();
             let count = sel_shas.len();
             let is_tr = active_locale() == gitrust_core::Locale::Tr;
-            let mut m_files = div()
-                .id("inspector-multi-files-scroll")
-                .flex_1()
-                .min_h_0()
-                .p(px(6.0))
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .overflow_y_scroll();
             let (adds, dels, file_cnt) =
                 if let Some(ref summary) = self.history.multi_commit_summary {
-                    for (i, f) in summary.files.iter().enumerate() {
-                        let fp = f.path.clone();
-                        let icon = icon_for_path(&f.path);
-                        let icon_color = ColorToken::rgb(icon.hex_for_theme(is_dark)).gpui();
-                        let (parent_dir, file_name) = match f.path.rsplit_once('/') {
-                            Some((dir, name)) => (Some(dir.to_string()), name.to_string()),
-                            None => (None, f.path.clone()),
-                        };
-                        m_files = m_files.child(
-                            div()
-                                .id(("multi-insp-file", i))
-                                .w_full()
-                                .min_w_0()
-                                .px(px(6.0))
-                                .py(px(4.0))
-                                .rounded(px(4.0))
-                                .hover(|s| s.bg(palette.hover.gpui()))
-                                .flex()
-                                .flex_col()
-                                .gap(px(1.0))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.open_multi_commit_file_diff(&fp, cx);
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .min_w_0()
-                                                .flex_1()
-                                                .child(render_ui_icon(
-                                                    UiIcon::for_file_path(&f.path),
-                                                    13.0,
-                                                    icon_color,
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .min_w_0()
-                                                        .flex_1()
-                                                        .text_xs()
-                                                        .text_color(palette.text.gpui())
-                                                        .truncate()
-                                                        .child(file_name),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(4.0))
-                                                .flex_shrink_0()
-                                                .text_size(px(10.5))
-                                                .font_family(crate::theme::active_code_font())
-                                                .when(f.additions > 0, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .text_color(palette.success.gpui())
-                                                            .child(format!("+{}", f.additions)),
-                                                    )
-                                                })
-                                                .when(f.deletions > 0, |el| {
-                                                    el.child(
-                                                        div()
-                                                            .text_color(palette.danger.gpui())
-                                                            .child(format!("-{}", f.deletions)),
-                                                    )
-                                                }),
-                                        ),
-                                )
-                                .when_some(parent_dir, |el, dir| {
-                                    el.child(
-                                        div()
-                                            .pl(px(19.0))
-                                            .text_size(px(10.0))
-                                            .text_color(palette.subtle.gpui())
-                                            .truncate()
-                                            .child(dir),
-                                    )
-                                }),
-                        );
-                    }
                     (
                         summary.total_additions,
                         summary.total_deletions,
@@ -234,6 +134,140 @@ impl CockpitWorkspace {
                 } else {
                     (0, 0, 0)
                 };
+            let m_files = div()
+                .id("inspector-multi-files-scroll")
+                .flex_1()
+                .min_h_0()
+                .p(px(6.0))
+                .overflow_hidden()
+                .child(build_virtual_list(
+                    "inspector-multi-files-vlist",
+                    file_cnt,
+                    &self.history.inspector_multi_files_list_state,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let palette = active_palette();
+                        let mut items = Vec::with_capacity(range.len());
+                        let Some(summary) = this.history.multi_commit_summary.as_ref() else {
+                            return items;
+                        };
+                        for i in range {
+                            let Some(f) = summary.files.get(i) else {
+                                continue;
+                            };
+                            let fp = f.path.clone();
+                            let icon = icon_for_path(&f.path);
+                            let icon_color = ColorToken::rgb(icon.hex_for_theme(is_dark)).gpui();
+                            let (parent_dir, file_name) = match f.path.rsplit_once('/') {
+                                Some((dir, name)) => (Some(dir.to_string()), name.to_string()),
+                                None => (None, f.path.clone()),
+                            };
+                            items.push(
+                                div()
+                                    .w_full()
+                                    .h(px(38.0))
+                                    .pb(px(2.0))
+                                    .child(
+                                        div()
+                                            .id(("multi-insp-file", i))
+                                            .w_full()
+                                            .h_full()
+                                            .min_w_0()
+                                            .px(px(6.0))
+                                            .rounded(px(4.0))
+                                            .hover(|s| s.bg(palette.hover.gpui()))
+                                            .flex()
+                                            .flex_col()
+                                            .justify_center()
+                                            .gap(px(1.0))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    this.open_multi_commit_file_diff(&fp, cx);
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .min_w_0()
+                                                            .flex_1()
+                                                            .child(render_ui_icon(
+                                                                UiIcon::for_file_path(&f.path),
+                                                                13.0,
+                                                                icon_color,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .flex_1()
+                                                                    .text_xs()
+                                                                    .text_color(palette.text.gpui())
+                                                                    .truncate()
+                                                                    .child(file_name),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.0))
+                                                            .flex_shrink_0()
+                                                            .text_size(px(10.5))
+                                                            .font_family(
+                                                                crate::theme::active_code_font(),
+                                                            )
+                                                            .when(f.additions > 0, |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .text_color(
+                                                                            palette.success.gpui(),
+                                                                        )
+                                                                        .child(format!(
+                                                                            "+{}",
+                                                                            f.additions
+                                                                        )),
+                                                                )
+                                                            })
+                                                            .when(f.deletions > 0, |el| {
+                                                                el.child(
+                                                                    div()
+                                                                        .text_color(
+                                                                            palette.danger.gpui(),
+                                                                        )
+                                                                        .child(format!(
+                                                                            "-{}",
+                                                                            f.deletions
+                                                                        )),
+                                                                )
+                                                            }),
+                                                    ),
+                                            )
+                                            .when_some(parent_dir, |el, dir| {
+                                                el.child(
+                                                    div()
+                                                        .pl(px(19.0))
+                                                        .text_size(px(10.0))
+                                                        .text_color(palette.subtle.gpui())
+                                                        .truncate()
+                                                        .child(dir),
+                                                )
+                                            }),
+                                    ),
+                            );
+                        }
+                        items
+                    }),
+                ));
 
             // Batch cherry-pick replays oldest -> newest; batch revert stays newest -> oldest.
             let sel_shas_for_cmp = sel_shas.clone();
@@ -432,8 +466,6 @@ impl CockpitWorkspace {
                 .history
                 .selected_commit_parent_idx
                 .filter(|&i| i < commit.parent_diffs.len());
-            let active_parent_sha =
-                active_parent_idx.and_then(|i| commit.parent_diffs.get(i).map(|(p, _)| p.clone()));
             let displayed_files = active_parent_idx
                 .and_then(|i| {
                     commit
@@ -447,327 +479,400 @@ impl CockpitWorkspace {
             let total_dels: u32 = displayed_files.iter().map(|f| f.deletions).sum();
             let is_tr = active_locale() == gitrust_core::Locale::Tr;
 
-            let mut files_col = div().flex().flex_col().gap(px(2.0)).w_full();
-            for (idx, file) in displayed_files.iter().enumerate() {
-                let icon = icon_for_path(&file.path);
-                let icon_color = ColorToken::rgb(icon.hex_for_theme(is_dark)).gpui();
-                let status_color = match file.status {
-                    FileChangeStatus::Added => palette.success.gpui(),
-                    FileChangeStatus::Deleted | FileChangeStatus::Conflicted => {
-                        palette.danger.gpui()
-                    }
-                    FileChangeStatus::Untracked => palette.warning.gpui(),
-                    FileChangeStatus::Modified
-                    | FileChangeStatus::Renamed
-                    | FileChangeStatus::Copied
-                    | FileChangeStatus::TypeChanged => palette.remote.gpui(),
-                };
-                let is_active_file = self.center_tab == CenterTab::CommitDiff
-                    && idx == self.history.selected_commit_file_idx;
-                let file_path = file.path.clone();
-                let file_path_ctx = file.path.clone();
-                let sha_ctx = commit.sha.clone();
-                let parent_ctx = active_parent_sha.clone();
-                let is_merge_commit = commit.parents.len() > 1;
-                let (parent_dir, file_name) = match file.path.rsplit_once('/') {
-                    Some((dir, name)) => (Some(dir.to_string()), name.to_string()),
-                    None => (None, file.path.clone()),
-                };
-                let status_bar_hover = self.status_bar.clone();
-                files_col = files_col.child(
-                    div()
-                        .id(("inspector-file", idx))
-                        .w_full()
-                        .min_w_0()
-                        .px(px(6.0))
-                        .py(px(4.5))
-                        .rounded(px(5.0))
-                        .bg(if is_active_file {
-                            palette.select_soft.gpui()
-                        } else {
-                            gpui::rgba(0x00_00_00_00)
+            let files_vlist = build_virtual_list(
+                "inspector-files-vlist",
+                displayed_files_count,
+                &self.history.inspector_files_list_state,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    let palette = active_palette();
+                    let mut items = Vec::with_capacity(range.len());
+                    let Some(commit_ref) = this.selected_commit() else {
+                        return items;
+                    };
+                    let active_parent = this
+                        .history
+                        .selected_commit_parent_idx
+                        .filter(|&i| i < commit_ref.parent_diffs.len());
+                    let parent_sha_opt = active_parent
+                        .and_then(|i| commit_ref.parent_diffs.get(i).map(|(p, _)| p.clone()));
+                    let files_slice = active_parent
+                        .and_then(|i| {
+                            commit_ref
+                                .parent_diffs
+                                .get(i)
+                                .map(|(_, files)| files.as_slice())
                         })
-                        .border_1()
-                        .border_color(if is_active_file {
-                            palette.active_border.gpui()
-                        } else {
-                            gpui::rgba(0x00_00_00_00)
-                        })
-                        .hover(|s| s.bg(palette.hover.gpui()))
-                        .flex()
-                        .flex_col()
-                        .gap(px(1.5))
-                        .overflow_hidden()
-                        .cursor_pointer()
-                        .on_hover(move |hovered, _, cx| {
-                            let hint =
-                                hovered.then(|| format!("{} ({})", file_path, icon.language));
-                            status_bar_hover.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                this.open_commit_file_diff(idx, ev.click_count >= 2, cx);
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                let x: f32 = ev.position.x.into();
-                                let y: f32 = ev.position.y.into();
-                                let mut items = vec![
-                                    ContextMenuItem::Header(file_path_ctx.clone()),
-                                    ContextMenuItem::Action {
-                                        id: CommandId::CherryPickCommitFile {
-                                            commit_sha: sha_ctx.clone(),
-                                            path: file_path_ctx.clone(),
-                                            parent_sha: parent_ctx.clone(),
-                                        },
-                                        label: if is_tr {
-                                            "Seçili Dosya Değişikliğini Cherry-Pick Yap".to_string()
-                                        } else {
-                                            "Cherry-Pick File Changes to Working Tree".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: false,
-                                        enabled: true,
-                                        subtitle: None,
-                                        checked: None,
-                                    },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::RevertCommitFile {
-                                            commit_sha: sha_ctx.clone(),
-                                            path: file_path_ctx.clone(),
-                                            parent_sha: parent_ctx.clone(),
-                                        },
-                                        label: if is_tr {
-                                            "Seçili Dosya Değişikliğini Revert Et".to_string()
-                                        } else {
-                                            "Revert File Changes in Working Tree".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: false,
-                                        enabled: true,
-                                        subtitle: None,
-                                        checked: None,
-                                    },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::GetFileFromRevision {
-                                            commit_sha: sha_ctx.clone(),
-                                            path: file_path_ctx.clone(),
-                                        },
-                                        label: if is_tr {
-                                            "Bu Revizyondaki Dosyayı Al (Get from Revision)"
-                                                .to_string()
-                                        } else {
-                                            "Get File from This Revision".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: false,
-                                        enabled: true,
-                                        subtitle: None,
-                                        checked: None,
-                                    },
-                                    ContextMenuItem::Separator,
-                                    ContextMenuItem::Action {
-                                        id: CommandId::CompareRevisionFileWithLocal {
-                                            commit_sha: sha_ctx.clone(),
-                                            path: file_path_ctx.clone(),
-                                            before_commit: false,
-                                        },
-                                        label: if is_tr {
-                                            "Yerel Dosya ile Karşılaştır".to_string()
-                                        } else {
-                                            "Compare with Local".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: false,
-                                        enabled: true,
-                                        subtitle: None,
-                                        checked: None,
-                                    },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::CompareRevisionFileWithLocal {
-                                            commit_sha: sha_ctx.clone(),
-                                            path: file_path_ctx.clone(),
-                                            before_commit: true,
-                                        },
-                                        label: if is_tr {
-                                            "Commit Öncesini Yerel Dosya ile Karşılaştır"
-                                                .to_string()
-                                        } else {
-                                            "Compare Before Commit with Local".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: false,
-                                        enabled: true,
-                                        subtitle: None,
-                                        checked: None,
-                                    },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenRepositoryFileVersion {
-                                            commit_sha: sha_ctx.clone(),
-                                            path: file_path_ctx.clone(),
-                                        },
-                                        label: if is_tr {
-                                            "Depo Sürümünü Aç (Salt Okunur)".to_string()
-                                        } else {
-                                            "Open Repository Version".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: false,
-                                        enabled: true,
-                                        subtitle: None,
-                                        checked: None,
-                                    },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::CopyPatchFromCommitFile {
-                                            commit_sha: sha_ctx.clone(),
-                                            path: file_path_ctx.clone(),
-                                            parent_sha: parent_ctx.clone(),
-                                        },
-                                        label: if is_tr {
-                                            "Yama (Patch) Oluştur & Panoya Kopyala".to_string()
-                                        } else {
-                                            "Create Patch (Copy to Clipboard)".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: false,
-                                        enabled: true,
-                                        subtitle: None,
-                                        checked: None,
-                                    },
-                                ];
-                                if !is_merge_commit {
-                                    items.push(ContextMenuItem::Separator);
-                                    items.push(ContextMenuItem::Action {
-                                        id: CommandId::OpenExtractCommitFileDialog {
-                                            commit_sha: sha_ctx.clone(),
-                                            path: file_path_ctx.clone(),
-                                        },
-                                        label: if is_tr {
-                                            "Değişikliği Ayrı Commit'e Ayır (Extract)..."
-                                                .to_string()
-                                        } else {
-                                            "Extract Changes to Separate Commit...".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: false,
-                                        enabled: true,
-                                        subtitle: None,
-                                        checked: None,
-                                    });
-                                    items.push(ContextMenuItem::Action {
-                                        id: CommandId::DropCommitFile {
-                                            commit_sha: sha_ctx.clone(),
-                                            path: file_path_ctx.clone(),
-                                        },
-                                        label: if is_tr {
-                                            "Dosya Değişikliğini Commit'ten Düşür (Drop)"
-                                                .to_string()
-                                        } else {
-                                            "Drop Changes from Commit".to_string()
-                                        },
-                                        shortcut: None,
-                                        danger: true,
-                                        enabled: true,
-                                        subtitle: None,
-                                        checked: None,
-                                    });
-                                }
-                                this.open_context_menu(x, y, items, cx);
-                            }),
-                        )
-                        .child(
+                        .unwrap_or(&commit_ref.changed_files);
+                    let commit_sha = commit_ref.sha.clone();
+                    let is_merge_commit = commit_ref.parents.len() > 1;
+                    for idx in range {
+                        let Some(file) = files_slice.get(idx) else {
+                            continue;
+                        };
+                        let icon = icon_for_path(&file.path);
+                        let icon_color = ColorToken::rgb(icon.hex_for_theme(is_dark)).gpui();
+                        let status_color = match file.status {
+                            FileChangeStatus::Added => palette.success.gpui(),
+                            FileChangeStatus::Deleted | FileChangeStatus::Conflicted => {
+                                palette.danger.gpui()
+                            }
+                            FileChangeStatus::Untracked => palette.warning.gpui(),
+                            FileChangeStatus::Modified
+                            | FileChangeStatus::Renamed
+                            | FileChangeStatus::Copied
+                            | FileChangeStatus::TypeChanged => palette.remote.gpui(),
+                        };
+                        let is_active_file = this.center_tab == CenterTab::CommitDiff
+                            && idx == this.history.selected_commit_file_idx;
+                        let file_path = file.path.clone();
+                        let file_path_ctx = file.path.clone();
+                        let sha_ctx = commit_sha.clone();
+                        let parent_ctx = parent_sha_opt.clone();
+                        let (parent_dir, file_name) = match file.path.rsplit_once('/') {
+                            Some((dir, name)) => (Some(dir.to_string()), name.to_string()),
+                            None => (None, file.path.clone()),
+                        };
+                        let status_bar_hover = this.status_bar.clone();
+                        items.push(
                             div()
                                 .w_full()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
+                                .h(px(38.0))
+                                .pb(px(2.0))
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
+                                        .id(("inspector-file", idx))
+                                        .w_full()
+                                        .h_full()
                                         .min_w_0()
-                                        .flex_1()
-                                        .overflow_hidden()
-                                        .child(render_ui_icon(
-                                            UiIcon::for_file_path(&file.path),
-                                            13.5,
-                                            icon_color,
-                                        ))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .truncate()
-                                                .text_xs()
-                                                .font_weight(if is_active_file {
-                                                    gpui::FontWeight::SEMIBOLD
-                                                } else {
-                                                    gpui::FontWeight::NORMAL
-                                                })
-                                                .text_color(palette.text.gpui())
-                                                .child(file_name),
-                                        ),
-                                )
-                                .child(
-                                    div()
+                                        .px(px(6.0))
+                                        .rounded(px(5.0))
+                                        .bg(if is_active_file {
+                                            palette.select_soft.gpui()
+                                        } else {
+                                            gpui::rgba(0x00_00_00_00)
+                                        })
+                                        .border_1()
+                                        .border_color(if is_active_file {
+                                            palette.active_border.gpui()
+                                        } else {
+                                            gpui::rgba(0x00_00_00_00)
+                                        })
+                                        .hover(|s| s.bg(palette.hover.gpui()))
                                         .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .flex_shrink_0()
-                                        .text_size(px(10.5))
-                                        .font_family(crate::theme::active_code_font())
-                                        .when(file.additions > 0, |el| {
-                                            el.child(
-                                                div()
-                                                    .text_color(palette.success.gpui())
-                                                    .child(format!("+{}", file.additions)),
-                                            )
+                                        .flex_col()
+                                        .justify_center()
+                                        .gap(px(1.5))
+                                        .overflow_hidden()
+                                        .cursor_pointer()
+                                        .on_hover(move |hovered, _, cx| {
+                                            let hint = hovered.then(|| {
+                                                format!("{} ({})", file_path, icon.language)
+                                            });
+                                            status_bar_hover
+                                                .update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                                         })
-                                        .when(file.deletions > 0, |el| {
-                                            el.child(
-                                                div()
-                                                    .text_color(palette.danger.gpui())
-                                                    .child(format!("-{}", file.deletions)),
-                                            )
-                                        })
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(
+                                                move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                    this.open_commit_file_diff(
+                                                        idx,
+                                                        ev.click_count >= 2,
+                                                        cx,
+                                                    );
+                                                },
+                                            ),
+                                        )
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(
+                                                move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                                    let x: f32 = ev.position.x.into();
+                                                    let y: f32 = ev.position.y.into();
+                                                    let mut ctx_items = vec![
+                                                        ContextMenuItem::Header(
+                                                            file_path_ctx.clone(),
+                                                        ),
+                                                        ContextMenuItem::Action {
+                                                            id: CommandId::CherryPickCommitFile {
+                                                                commit_sha: sha_ctx.clone(),
+                                                                path: file_path_ctx.clone(),
+                                                                parent_sha: parent_ctx.clone(),
+                                                            },
+                                                            label: if is_tr {
+                                                                "Seçili Dosya Değişikliğini Cherry-Pick Yap"
+                                                                    .to_string()
+                                                            } else {
+                                                                "Cherry-Pick File Changes to Working Tree"
+                                                                    .to_string()
+                                                            },
+                                                            shortcut: None,
+                                                            danger: false,
+                                                            enabled: true,
+                                                            subtitle: None,
+                                                            checked: None,
+                                                        },
+                                                        ContextMenuItem::Action {
+                                                            id: CommandId::RevertCommitFile {
+                                                                commit_sha: sha_ctx.clone(),
+                                                                path: file_path_ctx.clone(),
+                                                                parent_sha: parent_ctx.clone(),
+                                                            },
+                                                            label: if is_tr {
+                                                                "Seçili Dosya Değişikliğini Revert Et"
+                                                                    .to_string()
+                                                            } else {
+                                                                "Revert File Changes in Working Tree"
+                                                                    .to_string()
+                                                            },
+                                                            shortcut: None,
+                                                            danger: false,
+                                                            enabled: true,
+                                                            subtitle: None,
+                                                            checked: None,
+                                                        },
+                                                        ContextMenuItem::Action {
+                                                            id: CommandId::GetFileFromRevision {
+                                                                commit_sha: sha_ctx.clone(),
+                                                                path: file_path_ctx.clone(),
+                                                            },
+                                                            label: if is_tr {
+                                                                "Bu Revizyondaki Dosyayı Al (Get from Revision)..."
+                                                                    .to_string()
+                                                            } else {
+                                                                "Get File from This Revision..."
+                                                                    .to_string()
+                                                            },
+                                                            shortcut: None,
+                                                            danger: true,
+                                                            enabled: true,
+                                                            subtitle: None,
+                                                            checked: None,
+                                                        },
+                                                        ContextMenuItem::Separator,
+                                                        ContextMenuItem::Action {
+                                                            id: CommandId::CompareRevisionFileWithLocal {
+                                                                commit_sha: sha_ctx.clone(),
+                                                                path: file_path_ctx.clone(),
+                                                                before_commit: false,
+                                                            },
+                                                            label: if is_tr {
+                                                                "Yerel Dosya ile Karşılaştır"
+                                                                    .to_string()
+                                                            } else {
+                                                                "Compare with Local".to_string()
+                                                            },
+                                                            shortcut: None,
+                                                            danger: false,
+                                                            enabled: true,
+                                                            subtitle: None,
+                                                            checked: None,
+                                                        },
+                                                        ContextMenuItem::Action {
+                                                            id: CommandId::CompareRevisionFileWithLocal {
+                                                                commit_sha: sha_ctx.clone(),
+                                                                path: file_path_ctx.clone(),
+                                                                before_commit: true,
+                                                            },
+                                                            label: if is_tr {
+                                                                "Commit Öncesini Yerel Dosya ile Karşılaştır"
+                                                                    .to_string()
+                                                            } else {
+                                                                "Compare Before Commit with Local"
+                                                                    .to_string()
+                                                            },
+                                                            shortcut: None,
+                                                            danger: false,
+                                                            enabled: true,
+                                                            subtitle: None,
+                                                            checked: None,
+                                                        },
+                                                        ContextMenuItem::Action {
+                                                            id: CommandId::OpenRepositoryFileVersion {
+                                                                commit_sha: sha_ctx.clone(),
+                                                                path: file_path_ctx.clone(),
+                                                            },
+                                                            label: if is_tr {
+                                                                "Depo Sürümünü Aç (Salt Okunur)"
+                                                                    .to_string()
+                                                            } else {
+                                                                "Open Repository Version".to_string()
+                                                            },
+                                                            shortcut: None,
+                                                            danger: false,
+                                                            enabled: true,
+                                                            subtitle: None,
+                                                            checked: None,
+                                                        },
+                                                        ContextMenuItem::Action {
+                                                            id: CommandId::CopyPatchFromCommitFile {
+                                                                commit_sha: sha_ctx.clone(),
+                                                                path: file_path_ctx.clone(),
+                                                                parent_sha: parent_ctx.clone(),
+                                                            },
+                                                            label: if is_tr {
+                                                                "Yama (Patch) Oluştur & Panoya Kopyala"
+                                                                    .to_string()
+                                                            } else {
+                                                                "Create Patch (Copy to Clipboard)"
+                                                                    .to_string()
+                                                            },
+                                                            shortcut: None,
+                                                            danger: false,
+                                                            enabled: true,
+                                                            subtitle: None,
+                                                            checked: None,
+                                                        },
+                                                    ];
+                                                    if !is_merge_commit {
+                                                        ctx_items.push(ContextMenuItem::Separator);
+                                                        ctx_items.push(ContextMenuItem::Action {
+                                                            id: CommandId::OpenExtractCommitFileDialog {
+                                                                commit_sha: sha_ctx.clone(),
+                                                                path: file_path_ctx.clone(),
+                                                            },
+                                                            label: if is_tr {
+                                                                "Değişikliği Ayrı Commit'e Ayır (Extract)..."
+                                                                    .to_string()
+                                                            } else {
+                                                                "Extract Changes to Separate Commit..."
+                                                                    .to_string()
+                                                            },
+                                                            shortcut: None,
+                                                            danger: false,
+                                                            enabled: true,
+                                                            subtitle: None,
+                                                            checked: None,
+                                                        });
+                                                        ctx_items.push(ContextMenuItem::Action {
+                                                            id: CommandId::DropCommitFile {
+                                                                commit_sha: sha_ctx.clone(),
+                                                                path: file_path_ctx.clone(),
+                                                            },
+                                                            label: if is_tr {
+                                                                "Dosya Değişikliğini Commit'ten Düşür (Drop)..."
+                                                                    .to_string()
+                                                            } else {
+                                                                "Drop Changes from Commit..."
+                                                                    .to_string()
+                                                            },
+                                                            shortcut: None,
+                                                            danger: true,
+                                                            enabled: true,
+                                                            subtitle: None,
+                                                            checked: None,
+                                                        });
+                                                    }
+                                                    this.open_context_menu(x, y, ctx_items, cx);
+                                                },
+                                            ),
+                                        )
                                         .child(
                                             div()
-                                                .w(px(13.0))
+                                                .w_full()
+                                                .min_w_0()
                                                 .flex()
-                                                .justify_center()
-                                                .text_color(status_color)
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .child(file.status.badge()),
-                                        ),
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .overflow_hidden()
+                                                        .child(render_ui_icon(
+                                                            UiIcon::for_file_path(&file.path),
+                                                            13.5,
+                                                            icon_color,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .flex_1()
+                                                                .truncate()
+                                                                .text_xs()
+                                                                .font_weight(if is_active_file {
+                                                                    gpui::FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    gpui::FontWeight::NORMAL
+                                                                })
+                                                                .text_color(palette.text.gpui())
+                                                                .child(file_name),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(4.0))
+                                                        .flex_shrink_0()
+                                                        .text_size(px(10.5))
+                                                        .font_family(
+                                                            crate::theme::active_code_font(),
+                                                        )
+                                                        .when(file.additions > 0, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_color(
+                                                                        palette.success.gpui(),
+                                                                    )
+                                                                    .child(format!(
+                                                                        "+{}",
+                                                                        file.additions
+                                                                    )),
+                                                            )
+                                                        })
+                                                        .when(file.deletions > 0, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .text_color(
+                                                                        palette.danger.gpui(),
+                                                                    )
+                                                                    .child(format!(
+                                                                        "-{}",
+                                                                        file.deletions
+                                                                    )),
+                                                            )
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .w(px(13.0))
+                                                                .flex()
+                                                                .justify_center()
+                                                                .text_color(status_color)
+                                                                .font_weight(gpui::FontWeight::BOLD)
+                                                                .child(file.status.badge()),
+                                                        ),
+                                                ),
+                                        )
+                                        .when_some(parent_dir, |el, dir| {
+                                            el.child(
+                                                div()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .pl(px(19.5))
+                                                    .flex()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(px(10.0))
+                                                            .text_color(palette.subtle.gpui())
+                                                            .child(dir),
+                                                    ),
+                                            )
+                                        }),
                                 ),
-                        )
-                        .when_some(parent_dir, |el, dir| {
-                            el.child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .pl(px(19.5))
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_size(px(10.0))
-                                            .text_color(palette.subtle.gpui())
-                                            .child(dir),
-                                    ),
-                            )
-                        }),
-                );
-            }
+                        );
+                    }
+                    items
+                }),
+            );
 
             let parents_text = if commit.parents.is_empty() {
                 "root".to_string()
@@ -1463,7 +1568,7 @@ impl CockpitWorkspace {
                         .flex_1()
                         .min_h_0()
                         .p(px(6.0))
-                        .overflow_y_scroll()
+                        .overflow_hidden()
                         .child(if displayed_files_count == 0 {
                             div()
                                 .p(px(10.0))
@@ -1476,7 +1581,7 @@ impl CockpitWorkspace {
                                 })
                                 .into_any_element()
                         } else {
-                            files_col.into_any_element()
+                            files_vlist.into_any_element()
                         }),
                 );
 

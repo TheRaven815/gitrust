@@ -522,12 +522,23 @@ pub fn load_interactive_rebase_entries(
         .collect())
 }
 
+fn is_valid_rebase_commit_sha(sha: &str) -> bool {
+    (7..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// Builds the Git interactive rebase todo script from [`RebasePlanEntry`] rows.
+///
+/// Entries with invalid non-hex commit SHAs are omitted as defense-in-depth against todo-script
+/// command injection; callers executing a rebase should validate entries via
+/// [`execute_interactive_rebase`] first.
 pub fn build_rebase_todo_script(entries: &[RebasePlanEntry]) -> String {
     let mut out = String::new();
     for entry in entries {
+        if !is_valid_rebase_commit_sha(&entry.sha) {
+            continue;
+        }
         let kw = entry.action.todo_keyword();
-        let single_line = entry.summary.replace(['\r', '\n'], " ");
+        let single_line = entry.summary.replace(['\r', '\n', '\0'], " ");
         let _ = writeln!(out, "{kw} {} {single_line}", entry.sha);
     }
     out
@@ -553,9 +564,16 @@ pub fn execute_interactive_rebase(
         return Ok(AdvancedOpOutcome::UpToDate);
     }
 
-    // Validate that Squash / Fixup never appear before a retained Pick / Reword commit.
+    // Validate every commit SHA (7..=64 ASCII hex chars) up front to prevent todo-script command
+    // injection (`\nexec ...`) and path traversal (`../`) in `by-oid/<sha>.txt`, and verify that
+    // Squash / Fixup never appear before a retained Pick / Reword commit.
     let mut has_prior_retained = false;
     for entry in entries {
+        if !is_valid_rebase_commit_sha(&entry.sha) {
+            return Err(CoreError::invalid_input(
+                "invalid commit SHA in interactive rebase plan (expected 7..=64 ASCII hex characters)",
+            ));
+        }
         match entry.action {
             RebaseAction::Pick | RebaseAction::Reword => {
                 has_prior_retained = true;
@@ -1137,6 +1155,61 @@ mod tests {
             .run_stdout_string()
             .unwrap();
         assert_eq!(first_subject.lines().next(), Some("reworded root commit"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interactive_rebase_rejects_malicious_sha_injection_and_path_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitrust_rebase_sha_sec_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let make_entry = |sha: &str| RebasePlanEntry {
+            sha: sha.to_string(),
+            short_sha: "abc1234".to_string(),
+            summary: "legit summary".to_string(),
+            author: "Tester".to_string(),
+            action: RebaseAction::Reword,
+            new_message: Some("reworded".to_string()),
+        };
+
+        for malicious_sha in [
+            "abcdef1\nexec echo pwned",
+            "abcdef1\r\nexec echo pwned",
+            "../../escaped",
+            "..\\..\\escaped",
+            "abc123",
+            "zzzzzzz",
+            "abcdef1 ",
+            "-abcdef1",
+            "",
+        ] {
+            let entries = vec![make_entry(malicious_sha)];
+            let err = execute_interactive_rebase(&dir, "HEAD~1", &entries)
+                .expect_err("malicious SHA must be rejected before touching disk");
+            assert!(
+                matches!(err, CoreError::InvalidInput { .. }),
+                "expected InvalidInput for {malicious_sha:?}, got {err:?}"
+            );
+            let script = build_rebase_todo_script(&entries);
+            assert!(
+                !script.contains("exec"),
+                "todo script must never contain injected exec for {malicious_sha:?}"
+            );
+            assert!(script.is_empty());
+        }
+
+        // Valid 7-char and 40-char hex SHAs still format cleanly.
+        let valid = vec![
+            make_entry("0123456"),
+            make_entry("0123456789abcdef0123456789abcdef01234567"),
+        ];
+        let script = build_rebase_todo_script(&valid);
+        assert_eq!(script.lines().count(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

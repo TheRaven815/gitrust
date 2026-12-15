@@ -924,11 +924,20 @@ impl CockpitWorkspace {
     }
 
     fn load_cloneable_github_repos(&mut self, cx: &mut Context<Self>) {
+        let prefs = self.prefs_store.snapshot();
         let host = self
             .active_github_remote
             .as_ref()
-            .map_or(DEFAULT_GITHUB_HOST, |r| r.host.as_str())
-            .to_string();
+            .map(|r| r.host.clone())
+            .or_else(|| {
+                prefs
+                    .github_accounts
+                    .iter()
+                    .find(|a| a.is_default)
+                    .or_else(|| prefs.github_accounts.first())
+                    .map(|a| a.host.clone())
+            })
+            .unwrap_or_else(|| DEFAULT_GITHUB_HOST.to_string());
         let (Some(client), Some(login)) = self.build_github_client_for_host(&host) else {
             self.github_error = Some(if active_locale() == Locale::Tr {
                 "Repolarınızı listelemek için önce GitHub hesabınızla giriş yapın.".to_string()
@@ -1008,11 +1017,20 @@ impl CockpitWorkspace {
             ),
             _ => return,
         };
+        let prefs = self.prefs_store.snapshot();
         let host = self
             .active_github_remote
             .as_ref()
-            .map_or(DEFAULT_GITHUB_HOST, |r| r.host.as_str())
-            .to_string();
+            .map(|r| r.host.clone())
+            .or_else(|| {
+                prefs
+                    .github_accounts
+                    .iter()
+                    .find(|a| a.is_default)
+                    .or_else(|| prefs.github_accounts.first())
+                    .map(|a| a.host.clone())
+            })
+            .unwrap_or_else(|| DEFAULT_GITHUB_HOST.to_string());
         let (Some(client), Some(_)) = self.build_github_client_for_host(&host) else {
             self.status_bar.update(cx, |bar, cx| {
                 bar.push_notice(
@@ -1563,7 +1581,6 @@ impl CockpitWorkspace {
             .active_github_remote
             .as_ref()
             .and_then(|r| select_account_for_host(&prefs.github_accounts, &r.host))
-            .or_else(|| prefs.github_accounts.first())
             .map(|a| a.login.as_str());
 
         let filtered = filter_pull_requests(&self.pull_requests, self.pr_filter, current_login);
@@ -4473,9 +4490,10 @@ impl CockpitWorkspace {
                                         .text_sm()
                                         .font_weight(gpui::FontWeight::BOLD)
                                         .text_color(palette.text.gpui())
+                                        .truncate()
                                         .child(format!(
                                             "GitHub Actions / Check Runs · {}",
-                                            &summary.git_ref[..7.min(summary.git_ref.len())]
+                                            format_ci_modal_git_ref(&summary.git_ref)
                                         )),
                                 )
                                 .child(div().text_xs().text_color(palette.muted.gpui()).child(
@@ -4688,5 +4706,43 @@ impl CockpitWorkspace {
             }
             _ => None,
         }
+    }
+}
+
+fn format_ci_modal_git_ref(git_ref: &str) -> String {
+    let trimmed = git_ref.trim();
+    if matches!(trimmed.len(), 40 | 64) && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        trimmed.chars().take(7).collect()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_ci_modal_git_ref;
+
+    #[test]
+    fn format_ci_modal_git_ref_handles_shas_and_non_ascii_branches_without_panicking() {
+        assert_eq!(
+            format_ci_modal_git_ref("0123456789abcdef0123456789abcdef01234567"),
+            "0123456"
+        );
+        assert_eq!(
+            format_ci_modal_git_ref(
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            ),
+            "0123456"
+        );
+        // Byte index 7 falls inside multi-byte UTF-8 characters in these branch names.
+        assert_eq!(format_ci_modal_git_ref("feature/ödeme"), "feature/ödeme");
+        assert_eq!(format_ci_modal_git_ref("düzeltme"), "düzeltme");
+        assert_eq!(format_ci_modal_git_ref("çğıöşü/dal"), "çğıöşü/dal");
+        assert_eq!(
+            format_ci_modal_git_ref("🚀/türkçe-özellik"),
+            "🚀/türkçe-özellik"
+        );
+        assert_eq!(format_ci_modal_git_ref("  main  "), "main");
+        assert_eq!(format_ci_modal_git_ref(""), "");
     }
 }

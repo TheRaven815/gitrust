@@ -1,6 +1,7 @@
 //! Commit creation, Conventional Commit helpers, Unified-mode atomic scratch-index commits,
 //! recent commit message recall, and 1-click Undo Last Commit (`git reset --soft HEAD^`).
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -251,94 +252,179 @@ fn resolve_effective_scope(req: &CommitRequest) -> CommitScope {
     CommitScope::AllStaged
 }
 
-/// Copies the exact index entry for `path` from `src_index` into `dst_index` (or removes it from
-/// `dst_index` if it is absent in `src_index`).
-fn copy_index_entry_between(
+const MAX_CLI_PATHSPEC_BYTES: usize = 6_000;
+const MAX_CLI_PATHSPEC_ITEMS: usize = 128;
+
+fn encode_nul_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for path in paths {
+        buf.extend_from_slice(path.as_bytes());
+        buf.push(0);
+    }
+    buf
+}
+
+fn chunk_path_slices<'a>(paths: &'a [&'a str]) -> Vec<&'a [&'a str]> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < paths.len() {
+        let mut end = start;
+        let mut bytes = 0usize;
+        while end < paths.len() && (end - start) < MAX_CLI_PATHSPEC_ITEMS {
+            let next_len = paths[end].len().saturating_add(4);
+            if end > start && bytes.saturating_add(next_len) > MAX_CLI_PATHSPEC_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(next_len);
+            end += 1;
+        }
+        chunks.push(&paths[start..end]);
+        start = end;
+    }
+    chunks
+}
+
+/// Applies batched index upserts (`update-index -z --index-info`) and removals
+/// (`update-index --force-remove -z --stdin`) to `dst_index` in at most 2 git subprocesses.
+fn apply_index_batch_updates(
+    worktree_root: &Path,
+    git_dir: &Path,
+    dst_index: &Path,
+    paths: &[&str],
+    entries: &HashMap<String, (String, String)>,
+) -> CoreResult<()> {
+    let mut upsert_buf = Vec::new();
+    let mut remove_buf = Vec::new();
+    for &path in paths {
+        if let Some((mode, oid)) = entries.get(path) {
+            upsert_buf.extend_from_slice(mode.as_bytes());
+            upsert_buf.push(b' ');
+            upsert_buf.extend_from_slice(oid.as_bytes());
+            upsert_buf.push(b'\t');
+            upsert_buf.extend_from_slice(path.as_bytes());
+            upsert_buf.push(0);
+        } else {
+            remove_buf.extend_from_slice(path.as_bytes());
+            remove_buf.push(0);
+        }
+    }
+
+    if !upsert_buf.is_empty() {
+        GitCommand::in_repo(worktree_root)
+            .anchored_git_dir(git_dir)
+            .index_file(dst_index)
+            .args(["update-index", "-z", "--index-info"])
+            .stdin_bytes(upsert_buf)
+            .run_checked()?;
+    }
+    if !remove_buf.is_empty() {
+        GitCommand::in_repo(worktree_root)
+            .anchored_git_dir(git_dir)
+            .index_file(dst_index)
+            .args(["update-index", "--force-remove", "-z", "--stdin"])
+            .stdin_bytes(remove_buf)
+            .run_checked()?;
+    }
+    Ok(())
+}
+
+/// Copies the exact index entries for `paths` from `src_index` into `dst_index` (or removes any
+/// path absent from `src_index`) using batched `ls-files` + `update-index` calls.
+fn copy_index_entries_between(
     worktree_root: &Path,
     git_dir: &Path,
     src_index: &Path,
     dst_index: &Path,
-    path: &str,
+    paths: &[&str],
 ) -> CoreResult<()> {
-    let ls_out = GitCommand::in_repo(worktree_root)
-        .anchored_git_dir(git_dir)
-        .index_file(src_index)
-        .args(["ls-files", "--stage", "-z", "--", path])
-        .run_checked()?;
-    let entry_line = ls_out.stdout.split(|&b| b == 0).next().unwrap_or(&[]);
-    if entry_line.is_empty() {
-        // Staged deletion: remove path from dst_index if present.
-        let _ = GitCommand::in_repo(worktree_root)
-            .anchored_git_dir(git_dir)
-            .index_file(dst_index)
-            .args(["rm", "--cached", "--ignore-unmatch", "-q", "--", path])
-            .output();
+    if paths.is_empty() {
         return Ok(());
     }
-    // Format: `<mode> <oid> <stage>\t<path>`
-    let text = String::from_utf8_lossy(entry_line);
-    let Some((meta, _)) = text.split_once('\t') else {
-        return Ok(());
-    };
-    let mut parts = meta.split_whitespace();
-    let (Some(mode), Some(oid)) = (parts.next(), parts.next()) else {
-        return Ok(());
-    };
-    GitCommand::in_repo(worktree_root)
-        .anchored_git_dir(git_dir)
-        .index_file(dst_index)
-        .args([
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            &format!("{mode},{oid},{path}"),
-        ])
-        .run_checked()?;
-    Ok(())
+    let unique: Vec<&str> = paths
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut entries: HashMap<String, (String, String)> = HashMap::with_capacity(unique.len());
+    for chunk in chunk_path_slices(&unique) {
+        let ls_out = GitCommand::in_repo(worktree_root)
+            .anchored_git_dir(git_dir)
+            .index_file(src_index)
+            .args(["--literal-pathspecs", "ls-files", "--stage", "-z", "--"])
+            .args(chunk.iter().copied())
+            .run_checked()?;
+        for record in ls_out.stdout.split(|&b| b == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            // Format: `<mode> <oid> <stage>\t<path>`
+            let text = String::from_utf8_lossy(record);
+            let Some((meta, entry_path)) = text.split_once('\t') else {
+                continue;
+            };
+            let mut parts = meta.split_whitespace();
+            let (Some(mode), Some(oid)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            entries
+                .entry(entry_path.to_string())
+                .or_insert_with(|| (mode.to_string(), oid.to_string()));
+        }
+    }
+    apply_index_batch_updates(worktree_root, git_dir, dst_index, &unique, &entries)
 }
 
-/// Resets `path` in `target_index` to match `head_ref` (adding/updating or removing if absent in `head_ref`).
-fn sync_index_path_to_tree(
+/// Resets `paths` in `target_index` to match `head_ref` (adding/updating or removing if absent in
+/// `head_ref`) using batched `ls-tree` + `update-index` calls.
+fn sync_index_paths_to_tree(
     worktree_root: &Path,
     git_dir: &Path,
     target_index: &Path,
     head_ref: &str,
-    path: &str,
+    paths: &[&str],
 ) -> CoreResult<()> {
-    let ls_tree = GitCommand::in_repo(worktree_root)
-        .anchored_git_dir(git_dir)
-        .read_only()
-        .args(["ls-tree", "-z", head_ref, "--", path])
-        .output()?;
-    let entry = ls_tree.stdout.split(|&b| b == 0).next().unwrap_or(&[]);
-    if !ls_tree.success() || entry.is_empty() {
-        let _ = GitCommand::in_repo(worktree_root)
-            .anchored_git_dir(git_dir)
-            .index_file(target_index)
-            .args(["rm", "--cached", "--ignore-unmatch", "-q", "--", path])
-            .output();
+    if paths.is_empty() {
         return Ok(());
     }
-    // Format: `<mode> <type> <oid>\t<path>`
-    let text = String::from_utf8_lossy(entry);
-    let Some((meta, _)) = text.split_once('\t') else {
-        return Ok(());
-    };
-    let mut parts = meta.split_whitespace();
-    let (Some(mode), Some(_kind), Some(oid)) = (parts.next(), parts.next(), parts.next()) else {
-        return Ok(());
-    };
-    GitCommand::in_repo(worktree_root)
-        .anchored_git_dir(git_dir)
-        .index_file(target_index)
-        .args([
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            &format!("{mode},{oid},{path}"),
-        ])
-        .run_checked()?;
-    Ok(())
+    let unique: Vec<&str> = paths
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut entries: HashMap<String, (String, String)> = HashMap::with_capacity(unique.len());
+    for chunk in chunk_path_slices(&unique) {
+        let ls_tree = GitCommand::in_repo(worktree_root)
+            .anchored_git_dir(git_dir)
+            .read_only()
+            .args(["--literal-pathspecs", "ls-tree", "-z", head_ref, "--"])
+            .args(chunk.iter().copied())
+            .output()?;
+        if !ls_tree.success() {
+            continue;
+        }
+        for record in ls_tree.stdout.split(|&b| b == 0) {
+            if record.is_empty() {
+                continue;
+            }
+            // Format: `<mode> <type> <oid>\t<path>`
+            let text = String::from_utf8_lossy(record);
+            let Some((meta, entry_path)) = text.split_once('\t') else {
+                continue;
+            };
+            let mut parts = meta.split_whitespace();
+            let (Some(mode), Some(kind), Some(oid)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if kind == "tree" {
+                continue;
+            }
+            entries.insert(entry_path.to_string(), (mode.to_string(), oid.to_string()));
+        }
+    }
+    apply_index_batch_updates(worktree_root, git_dir, target_index, &unique, &entries)
 }
 
 /// Created commit identity returned after `git commit` succeeds.
@@ -428,11 +514,10 @@ pub fn create_commit(repo_root: &Path, req: &CommitRequest) -> CoreResult<Commit
                 copy_index_preserving_mtime(&real_index, &remaining_index)?;
             }
 
-            let base_ref = if req.amend && !no_files {
-                "HEAD^"
-            } else {
-                "HEAD"
-            };
+            // Always seed `commit_index` from `HEAD` (even on `--amend`): `git commit --amend`
+            // automatically preserves `HEAD`'s parents, while seeding from `HEAD` ensures every
+            // unselected file already in `HEAD` (including root commits with no `HEAD^`) is kept.
+            let base_ref = "HEAD";
             let has_base = GitCommand::in_repo(&dirs.worktree_root)
                 .anchored_git_dir(&dirs.git_dir)
                 .read_only()
@@ -449,23 +534,30 @@ pub fn create_commit(repo_root: &Path, req: &CommitRequest) -> CoreResult<Commit
                         .run_checked()?;
                 }
                 if !include_full.is_empty() {
+                    let stdin_paths = encode_nul_paths(include_full.iter().map(String::as_str));
                     GitCommand::in_repo(&dirs.worktree_root)
                         .anchored_git_dir(&dirs.git_dir)
                         .index_file(&commit_index)
-                        .args(["add", "--all", "--"])
-                        .args(&include_full)
+                        .args([
+                            "--literal-pathspecs",
+                            "add",
+                            "--all",
+                            "--pathspec-from-file=-",
+                            "--pathspec-file-nul",
+                        ])
+                        .stdin_bytes(stdin_paths)
                         .run_checked()?;
                 }
-                for path in &include_staged_only {
-                    if real_index.is_file() {
-                        copy_index_entry_between(
-                            &dirs.worktree_root,
-                            &dirs.git_dir,
-                            &real_index,
-                            &commit_index,
-                            path,
-                        )?;
-                    }
+                if !include_staged_only.is_empty() && real_index.is_file() {
+                    let staged_refs: Vec<&str> =
+                        include_staged_only.iter().map(String::as_str).collect();
+                    copy_index_entries_between(
+                        &dirs.worktree_root,
+                        &dirs.git_dir,
+                        &real_index,
+                        &commit_index,
+                        &staged_refs,
+                    )?;
                 }
 
                 let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
@@ -492,15 +584,18 @@ pub fn create_commit(repo_root: &Path, req: &CommitRequest) -> CoreResult<Commit
                             .args(["read-tree", "HEAD"])
                             .run_checked()?;
                     }
-                    for path in include_full.iter().chain(include_staged_only.iter()) {
-                        sync_index_path_to_tree(
-                            &dirs.worktree_root,
-                            &dirs.git_dir,
-                            &remaining_index,
-                            "HEAD",
-                            path,
-                        )?;
-                    }
+                    let all_committed: Vec<&str> = include_full
+                        .iter()
+                        .chain(include_staged_only.iter())
+                        .map(String::as_str)
+                        .collect();
+                    sync_index_paths_to_tree(
+                        &dirs.worktree_root,
+                        &dirs.git_dir,
+                        &remaining_index,
+                        "HEAD",
+                        &all_committed,
+                    )?;
                     let index_lock = GitIndexLock::acquire(&dirs)?;
                     index_lock.install(&remaining_index)?;
                 }
@@ -535,7 +630,9 @@ pub fn create_commit(repo_root: &Path, req: &CommitRequest) -> CoreResult<Commit
                 copy_index_preserving_mtime(&real_index, &remaining_index)?;
             }
 
-            let base_ref = if req.amend { "HEAD^" } else { "HEAD" };
+            // Always seed `commit_index` from `HEAD` so amending selected hunks adds onto `HEAD`'s
+            // tree without dropping other files committed in `HEAD` (or wiping a root commit).
+            let base_ref = "HEAD";
             let has_base = GitCommand::in_repo(&dirs.worktree_root)
                 .anchored_git_dir(&dirs.git_dir)
                 .read_only()
@@ -583,12 +680,12 @@ pub fn create_commit(repo_root: &Path, req: &CommitRequest) -> CoreResult<Commit
                         .stdin_bytes(patch_bytes)
                         .output()?;
                     if !apply_res.success() {
-                        sync_index_path_to_tree(
+                        sync_index_paths_to_tree(
                             &dirs.worktree_root,
                             &dirs.git_dir,
                             &remaining_index,
                             "HEAD",
-                            &path,
+                            &[path.as_str()],
                         )?;
                     }
                     let index_lock = GitIndexLock::acquire(&dirs)?;
@@ -867,6 +964,261 @@ mod tests {
                 .iter()
                 .any(|e| e.path == "staged_keep.txt" && e.has_staged()),
             "empty-selection amend must preserve existing staged files in .git/index"
+        );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn amend_root_commit_with_unified_preserves_existing_files() {
+        let root_repo = create_test_repo("amend_root");
+        std::fs::write(root_repo.join("extra.txt"), "extra\n").expect("write extra");
+        std::fs::write(root_repo.join("unselected.txt"), "unselected\n").expect("write unselected");
+        create_commit(
+            &root_repo,
+            &CommitRequest {
+                summary: "chore: amended root commit".to_string(),
+                amend: true,
+                scope: Some(CommitScope::Unified {
+                    include_full: vec!["extra.txt".to_string()],
+                    include_staged_only: Vec::new(),
+                }),
+                ..CommitRequest::default()
+            },
+        )
+        .expect("amend root commit");
+
+        let root_base = GitCommand::in_repo(&root_repo)
+            .args(["show", "HEAD:base.txt"])
+            .run_stdout_string()
+            .expect("base.txt must survive root amend");
+        assert_eq!(root_base, "base\n");
+        let root_extra = GitCommand::in_repo(&root_repo)
+            .args(["show", "HEAD:extra.txt"])
+            .run_stdout_string()
+            .expect("extra.txt must be in amended root");
+        assert_eq!(root_extra, "extra\n");
+        let root_parents = GitCommand::in_repo(&root_repo)
+            .args(["show", "-s", "--format=%P", "HEAD"])
+            .run_stdout_string()
+            .expect("root parents");
+        assert!(root_parents.trim().is_empty(), "root commit must still have 0 parents");
+        let root_status = read_working_tree_status(&root_repo).expect("root status");
+        assert_eq!(root_status.entries.len(), 1);
+        assert_eq!(root_status.entries[0].path, "unselected.txt");
+        let _ = std::fs::remove_dir_all(&root_repo);
+    }
+
+    fn git_show_head(repo: &Path, path: &str) -> String {
+        GitCommand::in_repo(repo)
+            .args(["show", &format!("HEAD:{path}")])
+            .run_stdout_string()
+            .expect("git show HEAD:<path>")
+    }
+
+    #[test]
+    fn amend_non_root_commit_with_unified_and_selected_hunks_preserves_head_files() {
+        let repo = create_test_repo("amend_non_root");
+        std::fs::write(repo.join("a.txt"), "committed in second\n").expect("write a");
+        let lines: Vec<String> = (1..=20).map(|i| format!("line {i}")).collect();
+        std::fs::write(repo.join("multi.txt"), format!("{}\n", lines.join("\n")))
+            .expect("write multi");
+        GitCommand::in_repo(&repo)
+            .args(["add", "a.txt", "multi.txt"])
+            .run_checked()
+            .expect("add");
+        GitCommand::in_repo(&repo)
+            .args(["commit", "-m", "feat: second commit"])
+            .run_checked()
+            .expect("second commit");
+
+        let parent_before = GitCommand::in_repo(&repo)
+            .args(["rev-parse", "HEAD^"])
+            .run_stdout_string()
+            .expect("parent before")
+            .trim()
+            .to_string();
+
+        std::fs::write(repo.join("b.txt"), "added via amend\n").expect("write b");
+        std::fs::write(repo.join("staged_other.txt"), "stay staged\n").expect("write staged_other");
+        GitCommand::in_repo(&repo)
+            .args(["add", "staged_other.txt"])
+            .run_checked()
+            .expect("stage other");
+
+        create_commit(
+            &repo,
+            &CommitRequest {
+                summary: "feat: second commit amended with b".to_string(),
+                amend: true,
+                scope: Some(CommitScope::Unified {
+                    include_full: vec!["b.txt".to_string()],
+                    include_staged_only: Vec::new(),
+                }),
+                ..CommitRequest::default()
+            },
+        )
+        .expect("amend non-root unified");
+
+        let parent_after = GitCommand::in_repo(&repo)
+            .args(["rev-parse", "HEAD^"])
+            .run_stdout_string()
+            .expect("parent after")
+            .trim()
+            .to_string();
+        assert_eq!(parent_before, parent_after, "amend must keep original parent");
+        assert_eq!(git_show_head(&repo, "a.txt"), "committed in second\n");
+        assert_eq!(git_show_head(&repo, "b.txt"), "added via amend\n");
+        let st_mid = read_working_tree_status(&repo).expect("status after unified amend");
+        assert!(
+            st_mid
+                .entries
+                .iter()
+                .any(|e| e.path == "staged_other.txt" && e.has_staged()),
+            "unselected staged file must remain staged"
+        );
+
+        let mut edited = lines;
+        edited[0] = "line 1 AMENDED".to_string();
+        edited[19] = "line 20 UNSTAGED".to_string();
+        std::fs::write(repo.join("multi.txt"), format!("{}\n", edited.join("\n")))
+            .expect("edit multi");
+
+        create_commit(
+            &repo,
+            &CommitRequest {
+                summary: "feat: second commit amended with hunk 0".to_string(),
+                amend: true,
+                scope: Some(CommitScope::SelectedHunks {
+                    path: "multi.txt".to_string(),
+                    hunk_indices: vec![0],
+                }),
+                ..CommitRequest::default()
+            },
+        )
+        .expect("amend selected hunks");
+
+        assert_eq!(git_show_head(&repo, "a.txt"), "committed in second\n");
+        assert_eq!(git_show_head(&repo, "b.txt"), "added via amend\n");
+        let head_multi = git_show_head(&repo, "multi.txt");
+        assert!(head_multi.contains("line 1 AMENDED"));
+        assert!(!head_multi.contains("line 20 UNSTAGED"));
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn unified_batch_commit_handles_many_files_deletions_staged_only_and_utf8_paths() {
+        let repo = create_test_repo("unified_batch_60");
+        std::fs::write(repo.join("keep_del.txt"), "to delete full\n").expect("write keep_del");
+        std::fs::write(repo.join("staged_del.txt"), "to delete staged\n").expect("write staged_del");
+        std::fs::write(repo.join("partial.txt"), "base\n").expect("write partial");
+        std::fs::write(repo.join("unselected_staged.txt"), "base\n").expect("write unselected");
+        GitCommand::in_repo(&repo)
+            .args(["add", "."])
+            .run_checked()
+            .expect("stage base");
+        GitCommand::in_repo(&repo)
+            .args(["commit", "-m", "chore: seed batch files"])
+            .run_checked()
+            .expect("seed commit");
+
+        let mut include_full = Vec::new();
+        for idx in 0..60 {
+            let name = format!("batch/file_{idx:03}.txt");
+            let full_path = repo.join(&name);
+            if let Some(parent) = full_path.parent() {
+                std::fs::create_dir_all(parent).expect("mkdir");
+            }
+            std::fs::write(&full_path, format!("payload {idx}\n")).expect("write batch file");
+            include_full.push(name);
+        }
+        let special = "özel klasör/dosya adı [1].txt".to_string();
+        std::fs::create_dir_all(repo.join("özel klasör")).expect("mkdir utf8");
+        std::fs::write(repo.join(&special), "türkçe içerik\n").expect("write utf8");
+        include_full.push(special.clone());
+
+        // Full deletion included in include_full
+        std::fs::remove_file(repo.join("keep_del.txt")).expect("remove keep_del");
+        include_full.push("keep_del.txt".to_string());
+
+        // Staged-only modification + unstaged trailing edit on `partial.txt`
+        std::fs::write(repo.join("partial.txt"), "staged version\n").expect("write partial staged");
+        GitCommand::in_repo(&repo)
+            .args(["add", "partial.txt"])
+            .run_checked()
+            .expect("stage partial");
+        std::fs::write(repo.join("partial.txt"), "unstaged version\n")
+            .expect("write partial unstaged");
+
+        // Staged deletion included via include_staged_only
+        GitCommand::in_repo(&repo)
+            .args(["rm", "staged_del.txt"])
+            .run_checked()
+            .expect("git rm staged_del");
+
+        // Unselected staged file must survive untouched
+        std::fs::write(repo.join("unselected_staged.txt"), "stay staged\n")
+            .expect("write unselected");
+        GitCommand::in_repo(&repo)
+            .args(["add", "unselected_staged.txt"])
+            .run_checked()
+            .expect("stage unselected");
+
+        create_commit(
+            &repo,
+            &CommitRequest {
+                summary: "feat: batched unified commit".to_string(),
+                scope: Some(CommitScope::Unified {
+                    include_full,
+                    include_staged_only: vec![
+                        "partial.txt".to_string(),
+                        "staged_del.txt".to_string(),
+                    ],
+                }),
+                ..CommitRequest::default()
+            },
+        )
+        .expect("batched unified commit");
+
+        assert_eq!(git_show_head(&repo, "batch/file_000.txt"), "payload 0\n");
+        assert_eq!(git_show_head(&repo, "batch/file_059.txt"), "payload 59\n");
+        assert_eq!(git_show_head(&repo, &special), "türkçe içerik\n");
+        assert_eq!(git_show_head(&repo, "partial.txt"), "staged version\n");
+        assert_eq!(git_show_head(&repo, "unselected_staged.txt"), "base\n");
+        assert!(
+            !GitCommand::in_repo(&repo)
+                .args(["cat-file", "-e", "HEAD:keep_del.txt"])
+                .output()
+                .expect("cat-file keep_del")
+                .success(),
+            "keep_del.txt must be deleted in HEAD"
+        );
+        assert!(
+            !GitCommand::in_repo(&repo)
+                .args(["cat-file", "-e", "HEAD:staged_del.txt"])
+                .output()
+                .expect("cat-file staged_del")
+                .success(),
+            "staged_del.txt must be deleted in HEAD"
+        );
+
+        let st = read_working_tree_status(&repo).expect("post-commit status");
+        assert!(
+            st.entries
+                .iter()
+                .any(|e| e.path == "unselected_staged.txt" && e.has_staged()),
+            "unselected staged file must remain staged"
+        );
+        assert!(
+            st.entries
+                .iter()
+                .any(|e| e.path == "partial.txt" && e.has_unstaged() && !e.has_staged()),
+            "partial.txt must keep only its unstaged edit"
+        );
+        assert!(
+            !st.entries.iter().any(|e| e.path.starts_with("batch/")),
+            "committed batch files must be clean"
         );
 
         let _ = std::fs::remove_dir_all(&repo);

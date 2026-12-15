@@ -2,9 +2,19 @@ name: CI
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+"
       - "v[0-9]+.[0-9]+.[0-9]+-*"
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref_type != 'tag' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -42,8 +52,19 @@ jobs:
       - name: Desktop binary build & packaging smoke test
         shell: pwsh
         run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $PackageVersion = $env:GITHUB_REF_NAME
+          } else {
+            $CargoToml = Get-Content -Raw "Cargo.toml"
+            if ($CargoToml -match '(?ms)\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+              $PackageVersion = $Matches[1]
+            } else {
+              throw "Failed to read [workspace.package].version from Cargo.toml"
+            }
+          }
+
           ./packaging/package-windows.ps1 `
-            -Version "${{ github.ref_name }}" `
+            -Version $PackageVersion `
             -Arch "x64" `
             -Target "x86_64-pc-windows-msvc" `
             -OutDir "dist-ci"

@@ -392,26 +392,38 @@ pub fn load_working_diff(
     let allow_full_context = opts.full_context
         && std::fs::metadata(&full_path)
             .map_or(true, |m| (m.len() as usize) <= MAX_FULL_CONTEXT_BYTES);
-    let context_arg = if allow_full_context {
-        "--unified=999999"
-    } else {
-        "--unified=3"
-    };
 
     let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
         .anchored_git_dir(&dirs.git_dir)
-        .read_only()
-        .args([
+        .read_only();
+    if status == FileStatusKind::Conflicted {
+        let context_arg = if allow_full_context {
+            "--unified=999999"
+        } else {
+            "-U3"
+        };
+        cmd = cmd.args([
             "diff",
             "--no-color",
             "--no-ext-diff",
             "--find-renames",
             context_arg,
+            "--cc",
         ]);
-    if status == FileStatusKind::Conflicted {
-        cmd = cmd.arg("--cc");
-    } else if staged {
-        cmd = cmd.arg("--cached");
+    } else {
+        // Use the exact same deterministic Git flags as `staging::load_raw_file_patch` so
+        // `ComputedDiff.raw_diff_fingerprint`, hunk indices, and block indices match 1:1
+        // regardless of user `~/.gitconfig` (`diff.algorithm`, `diff.suppressBlankEmpty`, etc.).
+        cmd = cmd
+            .args(crate::staging::DETERMINISTIC_WORKING_DIFF_ARGS)
+            .arg(if allow_full_context {
+                "--unified=999999"
+            } else {
+                "-U3"
+            });
+        if staged {
+            cmd = cmd.arg("--cached");
+        }
     }
     if opts.ignore_whitespace {
         cmd = cmd.arg("-w");
@@ -681,6 +693,11 @@ pub fn parse_unified_diff(path: &str, raw: &[u8], opts: DiffOptions) -> Computed
                 });
                 old_ln += 1;
                 new_ln += 1;
+                idx += 1;
+                continue;
+            }
+
+            if !line.starts_with('-') && !line.starts_with('+') {
                 idx += 1;
                 continue;
             }
@@ -1187,5 +1204,103 @@ new file mode 100644
         let git_bin_patch =
             b"diff --git a/data.bin b/data.bin\nGIT binary patch\nliteral 4\nLcmZQzU|<0R00031\n";
         assert!(parse_unified_diff("data.bin", git_bin_patch, DiffOptions::default()).is_binary);
+    }
+
+    #[test]
+    fn working_diff_fingerprint_and_blocks_match_raw_file_patch_despite_user_gitconfig() {
+        let dir = std::env::temp_dir().join(format!(
+            "gitrust_diff_fp_match_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        GitCommand::in_repo(&dir)
+            .args(["init", "-b", "main"])
+            .run_checked()
+            .expect("init");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.email", "test@gitrust.dev"])
+            .run_checked()
+            .expect("email");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.name", "GitRust Test"])
+            .run_checked()
+            .expect("name");
+        // Enable user-level diff settings that previously broke fingerprint / block parity.
+        GitCommand::in_repo(&dir)
+            .args(["config", "diff.algorithm", "histogram"])
+            .run_checked()
+            .expect("histogram");
+        GitCommand::in_repo(&dir)
+            .args(["config", "diff.suppressBlankEmpty", "true"])
+            .run_checked()
+            .expect("suppressBlankEmpty");
+        GitCommand::in_repo(&dir)
+            .args(["config", "diff.noprefix", "true"])
+            .run_checked()
+            .expect("noprefix");
+        GitCommand::in_repo(&dir)
+            .args(["config", "diff.mnemonicPrefix", "true"])
+            .run_checked()
+            .expect("mnemonicPrefix");
+
+        let original = "alpha\n\nbeta\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\niota\nkappa\nlambda\n";
+        std::fs::write(dir.join("sample.txt"), original).expect("write initial");
+        GitCommand::in_repo(&dir)
+            .args(["add", "sample.txt"])
+            .run_checked()
+            .expect("add");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "initial"])
+            .run_checked()
+            .expect("commit");
+
+        let modified = "alpha_1\n\nbeta_2\ngamma\ndelta\nepsilon\nzeta\neta\ntheta\niota\nkappa\nlambda_3\n";
+        std::fs::write(dir.join("sample.txt"), modified).expect("write modified");
+
+        let computed = load_working_diff(
+            &dir,
+            "sample.txt",
+            FileStatusKind::Modified,
+            false,
+            DiffOptions::default(),
+        )
+        .expect("load_working_diff");
+        let raw = crate::staging::load_raw_file_patch(&dir, "sample.txt", false)
+            .expect("load_raw_file_patch")
+            .expect("patch present");
+
+        assert_eq!(
+            computed.raw_diff_fingerprint, raw.diff_fingerprint,
+            "ComputedDiff and RawFilePatch must produce identical fingerprints"
+        );
+        assert_eq!(computed.hunks.len(), raw.hunks.len());
+
+        // Staging block 0 with the rendered ComputedDiff fingerprint must succeed (no StaleOwnership).
+        crate::staging::stage_block(
+            &dir,
+            "sample.txt",
+            0,
+            0,
+            None,
+            Some(computed.raw_diff_fingerprint),
+        )
+        .expect("stage_block with ComputedDiff fingerprint");
+
+        // Reload staged diff and verify staged fingerprint parity too.
+        let staged_computed = load_working_diff(
+            &dir,
+            "sample.txt",
+            FileStatusKind::Modified,
+            true,
+            DiffOptions::default(),
+        )
+        .expect("load staged working diff");
+        let staged_raw = crate::staging::load_raw_file_patch(&dir, "sample.txt", true)
+            .expect("load staged raw patch")
+            .expect("staged patch present");
+        assert_eq!(staged_computed.raw_diff_fingerprint, staged_raw.diff_fingerprint);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
