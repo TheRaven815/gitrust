@@ -139,7 +139,6 @@ impl CockpitWorkspace {
         }
     }
 
-
     // -----------------------------------------------------------------------
     // Async Helpers & State Loaders
     // -----------------------------------------------------------------------
@@ -1493,7 +1492,6 @@ impl CockpitWorkspace {
         }
     }
 
-
     // Compact dialog modal primitives (delegating to shared `components::modal`)
     pub(super) fn dialog_backdrop(
         card: gpui::Stateful<gpui::Div>,
@@ -1516,7 +1514,10 @@ impl CockpitWorkspace {
         crate::components::modal::modal_field_label(label.to_string())
     }
 
-    pub(super) fn dialog_cancel_btn(is_tr: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn dialog_cancel_btn(
+        is_tr: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         crate::components::modal::modal_cancel_button("op-modal-cancel", is_tr, cx)
     }
 

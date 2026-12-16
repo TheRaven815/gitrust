@@ -243,9 +243,8 @@ impl CockpitWorkspace {
                         status_bar_branch.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_quick_picker(QuickPickerKind::BranchPicker, window, cx);
-                        }),
-                    )
+                        this.open_quick_picker(QuickPickerKind::BranchPicker, window, cx);
+                    }))
                     .child(render_ui_icon(
                         UiIcon::GitBranch,
                         11.0,

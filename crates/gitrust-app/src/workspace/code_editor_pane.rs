@@ -6,9 +6,7 @@
 //! inspector do not repaint on every keystroke.
 
 #[cfg(feature = "gui")]
-use gpui::{
-    Context, Entity, IntoElement, Render, Subscription, WeakEntity, Window, div,
-};
+use gpui::{Context, Entity, IntoElement, Render, Subscription, WeakEntity, Window, div};
 
 #[cfg(feature = "gui")]
 use crate::workspace::CockpitWorkspace;

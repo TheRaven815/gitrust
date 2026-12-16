@@ -806,12 +806,10 @@ where
         ));
     }
 
-    let target_branch = config
-        .get(&format!("branch.{branch}.merge"))
-        .map_or_else(
-            || branch.to_string(),
-            |m| m.strip_prefix("refs/heads/").unwrap_or(&m).to_string(),
-        );
+    let target_branch = config.get(&format!("branch.{branch}.merge")).map_or_else(
+        || branch.to_string(),
+        |m| m.strip_prefix("refs/heads/").unwrap_or(&m).to_string(),
+    );
     let refspec = format!("refs/heads/{branch}:refs/heads/{target_branch}");
     GitCommand::in_repo(&dirs.worktree_root)
         .anchored_git_dir(&dirs.git_dir)

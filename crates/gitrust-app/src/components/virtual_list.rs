@@ -202,13 +202,8 @@ pub fn vertical_scrollbar_metrics_for_handle(
 
     let track_top = f32::from(bounds.origin.y) + track_pad_y;
     let track_h = (viewport_h - track_pad_y * 2.0).max(0.0);
-    let thumb = compute_vertical_scrollbar_thumb(
-        viewport_h,
-        max_scroll,
-        scroll_top,
-        track_h,
-        min_thumb_h,
-    )?;
+    let thumb =
+        compute_vertical_scrollbar_thumb(viewport_h, max_scroll, scroll_top, track_h, min_thumb_h)?;
     Some((track_top, thumb))
 }
 
@@ -247,7 +242,8 @@ pub fn with_vertical_scrollbar(
     hovered: bool,
     dragging: bool,
     on_hover: impl 'static + Fn(&bool, &mut Window, &mut App),
-    on_drag_start: impl 'static + Fn(&(VerticalScrollbarDrag, gpui::Point<gpui::Pixels>), &mut Window, &mut App),
+    on_drag_start: impl 'static
+    + Fn(&(VerticalScrollbarDrag, gpui::Point<gpui::Pixels>), &mut Window, &mut App),
     on_wheel_scrolled: impl 'static + Fn(&(), &mut Window, &mut App),
 ) -> Div {
     let palette = crate::theme::active_palette();

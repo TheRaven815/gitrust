@@ -9,8 +9,8 @@
 
 #[cfg(feature = "gui")]
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+    Window, div, prelude::FluentBuilder, px,
 };
 
 #[cfg(feature = "gui")]
@@ -252,9 +252,8 @@ impl CockpitWorkspace {
                                 .truncate()
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.load_conflict_file(&p_clone, cx);
-                                    }),
-                                )
+                                    this.load_conflict_file(&p_clone, cx);
+                                }))
                                 .child(path.clone()),
                         ),
                     );
@@ -560,41 +559,37 @@ impl CockpitWorkspace {
                 let active_blk = &remaining_blocks[selected_idx];
                 let block_line = active_blk.start_line + 1;
                 let has_diff3 = active_blk.base.is_some();
-                let apply_block =
-                    |id: &'static str,
-                     label: &'static str,
-                     choice: gitrust_core::BlockSideChoice,
-                     cx: &mut Context<Self>| {
-                        Self::action_chip(
-                            id,
-                            label,
-                            false,
-                            false,
-                            cx.listener(move |this, _, _, cx| {
-                                let cur =
-                                    this.conflict_editor_input.read(cx).text().to_string();
-                                let blocks = gitrust_core::unresolved_conflict_blocks(&cur);
-                                let target_idx = this
-                                    .active_conflict_block_idx
-                                    .min(blocks.len().saturating_sub(1));
-                                match gitrust_core::resolve_conflict_block(
-                                    &cur, target_idx, choice,
-                                ) {
-                                    Ok(updated) => {
-                                        this.active_conflict_blocks =
-                                            gitrust_core::unresolved_conflict_blocks(&updated);
-                                        this.active_conflict_block_idx = this
-                                            .active_conflict_block_idx
-                                            .min(this.active_conflict_blocks.len().saturating_sub(1));
-                                        this.conflict_editor_input
-                                            .update(cx, |f, cx| f.set_text(updated, cx));
-                                        cx.notify();
-                                    }
-                                    Err(err) => this.report_core_error(&err, cx),
+                let apply_block = |id: &'static str,
+                                   label: &'static str,
+                                   choice: gitrust_core::BlockSideChoice,
+                                   cx: &mut Context<Self>| {
+                    Self::action_chip(
+                        id,
+                        label,
+                        false,
+                        false,
+                        cx.listener(move |this, _, _, cx| {
+                            let cur = this.conflict_editor_input.read(cx).text().to_string();
+                            let blocks = gitrust_core::unresolved_conflict_blocks(&cur);
+                            let target_idx = this
+                                .active_conflict_block_idx
+                                .min(blocks.len().saturating_sub(1));
+                            match gitrust_core::resolve_conflict_block(&cur, target_idx, choice) {
+                                Ok(updated) => {
+                                    this.active_conflict_blocks =
+                                        gitrust_core::unresolved_conflict_blocks(&updated);
+                                    this.active_conflict_block_idx = this
+                                        .active_conflict_block_idx
+                                        .min(this.active_conflict_blocks.len().saturating_sub(1));
+                                    this.conflict_editor_input
+                                        .update(cx, |f, cx| f.set_text(updated, cx));
+                                    cx.notify();
                                 }
-                            }),
-                        )
-                    };
+                                Err(err) => this.report_core_error(&err, cx),
+                            }
+                        }),
+                    )
+                };
                 let mut block_nav = div().flex().items_center().gap(px(4.0));
                 if remaining_count > 1 {
                     block_nav = block_nav
@@ -677,7 +672,11 @@ impl CockpitWorkspace {
                             ))
                             .child(apply_block(
                                 "cf-blk-theirs",
-                                if is_tr { "Blok: Diğer" } else { "Block: Theirs" },
+                                if is_tr {
+                                    "Blok: Diğer"
+                                } else {
+                                    "Block: Theirs"
+                                },
                                 gitrust_core::BlockSideChoice::Theirs,
                                 cx,
                             ))
@@ -702,7 +701,7 @@ impl CockpitWorkspace {
                                 cx,
                             )),
                     )
-                });
+            });
 
             let three_cols = if conflict.is_binary {
                 div()
@@ -1013,10 +1012,9 @@ impl CockpitWorkspace {
                                 })
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                        this.stash_restore_index = !this.stash_restore_index;
-                                        cx.notify();
-                                    }),
-                                )
+                                    this.stash_restore_index = !this.stash_restore_index;
+                                    cx.notify();
+                                }))
                                 .child(format!(
                                     "[{}] --index",
                                     if restore_index { "x" } else { " " }
@@ -1149,14 +1147,13 @@ impl CockpitWorkspace {
                                             .truncate()
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.load_stash_layer_diff_for_file(
-                                                        &sref,
-                                                        active_layer,
-                                                        &fpath,
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
+                                                this.load_stash_layer_diff_for_file(
+                                                    &sref,
+                                                    active_layer,
+                                                    &fpath,
+                                                    cx,
+                                                );
+                                            }))
                                             .child(f.path.clone()),
                                     ),
                                 );
@@ -1372,9 +1369,8 @@ impl CockpitWorkspace {
                                     .gap(px(5.0))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.load_shelf_diff_for_file(&sid, &fpath, cx);
-                                        }),
-                                    )
+                                        this.load_shelf_diff_for_file(&sid, &fpath, cx);
+                                    }))
                                     .child(
                                         div()
                                             .id(("shelf-f-chk", idx))
@@ -1400,17 +1396,13 @@ impl CockpitWorkspace {
                                             .font_weight(gpui::FontWeight::BOLD)
                                             .text_color(palette.primary_text.gpui())
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if !this
-                                                        .selected_shelf_files
-                                                        .remove(&fpath_chk)
-                                                    {
-                                                        this.selected_shelf_files
-                                                            .insert(fpath_chk.clone());
-                                                    }
-                                                    cx.notify();
-                                                }),
-                                            )
+                                                cx.stop_propagation();
+                                                if !this.selected_shelf_files.remove(&fpath_chk) {
+                                                    this.selected_shelf_files
+                                                        .insert(fpath_chk.clone());
+                                                }
+                                                cx.notify();
+                                            }))
                                             .child(if is_checked { "✓" } else { "" }),
                                     )
                                     .child(
@@ -1656,13 +1648,7 @@ impl CockpitWorkspace {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .w(px(3.0))
-                                            .h_full()
-                                            .bg(lane_color)
-                                            .flex_shrink_0(),
-                                    )
+                                    .child(div().w(px(3.0)).h_full().bg(lane_color).flex_shrink_0())
                                     .child(
                                         div()
                                             .id(("blame-jump", idx))
@@ -1673,9 +1659,8 @@ impl CockpitWorkspace {
                                             .gap(px(5.0))
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.jump_to_commit_sha(&sha, cx);
-                                                }),
-                                            )
+                                                this.jump_to_commit_sha(&sha, cx);
+                                            }))
                                             .child(
                                                 div()
                                                     .w(px(50.0))
@@ -1805,9 +1790,8 @@ impl CockpitWorkspace {
                                     .gap(px(8.0))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.jump_to_commit_sha(&sha, cx);
-                                        }),
-                                    )
+                                        this.jump_to_commit_sha(&sha, cx);
+                                    }))
                                     .child(
                                         div()
                                             .flex()

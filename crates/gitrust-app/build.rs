@@ -84,8 +84,8 @@ fn write_synced_manifest(
     dst_path: &Path,
     (major, minor, patch, build): (u16, u16, u16, u16),
 ) -> Result<(), String> {
-    let raw = fs::read_to_string(src_path)
-        .map_err(|e| format!("read {}: {e}", src_path.display()))?;
+    let raw =
+        fs::read_to_string(src_path).map_err(|e| format!("read {}: {e}", src_path.display()))?;
     let target_ver = format!("{major}.{minor}.{patch}.{build}");
     let mut updated = raw.clone();
 
@@ -184,7 +184,10 @@ fn append_ico_resources(res: &mut Vec<u8>, ico_path: &Path) -> Result<(), String
 
 /// Builds a binary Win32 `VS_VERSIONINFO` structure (UTF-16LE, 32-bit aligned) with
 /// `VS_FIXEDFILEINFO`, `StringFileInfo` (`040904b0`), and `VarFileInfo` (`Translation`).
-fn build_vs_version_info(pkg_version: &str, (major, minor, patch, build): (u16, u16, u16, u16)) -> Vec<u8> {
+fn build_vs_version_info(
+    pkg_version: &str,
+    (major, minor, patch, build): (u16, u16, u16, u16),
+) -> Vec<u8> {
     let ver_high = (u32::from(major) << 16) | u32::from(minor);
     let ver_low = (u32::from(patch) << 16) | u32::from(build);
     let dotted_quad = format!("{major}.{minor}.{patch}.{build}");
@@ -207,7 +210,10 @@ fn build_vs_version_info(pkg_version: &str, (major, minor, patch, build): (u16, 
 
     let string_entries: [(&str, &str); 8] = [
         ("CompanyName", "GitRust Contributors"),
-        ("FileDescription", "GitRust — Native Rust Desktop Git Client"),
+        (
+            "FileDescription",
+            "GitRust — Native Rust Desktop Git Client",
+        ),
         ("FileVersion", &dotted_quad),
         ("InternalName", "gitrust-app"),
         ("LegalCopyright", "MIT License — GitRust Contributors"),

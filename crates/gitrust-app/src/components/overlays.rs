@@ -1330,11 +1330,7 @@ pub fn build_command_palette_items(locale: Locale) -> Vec<PickerRow> {
             } else {
                 "Repo Management: Remotes, Git LFS & Submodules"
             },
-            if locale == Locale::Tr {
-                "Depo"
-            } else {
-                "Repo"
-            },
+            if locale == Locale::Tr { "Depo" } else { "Repo" },
             None,
         ),
         (
@@ -1985,10 +1981,7 @@ mod tests {
             make_repo("gamma", r"C:\Code\gamma"),
             make_repo("delta", r"C:\Code\delta"),
         ];
-        let recent = vec![
-            "c:/code/gamma/".to_string(),
-            r"C:\Code\alpha".to_string(),
-        ];
+        let recent = vec!["c:/code/gamma/".to_string(), r"C:\Code\alpha".to_string()];
 
         let rows = build_repo_picker_rows(&repos, &recent, 2);
         let names: Vec<&str> = rows.iter().map(|r| r.primary.as_str()).collect();

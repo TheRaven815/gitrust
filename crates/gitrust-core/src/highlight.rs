@@ -456,12 +456,8 @@ pub fn highlight_computed_diff(
         );
     }
 
-    let unified_lines = map_unified_highlight_lines(
-        diff,
-        highlighted_rows,
-        &left_lines,
-        &right_lines,
-    );
+    let unified_lines =
+        map_unified_highlight_lines(diff, highlighted_rows, &left_lines, &right_lines);
 
     HighlightedDiff {
         diff_fingerprint: diff.raw_diff_fingerprint,

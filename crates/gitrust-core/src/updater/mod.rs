@@ -25,19 +25,19 @@ pub use install::apply_downloaded_update;
 pub use semver::SemVer;
 
 use checksum::{constant_time_eq_ascii, is_valid_sha256_hex};
+#[cfg(test)]
+use http::stream_download_once_with_cap;
 use http::{
     http_get_string_with_retry, is_retryable_core_error, sleep_with_cancel, stream_download_once,
     validate_update_url,
 };
-use install::{cleanup_old_update_dirs, prepare_platform_staging};
-#[cfg(test)]
-use http::stream_download_once_with_cap;
 #[cfg(test)]
 use install::{
     MACOS_REPLACE_UPDATE_SCRIPT, WINDOWS_PORTABLE_UPDATE_SCRIPT, extract_zip_safely_with_limit,
     parse_macos_codesign_identity, parse_windows_authenticode_json, validate_macos_codesign_match,
     validate_windows_authenticode_match,
 };
+use install::{cleanup_old_update_dirs, prepare_platform_staging};
 
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::CancellationToken;
@@ -220,7 +220,6 @@ impl ReleasePlatform {
         }
     }
 }
-
 
 /// Downloadable release artifact with its optional verified SHA-256 hex digest.
 #[derive(Debug, Clone, PartialEq, Eq)]

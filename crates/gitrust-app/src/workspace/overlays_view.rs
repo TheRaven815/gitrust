@@ -47,7 +47,12 @@ impl CockpitWorkspace {
         }
     }
 
-    pub(super) fn overlay_input_focus_handles(&self, overlay: &ActiveOverlay, cx: &App) -> Vec<FocusHandle> {
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn overlay_input_focus_handles(
+        &self,
+        overlay: &ActiveOverlay,
+        cx: &App,
+    ) -> Vec<FocusHandle> {
         let fh = |input: &Entity<TextField>| input.focus_handle(cx);
         match overlay {
             ActiveOverlay::QuickPicker { .. } => {
@@ -56,20 +61,35 @@ impl CockpitWorkspace {
             ActiveOverlay::ProjectEntryDialog { name_input, .. }
             | ActiveOverlay::GroupDialog { name_input, .. }
             | ActiveOverlay::ShelveFilesDialog { name_input, .. } => vec![fh(name_input)],
-            ActiveOverlay::RepoDialog { primary_input, secondary_input, .. } => {
+            ActiveOverlay::RepoDialog {
+                primary_input,
+                secondary_input,
+                ..
+            } => {
                 vec![fh(primary_input), fh(secondary_input)]
             }
-            ActiveOverlay::BranchDialog { mode, primary_input, secondary_input } => match mode {
+            ActiveOverlay::BranchDialog {
+                mode,
+                primary_input,
+                secondary_input,
+            } => match mode {
                 BranchDialogMode::DirtyCheckout { .. } => Vec::new(),
                 BranchDialogMode::CreateTag { .. } => vec![fh(primary_input), fh(secondary_input)],
                 BranchDialogMode::CreateBranch { .. } | BranchDialogMode::RenameBranch { .. } => {
                     vec![fh(primary_input)]
                 }
             },
-            ActiveOverlay::GitHubAuthDialog { host_input, label_input, token_input, .. } => {
+            ActiveOverlay::GitHubAuthDialog {
+                host_input,
+                label_input,
+                token_input,
+                ..
+            } => {
                 vec![fh(host_input), fh(label_input), fh(token_input)]
             }
-            ActiveOverlay::CloneFromGitHubDialog { destination_input, .. } => {
+            ActiveOverlay::CloneFromGitHubDialog {
+                destination_input, ..
+            } => {
                 vec![fh(&self.github_repo_search_input), fh(destination_input)]
             }
             ActiveOverlay::PublishGitHubDialog {
@@ -84,7 +104,12 @@ impl CockpitWorkspace {
                 head_input,
                 body_input,
                 ..
-            } => vec![fh(title_input), fh(base_input), fh(head_input), fh(body_input)],
+            } => vec![
+                fh(title_input),
+                fh(base_input),
+                fh(head_input),
+                fh(body_input),
+            ],
             ActiveOverlay::CreateWorktreeDialog {
                 path_input,
                 branch_input,
@@ -96,7 +121,11 @@ impl CockpitWorkspace {
             | ActiveOverlay::ExtractCommitFileDialog { message_input, .. } => {
                 vec![fh(message_input)]
             }
-            ActiveOverlay::InteractiveRebaseDialog { editing_msg_idx, message_input, .. } => {
+            ActiveOverlay::InteractiveRebaseDialog {
+                editing_msg_idx,
+                message_input,
+                ..
+            } => {
                 if editing_msg_idx.is_some() {
                     vec![fh(message_input)]
                 } else {
@@ -238,9 +267,8 @@ impl CockpitWorkspace {
                         include_untracked,
                         ..
                     }) => {
-                        let has_effective = entries
-                            .iter()
-                            .any(|e| !e.is_untracked || include_untracked);
+                        let has_effective =
+                            entries.iter().any(|e| !e.is_untracked || include_untracked);
                         if has_effective {
                             self.clear_overlay();
                             self.focus_handle.focus(window, cx);
@@ -341,12 +369,10 @@ impl CockpitWorkspace {
                     cx.notify();
                     return;
                 }
-                if let Some((track_top, thumb)) =
-                    self.diff_list_state.vertical_scrollbar_metrics(
-                        crate::workspace::diff_view::RULER_TRACK_PAD_Y,
-                        crate::workspace::diff_view::RULER_MIN_THUMB_PX,
-                    )
-                {
+                if let Some((track_top, thumb)) = self.diff_list_state.vertical_scrollbar_metrics(
+                    crate::workspace::diff_view::RULER_TRACK_PAD_Y,
+                    crate::workspace::diff_view::RULER_MIN_THUMB_PX,
+                ) {
                     let next_top = crate::components::virtual_list::scroll_top_for_thumb_drag(
                         f32::from(event.position.y),
                         track_top,
@@ -395,9 +421,7 @@ impl CockpitWorkspace {
         let strings = UiStrings::for_locale(active_locale());
 
         match overlay {
-            ActiveOverlay::QuickPicker { .. } => {
-                Some(self.quick_picker.clone().into_any_element())
-            }
+            ActiveOverlay::QuickPicker { .. } => Some(self.quick_picker.clone().into_any_element()),
             ActiveOverlay::ContextMenu(menu) => {
                 let viewport_w: f32 = window.bounds().size.width.into();
                 let viewport_h: f32 = window.bounds().size.height.into();
@@ -535,9 +559,8 @@ impl CockpitWorkspace {
                                                 .text_color(palette.text.gpui())
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.close_overlay(cx);
-                                                    }),
-                                                )
+                                                    this.close_overlay(cx);
+                                                }))
                                                 .child(strings.confirm_cancel),
                                         )
                                         .child(
@@ -1157,9 +1180,8 @@ impl CockpitWorkspace {
                                     .text_color(palette.text.gpui())
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                            this.close_overlay(cx);
-                                        }),
-                                    )
+                                        this.close_overlay(cx);
+                                    }))
                                     .child(if is_tr { "Kapat" } else { "Close" }),
                             ),
                     )
@@ -1412,9 +1434,8 @@ impl CockpitWorkspace {
                                 el.hover(|s| s.bg(palette.hover.gpui()))
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.execute_command(id_click.clone(), window, cx);
-                                        }),
-                                    )
+                                        this.execute_command(id_click.clone(), window, cx);
+                                    }))
                             })
                             .flex()
                             .items_center()
@@ -1492,18 +1513,15 @@ impl CockpitWorkspace {
                             .text_color(palette.text.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(ActiveOverlay::ContextMenu(ref mut st)) =
-                                        this.overlay
-                                    {
-                                        let was_open = st.open_submenu_path.get(depth) == Some(&idx);
-                                        st.open_submenu_path.truncate(depth);
-                                        if !was_open {
-                                            st.open_submenu_path.push(idx);
-                                        }
-                                        cx.notify();
+                                if let Some(ActiveOverlay::ContextMenu(ref mut st)) = this.overlay {
+                                    let was_open = st.open_submenu_path.get(depth) == Some(&idx);
+                                    st.open_submenu_path.truncate(depth);
+                                    if !was_open {
+                                        st.open_submenu_path.push(idx);
                                     }
-                                }),
-                            )
+                                    cx.notify();
+                                }
+                            }))
                             .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                             .child(
                                 div()
@@ -1526,12 +1544,14 @@ impl CockpitWorkspace {
             let item_offset_y = estimate_context_menu_item_offset_y(items, sub_idx)
                 .min((bounds.max_height - 28.0).max(0.0));
             let sub_anchor_y = bounds.y + item_offset_y;
-            let tentative = compute_context_menu_bounds(0.0, sub_anchor_y, viewport_w, viewport_h, sub_items);
-            let sub_anchor_x = if bounds.x + bounds.width + 4.0 + tentative.width <= viewport_w - 10.0 {
-                bounds.x + bounds.width + 4.0
-            } else {
-                (bounds.x - tentative.width - 4.0).max(10.0)
-            };
+            let tentative =
+                compute_context_menu_bounds(0.0, sub_anchor_y, viewport_w, viewport_h, sub_items);
+            let sub_anchor_x =
+                if bounds.x + bounds.width + 4.0 + tentative.width <= viewport_w - 10.0 {
+                    bounds.x + bounds.width + 4.0
+                } else {
+                    (bounds.x - tentative.width - 4.0).max(10.0)
+                };
             let sub_bounds = compute_context_menu_bounds(
                 sub_anchor_x,
                 sub_anchor_y,

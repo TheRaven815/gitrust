@@ -39,9 +39,7 @@ use crate::strings::UiStrings;
 #[cfg(feature = "gui")]
 use crate::theme::{ColorToken, active_palette};
 #[cfg(feature = "gui")]
-use crate::workspace::model::{
-    ActivityRailTab, CenterTab, EffectiveLayout, SidebarTab,
-};
+use crate::workspace::model::{ActivityRailTab, CenterTab, EffectiveLayout, SidebarTab};
 #[cfg(any(feature = "gui", test))]
 use crate::workspace::model::{BranchEntry, ChangesListLayout, RefKind};
 #[cfg(feature = "gui")]
@@ -604,40 +602,38 @@ impl CockpitWorkspace {
                         status_bar_hover.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                            this.rail_tab = tab;
-                            match tab {
-                                ActivityRailTab::Files => {
-                                    this.center_tab = CenterTab::FileViewer;
-                                    this.reload_project_files(cx);
-                                }
-                                ActivityRailTab::GitHub => {
-                                    this.sidebar.tab = SidebarTab::Prs;
-                                    this.center_tab = CenterTab::PrDiff;
-                                    if this.pull_requests.is_empty() && !this.is_github_loading() {
-                                        this.refresh_github_context(cx);
-                                    }
-                                }
-                                ActivityRailTab::Git => {
-                                    if this.sidebar.tab == SidebarTab::Prs {
-                                        this.sidebar.tab = if this.changes.working_files.is_empty()
-                                        {
-                                            SidebarTab::Repos
-                                        } else {
-                                            SidebarTab::Changes
-                                        };
-                                    }
-                                    if matches!(
-                                        this.center_tab,
-                                        CenterTab::FileViewer | CenterTab::PrDiff
-                                    ) {
-                                        this.center_tab = CenterTab::Log;
-                                    }
-                                }
-                                ActivityRailTab::Settings => {}
+                        this.rail_tab = tab;
+                        match tab {
+                            ActivityRailTab::Files => {
+                                this.center_tab = CenterTab::FileViewer;
+                                this.reload_project_files(cx);
                             }
-                            cx.notify();
-                        }),
-                    )
+                            ActivityRailTab::GitHub => {
+                                this.sidebar.tab = SidebarTab::Prs;
+                                this.center_tab = CenterTab::PrDiff;
+                                if this.pull_requests.is_empty() && !this.is_github_loading() {
+                                    this.refresh_github_context(cx);
+                                }
+                            }
+                            ActivityRailTab::Git => {
+                                if this.sidebar.tab == SidebarTab::Prs {
+                                    this.sidebar.tab = if this.changes.working_files.is_empty() {
+                                        SidebarTab::Repos
+                                    } else {
+                                        SidebarTab::Changes
+                                    };
+                                }
+                                if matches!(
+                                    this.center_tab,
+                                    CenterTab::FileViewer | CenterTab::PrDiff
+                                ) {
+                                    this.center_tab = CenterTab::Log;
+                                }
+                            }
+                            ActivityRailTab::Settings => {}
+                        }
+                        cx.notify();
+                    }))
                     .child(render_ui_icon(icon, 15.0, icon_color)),
             );
         }
@@ -759,9 +755,8 @@ impl CockpitWorkspace {
                         status_bar_hover.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_sidebar_tab(tab, cx);
-                        }),
-                    )
+                        this.select_sidebar_tab(tab, cx);
+                    }))
                     .child(render_ui_icon(icon, 12.0, icon_color))
                     .child(
                         div()
@@ -832,12 +827,11 @@ impl CockpitWorkspace {
                                     .update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh_active_repo(cx);
-                                    if this.sidebar.tab == SidebarTab::Prs {
-                                        this.refresh_github_context(cx);
-                                    }
-                                }),
-                            )
+                                this.refresh_active_repo(cx);
+                                if this.sidebar.tab == SidebarTab::Prs {
+                                    this.refresh_github_context(cx);
+                                }
+                            }))
                             .child(render_ui_icon(UiIcon::Refresh, 11.0, palette.subtle.gpui())),
                     ),
             );
@@ -1020,13 +1014,8 @@ impl CockpitWorkspace {
                                 .text_color(palette.text.gpui())
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                        this.execute_command(
-                                            CommandId::OpenAddRepoDialog,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                )
+                                    this.execute_command(CommandId::OpenAddRepoDialog, window, cx);
+                                }))
                                 .child(if locale == Locale::Tr {
                                     "+ Ekle"
                                 } else {
@@ -1050,13 +1039,12 @@ impl CockpitWorkspace {
                                 .text_color(palette.text.gpui())
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                        this.execute_command(
-                                            CommandId::OpenCloneRepoDialog,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                )
+                                    this.execute_command(
+                                        CommandId::OpenCloneRepoDialog,
+                                        window,
+                                        cx,
+                                    );
+                                }))
                                 .child(if locale == Locale::Tr {
                                     "Klonla"
                                 } else {
@@ -1080,13 +1068,8 @@ impl CockpitWorkspace {
                                 .text_color(palette.text.gpui())
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                        this.execute_command(
-                                            CommandId::OpenInitRepoDialog,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                )
+                                    this.execute_command(CommandId::OpenInitRepoDialog, window, cx);
+                                }))
                                 .child("Init"),
                         ),
                 );
@@ -1233,13 +1216,12 @@ impl CockpitWorkspace {
                                 .gap(px(1.0))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.execute_command(
-                                            CommandId::SelectStashRef(sref.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                )
+                                    this.execute_command(
+                                        CommandId::SelectStashRef(sref.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }))
                                 .child(
                                     div()
                                         .text_xs()
@@ -1311,13 +1293,12 @@ impl CockpitWorkspace {
                                 .gap(px(1.0))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.execute_command(
-                                            CommandId::SelectShelfId(sid.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                )
+                                    this.execute_command(
+                                        CommandId::SelectShelfId(sid.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }))
                                 .child(
                                     div()
                                         .text_xs()
@@ -1389,14 +1370,12 @@ impl CockpitWorkspace {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(palette.text.gpui())
                     .on_click(cx.listener(move |this, _, _, cx| {
-                            if !detached {
-                                this.layout.branches_drawer_open =
-                                    !this.layout.branches_drawer_open;
-                                this.persist_layout_preferences();
-                                cx.notify();
-                            }
-                        }),
-                    )
+                        if !detached {
+                            this.layout.branches_drawer_open = !this.layout.branches_drawer_open;
+                            this.persist_layout_preferences();
+                            cx.notify();
+                        }
+                    }))
                     .child(render_ui_icon(
                         if detached || self.layout.branches_drawer_open {
                             UiIcon::ChevronDown
@@ -1431,13 +1410,8 @@ impl CockpitWorkspace {
                             .text_color(palette.primary.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
-                                    this.execute_command(
-                                        CommandId::OpenCreateBranchDialog,
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            )
+                                this.execute_command(CommandId::OpenCreateBranchDialog, window, cx);
+                            }))
                             .child(if active_locale() == Locale::Tr {
                                 "+ Dal"
                             } else {
@@ -1462,13 +1436,8 @@ impl CockpitWorkspace {
                             .text_color(palette.warning.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
-                                    this.execute_command(
-                                        CommandId::OpenCreateTagDialog,
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            )
+                                this.execute_command(CommandId::OpenCreateTagDialog, window, cx);
+                            }))
                             .child(if active_locale() == Locale::Tr {
                                 "+ Etiket"
                             } else {
@@ -1490,12 +1459,11 @@ impl CockpitWorkspace {
                             .text_color(palette.muted.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                    this.layout.branches_detached_in_log =
-                                        !this.layout.branches_detached_in_log;
-                                    this.persist_layout_preferences();
-                                    cx.notify();
-                                }),
-                            )
+                                this.layout.branches_detached_in_log =
+                                    !this.layout.branches_detached_in_log;
+                                this.persist_layout_preferences();
+                                cx.notify();
+                            }))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1672,12 +1640,11 @@ impl CockpitWorkspace {
                         })
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
-                                this.sidebar.branches_favorites_only =
-                                    !this.sidebar.branches_favorites_only;
-                                this.persist_branch_view_preferences();
-                                cx.notify();
-                            }),
-                        )
+                            this.sidebar.branches_favorites_only =
+                                !this.sidebar.branches_favorites_only;
+                            this.persist_branch_view_preferences();
+                            cx.notify();
+                        }))
                         .child("★"),
                 )
                 .child(
@@ -1709,11 +1676,10 @@ impl CockpitWorkspace {
                         })
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
-                                this.sidebar.branches_show_tags = !this.sidebar.branches_show_tags;
-                                this.persist_branch_view_preferences();
-                                cx.notify();
-                            }),
-                        )
+                            this.sidebar.branches_show_tags = !this.sidebar.branches_show_tags;
+                            this.persist_branch_view_preferences();
+                            cx.notify();
+                        }))
                         .child(if is_tr { "Etiket" } else { "Tags" }),
                 )
                 .child(
@@ -1746,12 +1712,11 @@ impl CockpitWorkspace {
                         })
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
-                                this.sidebar.branches_group_by_slash =
-                                    !this.sidebar.branches_group_by_slash;
-                                this.persist_branch_view_preferences();
-                                cx.notify();
-                            }),
-                        )
+                            this.sidebar.branches_group_by_slash =
+                                !this.sidebar.branches_group_by_slash;
+                            this.persist_branch_view_preferences();
+                            cx.notify();
+                        }))
                         .child("/"),
                 )
                 .child(
@@ -1783,12 +1748,11 @@ impl CockpitWorkspace {
                         })
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
-                                this.sidebar.branches_click_filters_log =
-                                    !this.sidebar.branches_click_filters_log;
-                                this.persist_branch_view_preferences();
-                                cx.notify();
-                            }),
-                        )
+                            this.sidebar.branches_click_filters_log =
+                                !this.sidebar.branches_click_filters_log;
+                            this.persist_branch_view_preferences();
+                            cx.notify();
+                        }))
                         .child(if click_filters {
                             if is_tr { "Tık: Log" } else { "Click: Log" }
                         } else if is_tr {
@@ -1869,15 +1833,14 @@ impl CockpitWorkspace {
                             .text_color(palette.muted.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.sidebar.collapsed_branch_folders.remove(&folder_key) {
-                                        this.sidebar
-                                            .collapsed_branch_folders
-                                            .insert(folder_key.clone());
-                                    }
-                                    this.sidebar.bump_collapsed_branch_folders_rev();
-                                    cx.notify();
-                                }),
-                            )
+                                if !this.sidebar.collapsed_branch_folders.remove(&folder_key) {
+                                    this.sidebar
+                                        .collapsed_branch_folders
+                                        .insert(folder_key.clone());
+                                }
+                                this.sidebar.bump_collapsed_branch_folders_rev();
+                                cx.notify();
+                            }))
                             .flex()
                             .items_center()
                             .gap(px(4.0))
@@ -2034,22 +1997,19 @@ impl CockpitWorkspace {
                                 status_bar_hover.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                             })
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                    if this.sidebar.branches_click_filters_log {
-                                        this.center_tab = CenterTab::Log;
-                                        this.execute_command(
-                                            CommandId::SetHistoryScope(
-                                                gitrust_core::HistoryScope::Ref(
-                                                    branch_name.clone(),
-                                                ),
-                                            ),
-                                            window,
-                                            cx,
-                                        );
-                                    } else {
-                                        this.checkout_branch(&branch_name, cx);
-                                    }
-                                }),
-                            )
+                                if this.sidebar.branches_click_filters_log {
+                                    this.center_tab = CenterTab::Log;
+                                    this.execute_command(
+                                        CommandId::SetHistoryScope(
+                                            gitrust_core::HistoryScope::Ref(branch_name.clone()),
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    this.checkout_branch(&branch_name, cx);
+                                }
+                            }))
                             .on_mouse_down(MouseButton::Right, {
                                 let bname = branch.name.clone();
                                 let bkind = branch.kind;
@@ -2346,10 +2306,9 @@ impl CockpitWorkspace {
                                     })
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_branch_favorite(&branch_name_star, cx);
-                                            cx.stop_propagation();
-                                        }),
-                                    )
+                                        this.toggle_branch_favorite(&branch_name_star, cx);
+                                        cx.stop_propagation();
+                                    }))
                                     .child(render_ui_icon(
                                         if branch.favorite {
                                             UiIcon::StarFilled
@@ -2416,10 +2375,9 @@ impl CockpitWorkspace {
                             .text_color(palette.text.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                    this.changes.staging_mode = StagingMode::Unified;
-                                    cx.notify();
-                                }),
-                            )
+                                this.changes.staging_mode = StagingMode::Unified;
+                                cx.notify();
+                            }))
                             .child(if locale == Locale::Tr {
                                 "Birleşik"
                             } else {
@@ -2447,10 +2405,9 @@ impl CockpitWorkspace {
                             .text_color(palette.text.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                    this.changes.staging_mode = StagingMode::Classic;
-                                    cx.notify();
-                                }),
-                            )
+                                this.changes.staging_mode = StagingMode::Classic;
+                                cx.notify();
+                            }))
                             .child(if locale == Locale::Tr {
                                 "Klasik"
                             } else {
@@ -2489,74 +2446,64 @@ impl CockpitWorkspace {
                                 .text_color(palette.muted.gpui())
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                        if any_collapsed {
-                                            match staging_mode {
-                                                StagingMode::Classic => {
-                                                    this.changes.collapsed_change_dirs.retain(
-                                                        |k| {
-                                                            !k.starts_with("staged:")
-                                                                && !k.starts_with("unstaged:")
-                                                        },
-                                                    );
-                                                }
-                                                StagingMode::Unified => {
-                                                    this.changes
-                                                        .collapsed_change_dirs
-                                                        .retain(|k| !k.starts_with("unified:"));
-                                                }
+                                    if any_collapsed {
+                                        match staging_mode {
+                                            StagingMode::Classic => {
+                                                this.changes.collapsed_change_dirs.retain(|k| {
+                                                    !k.starts_with("staged:")
+                                                        && !k.starts_with("unstaged:")
+                                                });
                                             }
-                                        } else {
-                                            for entry in &this.changes.status_entries {
-                                                let mut acc = String::new();
-                                                let parts: Vec<&str> =
-                                                    entry.path.split('/').collect();
-                                                for seg in
-                                                    parts.iter().take(parts.len().saturating_sub(1))
-                                                {
-                                                    if !acc.is_empty() {
-                                                        acc.push('/');
-                                                    }
-                                                    acc.push_str(seg);
-                                                    match staging_mode {
-                                                        StagingMode::Classic => {
-                                                            if entry.has_staged() {
-                                                                this.changes
-                                                                    .collapsed_change_dirs
-                                                                    .insert(
-                                                                        change_dir_collapse_key(
-                                                                            &acc,
-                                                                            Some(true),
-                                                                        ),
-                                                                    );
-                                                            }
-                                                            if entry.has_unstaged()
-                                                                || entry.is_untracked
-                                                            {
-                                                                this.changes
-                                                                    .collapsed_change_dirs
-                                                                    .insert(
-                                                                        change_dir_collapse_key(
-                                                                            &acc,
-                                                                            Some(false),
-                                                                        ),
-                                                                    );
-                                                            }
-                                                        }
-                                                        StagingMode::Unified => {
+                                            StagingMode::Unified => {
+                                                this.changes
+                                                    .collapsed_change_dirs
+                                                    .retain(|k| !k.starts_with("unified:"));
+                                            }
+                                        }
+                                    } else {
+                                        for entry in &this.changes.status_entries {
+                                            let mut acc = String::new();
+                                            let parts: Vec<&str> = entry.path.split('/').collect();
+                                            for seg in
+                                                parts.iter().take(parts.len().saturating_sub(1))
+                                            {
+                                                if !acc.is_empty() {
+                                                    acc.push('/');
+                                                }
+                                                acc.push_str(seg);
+                                                match staging_mode {
+                                                    StagingMode::Classic => {
+                                                        if entry.has_staged() {
                                                             this.changes
                                                                 .collapsed_change_dirs
                                                                 .insert(change_dir_collapse_key(
-                                                                    &acc, None,
+                                                                    &acc,
+                                                                    Some(true),
                                                                 ));
                                                         }
+                                                        if entry.has_unstaged()
+                                                            || entry.is_untracked
+                                                        {
+                                                            this.changes
+                                                                .collapsed_change_dirs
+                                                                .insert(change_dir_collapse_key(
+                                                                    &acc,
+                                                                    Some(false),
+                                                                ));
+                                                        }
+                                                    }
+                                                    StagingMode::Unified => {
+                                                        this.changes.collapsed_change_dirs.insert(
+                                                            change_dir_collapse_key(&acc, None),
+                                                        );
                                                     }
                                                 }
                                             }
                                         }
-                                        this.changes.bump_collapsed_dirs_rev();
-                                        cx.notify();
-                                    }),
-                                )
+                                    }
+                                    this.changes.bump_collapsed_dirs_rev();
+                                    cx.notify();
+                                }))
                                 .child(if any_collapsed {
                                     if locale == Locale::Tr {
                                         "Aç"
@@ -2583,14 +2530,12 @@ impl CockpitWorkspace {
                             .text_color(palette.muted.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                    this.changes.changes_layout = match this.changes.changes_layout
-                                    {
-                                        ChangesListLayout::Tree => ChangesListLayout::Flat,
-                                        ChangesListLayout::Flat => ChangesListLayout::Tree,
-                                    };
-                                    cx.notify();
-                                }),
-                            )
+                                this.changes.changes_layout = match this.changes.changes_layout {
+                                    ChangesListLayout::Tree => ChangesListLayout::Flat,
+                                    ChangesListLayout::Flat => ChangesListLayout::Tree,
+                                };
+                                cx.notify();
+                            }))
                             .child(match list_layout {
                                 ChangesListLayout::Tree => {
                                     if locale == Locale::Tr {
@@ -2610,7 +2555,13 @@ impl CockpitWorkspace {
                     ),
             );
 
-        let filter_query = self.changes.filter_input.read(cx).text().trim().to_lowercase();
+        let filter_query = self
+            .changes
+            .filter_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_lowercase();
         let filter_bar = (!self.changes.working_files.is_empty()).then(|| {
             let has_filter = !filter_query.is_empty();
             div()
@@ -2620,7 +2571,12 @@ impl CockpitWorkspace {
                 .py(px(4.0))
                 .border_b_1()
                 .border_color(palette.border.gpui())
-                .child(div().flex_1().min_w_0().child(self.changes.filter_input.clone()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(self.changes.filter_input.clone()),
+                )
                 .when(has_filter, |el| {
                     el.child(
                         div()
@@ -2634,12 +2590,11 @@ impl CockpitWorkspace {
                             .hover(|s| s.bg(palette.hover.gpui()))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                    this.changes
-                                        .filter_input
-                                        .update(cx, |f, cx| f.set_text(String::new(), cx));
-                                    cx.notify();
-                                }),
-                            )
+                                this.changes
+                                    .filter_input
+                                    .update(cx, |f, cx| f.set_text(String::new(), cx));
+                                cx.notify();
+                            }))
                             .child(render_ui_icon(UiIcon::Close, 10.0, palette.muted.gpui())),
                     )
                 })
@@ -2749,8 +2704,9 @@ impl CockpitWorkspace {
 
         // Resizable isolated `CommitComposerView` entity
         let commit_box_h = self.layout.commit_box_height;
-        self.commit_composer
-            .update(cx, |composer, cx| composer.sync_body_height(commit_box_h, cx));
+        self.commit_composer.update(cx, |composer, cx| {
+            composer.sync_body_height(commit_box_h, cx);
+        });
 
         let composer_splitter = div()
             .id("commit-box-resize-handle")
@@ -2825,16 +2781,15 @@ impl CockpitWorkspace {
                             .justify_between()
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    if is_staged {
-                                        this.changes.classic_staged_open =
-                                            !this.changes.classic_staged_open;
-                                    } else {
-                                        this.changes.classic_unstaged_open =
-                                            !this.changes.classic_unstaged_open;
-                                    }
-                                    cx.notify();
-                                }),
-                            )
+                                if is_staged {
+                                    this.changes.classic_staged_open =
+                                        !this.changes.classic_staged_open;
+                                } else {
+                                    this.changes.classic_unstaged_open =
+                                        !this.changes.classic_unstaged_open;
+                                }
+                                cx.notify();
+                            }))
                             .child(
                                 div()
                                     .text_size(px(10.5))
@@ -2883,15 +2838,14 @@ impl CockpitWorkspace {
                                         })
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                                let cmd = if is_staged {
-                                                    CommandId::UnstageAllStaged
-                                                } else {
-                                                    CommandId::StageAllUnstaged
-                                                };
-                                                this.execute_command(cmd, window, cx);
-                                                cx.stop_propagation();
-                                            }),
-                                        )
+                                            let cmd = if is_staged {
+                                                CommandId::UnstageAllStaged
+                                            } else {
+                                                CommandId::StageAllUnstaged
+                                            };
+                                            this.execute_command(cmd, window, cx);
+                                            cx.stop_propagation();
+                                        }))
                                         .child(if is_staged {
                                             if locale == Locale::Tr {
                                                 "− Tümünü Kaldır"
@@ -2939,16 +2893,14 @@ impl CockpitWorkspace {
                             .gap(px(5.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.changes.collapsed_change_dirs.remove(&dir_collapse_key)
-                                    {
-                                        this.changes
-                                            .collapsed_change_dirs
-                                            .insert(dir_collapse_key.clone());
-                                    }
-                                    this.changes.bump_collapsed_dirs_rev();
-                                    cx.notify();
-                                }),
-                            )
+                                if !this.changes.collapsed_change_dirs.remove(&dir_collapse_key) {
+                                    this.changes
+                                        .collapsed_change_dirs
+                                        .insert(dir_collapse_key.clone());
+                                }
+                                this.changes.bump_collapsed_dirs_rev();
+                                cx.notify();
+                            }))
                             .child(
                                 div()
                                     .id(("status-dir-chk", row_uid))
@@ -2968,14 +2920,9 @@ impl CockpitWorkspace {
                                     .text_xs()
                                     .text_color(palette.primary.gpui())
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.toggle_directory_check(
-                                                &dir_path,
-                                                section_staged,
-                                                cx,
-                                            );
-                                            cx.stop_propagation();
-                                        }),
-                                    )
+                                        this.toggle_directory_check(&dir_path, section_staged, cx);
+                                        cx.stop_propagation();
+                                    }))
                                     .child(check_state.symbol()),
                             )
                             .child(
@@ -3082,9 +3029,8 @@ impl CockpitWorkspace {
             .gap(px(5.0))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_working_change_side(idx, classic_section_staged, cx);
-                }),
-            )
+                this.select_working_change_side(idx, classic_section_staged, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -3238,22 +3184,21 @@ impl CockpitWorkspace {
                             .text_color(palette.primary.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                    match classic_section_staged {
-                                        Some(true) => this.execute_command(
-                                            CommandId::UnstageFile(path_for_toggle.clone()),
-                                            window,
-                                            cx,
-                                        ),
-                                        Some(false) => this.execute_command(
-                                            CommandId::StageFile(path_for_toggle.clone()),
-                                            window,
-                                            cx,
-                                        ),
-                                        None => this.toggle_file_check(&path_for_toggle, cx),
-                                    }
-                                    cx.stop_propagation();
-                                }),
-                            )
+                                match classic_section_staged {
+                                    Some(true) => this.execute_command(
+                                        CommandId::UnstageFile(path_for_toggle.clone()),
+                                        window,
+                                        cx,
+                                    ),
+                                    Some(false) => this.execute_command(
+                                        CommandId::StageFile(path_for_toggle.clone()),
+                                        window,
+                                        cx,
+                                    ),
+                                    None => this.toggle_file_check(&path_for_toggle, cx),
+                                }
+                                cx.stop_propagation();
+                            }))
                             .child(check_state.symbol()),
                     )
                     .child(
@@ -3346,8 +3291,28 @@ mod tests {
         let collapsed = BTreeSet::new();
         let mut cache = BranchDrawerCache::default();
 
-        let r1 = cache.rows(1, 0, &branches, "", false, true, true, &collapsed, Locale::En);
-        let r2 = cache.rows(1, 0, &branches, "", false, true, true, &collapsed, Locale::En);
+        let r1 = cache.rows(
+            1,
+            0,
+            &branches,
+            "",
+            false,
+            true,
+            true,
+            &collapsed,
+            Locale::En,
+        );
+        let r2 = cache.rows(
+            1,
+            0,
+            &branches,
+            "",
+            false,
+            true,
+            true,
+            &collapsed,
+            Locale::En,
+        );
         assert!(Arc::ptr_eq(&r1, &r2));
         assert_eq!(cache.rebuild_count, 1);
         assert_eq!(cache.local_map_rebuild_count, 1);
@@ -3425,10 +3390,11 @@ mod tests {
                 indented: true
             }
         )));
-        assert!(!tr_rows.iter().any(|r| matches!(
-            r,
-            BranchDrawerRow::Branch { branch_idx: 2, .. }
-        )));
+        assert!(
+            !tr_rows
+                .iter()
+                .any(|r| matches!(r, BranchDrawerRow::Branch { branch_idx: 2, .. }))
+        );
 
         // Collapsing `feat` folder hides indented branch rows under that folder.
         collapsed.insert("feat".to_string());
@@ -3451,10 +3417,11 @@ mod tests {
                 ..
             } if folder == "feat"
         )));
-        assert!(!collapsed_rows.iter().any(|r| matches!(
-            r,
-            BranchDrawerRow::Branch { indented: true, .. }
-        )));
+        assert!(
+            !collapsed_rows
+                .iter()
+                .any(|r| matches!(r, BranchDrawerRow::Branch { indented: true, .. }))
+        );
     }
 
     #[test]

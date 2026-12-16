@@ -1914,7 +1914,10 @@ diff --git a/a.rs b/a.rs
                 "fn compute(alpha: u64, delta: usize, gamma: usize) -> u64 {",
             ),
             ("a b", "a c"),
-            ("short", "much longer line with several distinct tokens here"),
+            (
+                "short",
+                "much longer line with several distinct tokens here",
+            ),
             ("let x = 1;", "let y = 1;"),
         ];
         let mut scratch = WordDiffScratch::default();
@@ -1961,7 +1964,8 @@ diff --git a/a.rs b/a.rs
             let _ = writeln!(big_text, "line_{i:04}_padding_0123456789abcdef");
         }
         std::fs::write(dir.join("big.txt"), &big_text).expect("write big.txt");
-        let old_svg = b"<svg xmlns='http://www.w3.org/2000/svg'><rect width='10' height='10'/></svg>";
+        let old_svg =
+            b"<svg xmlns='http://www.w3.org/2000/svg'><rect width='10' height='10'/></svg>";
         std::fs::write(dir.join("logo.svg"), old_svg).expect("write old logo.svg");
         git(&["add", "big.txt", "logo.svg"]);
         git(&["commit", "-m", "initial"]);
@@ -1981,8 +1985,9 @@ diff --git a/a.rs b/a.rs
         // 1. Small 1-line edit in a >4 KiB tracked file must NOT be rejected.
         let edited_text = big_text.replacen("line_0010_", "line_0010_EDITED_", 1);
         std::fs::write(dir.join("big.txt"), &edited_text).expect("write edited big.txt");
-        let tracked_diff = load_working_diff(&dir, "big.txt", FileStatusKind::Modified, false, opts)
-            .expect("tracked working diff");
+        let tracked_diff =
+            load_working_diff(&dir, "big.txt", FileStatusKind::Modified, false, opts)
+                .expect("tracked working diff");
         assert!(
             !tracked_diff.is_truncated,
             "small diff on large tracked file should not truncate: {:?}",

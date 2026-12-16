@@ -945,7 +945,10 @@ impl TextField {
                     let remove = if line.starts_with('\t') {
                         1
                     } else {
-                        line.bytes().take(tab_width).take_while(|&b| b == b' ').count()
+                        line.bytes()
+                            .take(tab_width)
+                            .take_while(|&b| b == b' ')
+                            .count()
                     };
                     changed.push_str(&line[remove..]);
                 } else {
@@ -1371,8 +1374,11 @@ impl TextField {
             self.buffer.cursor_utf8()
         };
 
-        let wrapped_virtualized =
-            !no_wrap && !self.masked && self.buffer.is_multiline() && !is_empty && total_lines > 120;
+        let wrapped_virtualized = !no_wrap
+            && !self.masked
+            && self.buffer.is_multiline()
+            && !is_empty
+            && total_lines > 120;
         let mut wrapped_tail_height = px(0.0);
 
         let (base_y, first_row, visible_rows, mut start, mut top) = if no_wrap {
@@ -1640,24 +1646,26 @@ impl TextField {
                 let shaped_number = if self.code_show_line_numbers {
                     let num_str = number.to_string();
                     let num_len = num_str.len();
-                    Some(window.text_system().shape_line(
-                        num_str.into(),
-                        line_num_size,
-                        &[TextRun {
-                            len: num_len,
-                            font: ui_font.clone(),
-                            color: if bookmark {
-                                palette.primary.gpui()
-                            } else {
-                                palette.muted.gpui()
-                            }
-                            .into(),
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
-                        }],
-                        None,
-                    ))
+                    Some(
+                        window.text_system().shape_line(
+                            num_str.into(),
+                            line_num_size,
+                            &[TextRun {
+                                len: num_len,
+                                font: ui_font.clone(),
+                                color: if bookmark {
+                                    palette.primary.gpui()
+                                } else {
+                                    palette.muted.gpui()
+                                }
+                                .into(),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            }],
+                            None,
+                        ),
+                    )
                 } else {
                     None
                 };
@@ -1730,9 +1738,7 @@ impl TextField {
                     px(0.0),
                     (layout.content_width - layout.text_viewport_width).max(px(0.0)),
                 );
-                if should_follow_caret
-                    && let Some(pos) = layout.position(caret)
-                {
+                if should_follow_caret && let Some(pos) = layout.position(caret) {
                     layout.pan.x = layout
                         .pan
                         .x
@@ -1960,37 +1966,46 @@ impl Render for TextField {
                     bounds.origin,
                     size(layout.text_viewport_width, bounds.size.height),
                 );
-                window.with_content_mask(Some(ContentMask { bounds: text_clip_bounds }), |window| {
-                    let lh = layout.line_height;
-                    for field_line in &layout.lines {
-                        let top = origin.y + field_line.top;
-                        if top >= bounds.bottom() {
-                            break;
+                window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: text_clip_bounds,
+                    }),
+                    |window| {
+                        let lh = layout.line_height;
+                        for field_line in &layout.lines {
+                            let top = origin.y + field_line.top;
+                            if top >= bounds.bottom() {
+                                break;
+                            }
+                            if top + field_line.line.size(lh).height <= bounds.top() {
+                                continue;
+                            }
+                            let anchor = point(origin.x, top);
+                            let _ = field_line.line.paint_background(
+                                anchor,
+                                lh,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
+                            let _ = field_line.line.paint(
+                                anchor,
+                                lh,
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
                         }
-                        if top + field_line.line.size(lh).height <= bounds.top() {
-                            continue;
+                        if show_caret && let Some(pos) = caret_pos {
+                            window.paint_quad(fill(
+                                Bounds::new(origin + pos, size(px(1.5), lh)),
+                                caret_color,
+                            ));
                         }
-                        let anchor = point(origin.x, top);
-                        let _ = field_line.line.paint_background(
-                            anchor,
-                            lh,
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        );
-                        let _ =
-                            field_line
-                                .line
-                                .paint(anchor, lh, TextAlign::Left, None, window, cx);
-                    }
-                    if show_caret && let Some(pos) = caret_pos {
-                        window.paint_quad(fill(
-                            Bounds::new(origin + pos, size(px(1.5), lh)),
-                            caret_color,
-                        ));
-                    }
-                });
+                    },
+                );
                 if code_editor {
                     let field = paint_entity.read(cx);
                     let gutter_width = field.code_gutter_width();
@@ -2091,10 +2106,7 @@ impl Render for TextField {
                                     && let Some(ref shaped_number) = entry.shaped_number
                                 {
                                     let _ = shaped_number.paint(
-                                        point(
-                                            bounds.origin.x - px(12.0) - shaped_number.width,
-                                            y,
-                                        ),
+                                        point(bounds.origin.x - px(12.0) - shaped_number.width, y),
                                         layout.line_height,
                                         TextAlign::Left,
                                         None,

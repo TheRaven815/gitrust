@@ -19,14 +19,12 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
-#[cfg(any(feature = "gui", test))]
-use gitrust_core::{CommitScope, StagingMode, StatusEntry, UnifiedSelection};
 #[cfg(feature = "gui")]
 use gitrust_core::{
     AutoFetchInterval, AutoFetchScope, BlockApplyMode, CancellationToken, CheckoutDirtyStrategy,
-    CloneOptions, CommitRequest, DEFAULT_HISTORY_PAGE_SIZE, FocusRefreshDecision,
-    GitCommand, GitProgress, HistoryQuery, Locale, PullOutcome, PullStrategy, PushPlan,
-    RepoFileWatcher, SyntaxHighlightConfig, active_locale, add_local_repo, add_to_gitignore,
+    CloneOptions, CommitRequest, DEFAULT_HISTORY_PAGE_SIZE, FocusRefreshDecision, GitCommand,
+    GitProgress, HistoryQuery, Locale, PullOutcome, PullStrategy, PushPlan, RepoFileWatcher,
+    SyntaxHighlightConfig, active_locale, add_local_repo, add_to_gitignore,
     apply_working_tree_block, audit_registered_repos, checkout_branch, clone_repository,
     configured_remotes, create_branch, create_commit, create_tag, delete_branch,
     delete_remote_branch, delete_tag, discard_block, discard_hunk_with_snapshot, discard_paths,
@@ -39,6 +37,8 @@ use gitrust_core::{
     repair_missing_repo, restore_working_tree_bytes, set_branch_upstream, stage_block, stage_hunk,
     stage_paths, undo_last_commit, unstage_block, unstage_hunk, unstage_paths, update_index_hunks,
 };
+#[cfg(any(feature = "gui", test))]
+use gitrust_core::{CommitScope, StagingMode, StatusEntry, UnifiedSelection};
 
 #[cfg(feature = "gui")]
 use crate::components::overlays::{ActiveOverlay, BranchDialogMode, CommandId, RepoDialogMode};
@@ -344,9 +344,8 @@ impl CockpitWorkspace {
                             status
                         });
                         let refs_handle = scope.spawn(|| list_branches_and_tags(&target_path));
-                        let recent_handle = scope.spawn(|| {
-                            recent_commit_messages(&target_path, 15).unwrap_or_default()
-                        });
+                        let recent_handle = scope
+                            .spawn(|| recent_commit_messages(&target_path, 15).unwrap_or_default());
                         let history = load_commit_history(&target_path, &query);
                         let first_detail = history
                             .as_ref()
@@ -3998,14 +3997,13 @@ impl CockpitWorkspace {
                             .flex_col()
                             .gap(px(2.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.overlay = Some(ActiveOverlay::PullStrategyDialog {
-                                        selected: strat,
-                                        behind,
-                                        branch: b_clone.clone(),
-                                    });
-                                    cx.notify();
-                                }),
-                            )
+                                this.overlay = Some(ActiveOverlay::PullStrategyDialog {
+                                    selected: strat,
+                                    behind,
+                                    branch: b_clone.clone(),
+                                });
+                                cx.notify();
+                            }))
                             .child(
                                 div()
                                     .text_xs()
@@ -4053,14 +4051,15 @@ impl CockpitWorkspace {
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(palette.primary_text.gpui())
                                                 .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
                                                         this.execute_command(
                                                             CommandId::ExecutePull(selected),
                                                             window,
                                                             cx,
                                                         );
-                                                    }),
-                                                )
+                                                    },
+                                                ))
                                                 .child("Pull"),
                                         ),
                                 ),
@@ -4420,12 +4419,11 @@ impl CockpitWorkspace {
                                                     .text_color(palette.primary_text.gpui())
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.submit_branch_dialog(
-                                                                mode_submit.clone(),
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    )
+                                                        this.submit_branch_dialog(
+                                                            mode_submit.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
                                                     .child(if locale == Locale::Tr {
                                                         "Uygula"
                                                     } else {
@@ -4439,9 +4437,7 @@ impl CockpitWorkspace {
                 }
             }
             ActiveOverlay::CommitReviewDialog {
-                preview,
-                and_push,
-                ..
+                preview, and_push, ..
             } => {
                 let and_push = *and_push;
                 let is_tr = locale == Locale::Tr;
@@ -4517,17 +4513,20 @@ impl CockpitWorkspace {
                                                 .text_color(palette.muted.gpui())
                                                 .child(preview.scope_label.clone()),
                                         )
-                                        .when_some(preview.amend_target_short.as_ref(), |el, sha| {
-                                            el.child(
-                                                div()
-                                                    .px(px(6.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(palette.card.gpui())
-                                                    .text_color(palette.warning.gpui())
-                                                    .child(format!("Amend {sha}")),
-                                            )
-                                        }),
+                                        .when_some(
+                                            preview.amend_target_short.as_ref(),
+                                            |el, sha| {
+                                                el.child(
+                                                    div()
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(palette.card.gpui())
+                                                        .text_color(palette.warning.gpui())
+                                                        .child(format!("Amend {sha}")),
+                                                )
+                                            },
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -4561,24 +4560,23 @@ impl CockpitWorkspace {
                                                 .text_color(palette.primary_text.gpui())
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let Some(
-                                                            ActiveOverlay::CommitReviewDialog {
-                                                                repo_path,
-                                                                request,
-                                                                and_push,
-                                                                ..
-                                                            },
-                                                        ) = this.take_overlay()
-                                                        {
-                                                            this.execute_commit_request_now(
-                                                                *request,
-                                                                and_push,
-                                                                Some(repo_path),
-                                                                cx,
-                                                            );
-                                                        }
-                                                    }),
-                                                )
+                                                    if let Some(
+                                                        ActiveOverlay::CommitReviewDialog {
+                                                            repo_path,
+                                                            request,
+                                                            and_push,
+                                                            ..
+                                                        },
+                                                    ) = this.take_overlay()
+                                                    {
+                                                        this.execute_commit_request_now(
+                                                            *request,
+                                                            and_push,
+                                                            Some(repo_path),
+                                                            cx,
+                                                        );
+                                                    }
+                                                }))
                                                 .child(if and_push {
                                                     "Commit & Push"
                                                 } else if is_tr {
@@ -4727,16 +4725,14 @@ impl CockpitWorkspace {
                             .text_color(palette.text.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(ActiveOverlay::PushTagDialog {
-                                        selected_remote,
-                                        ..
-                                    }) = &mut this.overlay
-                                    {
-                                        selected_remote.clone_from(&r_click);
-                                        cx.notify();
-                                    }
-                                }),
-                            )
+                                if let Some(ActiveOverlay::PushTagDialog {
+                                    selected_remote, ..
+                                }) = &mut this.overlay
+                                {
+                                    selected_remote.clone_from(&r_click);
+                                    cx.notify();
+                                }
+                            }))
                             .child(rname.clone()),
                     );
                 }
@@ -4776,7 +4772,8 @@ impl CockpitWorkspace {
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(palette.primary_text.gpui())
                                                 .cursor_pointer()
-                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
                                                         this.execute_command(
                                                             CommandId::ExecutePushTag {
                                                                 tag: tag_submit.clone(),
@@ -4785,8 +4782,8 @@ impl CockpitWorkspace {
                                                             window,
                                                             cx,
                                                         );
-                                                    }),
-                                                )
+                                                    },
+                                                ))
                                                 .child("Push"),
                                         ),
                                 ),
@@ -4857,9 +4854,7 @@ pub(crate) fn plan_classic_directory_toggle(
             if matching.is_empty() {
                 return None;
             }
-            let all_staged = matching
-                .iter()
-                .all(|e| e.has_staged() && !e.has_unstaged());
+            let all_staged = matching.iter().all(|e| e.has_staged() && !e.has_unstaged());
             let paths = matching.into_iter().map(|e| e.path.clone()).collect();
             Some(if all_staged {
                 ClassicDirectoryTogglePlan::Unstage(paths)
@@ -4935,7 +4930,12 @@ mod tests {
                 false,
             ),
             entry("src/new.rs", None, None, true),
-            entry("docs/readme.md", Some(FileStatusKind::Modified), None, false),
+            entry(
+                "docs/readme.md",
+                Some(FileStatusKind::Modified),
+                None,
+                false,
+            ),
         ];
 
         assert_eq!(
@@ -4955,7 +4955,12 @@ mod tests {
 
     #[test]
     fn build_commit_scope_respects_override_and_classic_mode() {
-        let entries = vec![entry("src/a.rs", Some(FileStatusKind::Modified), None, false)];
+        let entries = vec![entry(
+            "src/a.rs",
+            Some(FileStatusKind::Modified),
+            None,
+            false,
+        )];
         let sel = UnifiedSelection::select_all_from(&entries);
 
         let override_scope = CommitScope::SelectedHunks {
@@ -4995,7 +5000,12 @@ mod tests {
                 false,
             ),
             entry("src/untracked.rs", None, None, true),
-            entry("src/ignored_sel.rs", None, Some(FileStatusKind::Modified), false),
+            entry(
+                "src/ignored_sel.rs",
+                None,
+                Some(FileStatusKind::Modified),
+                false,
+            ),
         ];
         let mut sel = UnifiedSelection::select_all_from(&entries);
         sel.toggle_file("src/ignored_sel.rs");

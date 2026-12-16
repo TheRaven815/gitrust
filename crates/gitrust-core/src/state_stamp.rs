@@ -405,7 +405,8 @@ fn strip_config_comment(line: &str) -> &str {
 
 fn hash_bytes_bounded(bytes: &[u8]) -> u64 {
     let len = bytes.len() as u64;
-    let mut hash = crate::git_cli::fnv1a_update(crate::git_cli::FNV1A_OFFSET_BASIS, &len.to_le_bytes());
+    let mut hash =
+        crate::git_cli::fnv1a_update(crate::git_cli::FNV1A_OFFSET_BASIS, &len.to_le_bytes());
     if len <= MAX_LINEAR_HASH_BYTES {
         hash = crate::git_cli::fnv1a_update(hash, bytes);
     } else {
@@ -417,7 +418,8 @@ fn hash_bytes_bounded(bytes: &[u8]) -> u64 {
 
 fn hash_file_bounded(path: &Path, len: u64) -> std::io::Result<u64> {
     let mut file = File::open(path)?;
-    let mut hash = crate::git_cli::fnv1a_update(crate::git_cli::FNV1A_OFFSET_BASIS, &len.to_le_bytes());
+    let mut hash =
+        crate::git_cli::fnv1a_update(crate::git_cli::FNV1A_OFFSET_BASIS, &len.to_le_bytes());
 
     if len <= MAX_LINEAR_HASH_BYTES {
         let mut buf = [0u8; 8192];

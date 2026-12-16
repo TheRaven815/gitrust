@@ -16,8 +16,6 @@ use std::time::{Duration, Instant};
 #[cfg(feature = "gui")]
 use gpui::{Context, Window, px};
 
-#[cfg(any(feature = "gui", test))]
-use gitrust_core::{CiStatusSummary, DevicePollOutcome};
 #[cfg(feature = "gui")]
 use gitrust_core::{
     CiAggregateState, CoreError, DEFAULT_GITHUB_HOST, GitHubAccount, GitHubClient, Locale,
@@ -25,6 +23,8 @@ use gitrust_core::{
     github_file_line_url, github_repo_url, load_pull_request_template, open_url_in_browser,
     resolve_primary_github_remote, select_account_for_host,
 };
+#[cfg(any(feature = "gui", test))]
+use gitrust_core::{CiStatusSummary, DevicePollOutcome};
 
 #[cfg(feature = "gui")]
 use crate::components::overlays::{ActiveOverlay, CommandId, GitHubAuthTab};
@@ -162,7 +162,9 @@ impl CiStatusCache {
     pub(crate) fn fresh_snapshot(&self, now: Instant) -> HashMap<CiCacheKey, CiStatusSummary> {
         self.entries
             .iter()
-            .filter(|(_, (_, fetched_at))| now.saturating_duration_since(*fetched_at) < CI_STATUS_CACHE_TTL)
+            .filter(|(_, (_, fetched_at))| {
+                now.saturating_duration_since(*fetched_at) < CI_STATUS_CACHE_TTL
+            })
             .map(|(k, (summary, _))| (k.clone(), summary.clone()))
             .collect()
     }
@@ -327,12 +329,8 @@ impl CockpitWorkspace {
                             ci_map.insert(active_branch.clone(), cached.clone());
                         }
                         for sha in &top_shas {
-                            let sha_key = (
-                                host.clone(),
-                                owner.clone(),
-                                repo_name.clone(),
-                                sha.clone(),
-                            );
+                            let sha_key =
+                                (host.clone(), owner.clone(), repo_name.clone(), sha.clone());
                             if let Some(cached) = fresh_ci_cache.get(&sha_key)
                                 && cached.state != CiAggregateState::None
                             {
@@ -841,9 +839,7 @@ impl CockpitWorkspace {
         cx.notify();
         true
     }
-
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -900,11 +896,11 @@ mod tests {
 
     #[test]
     fn device_flow_state_machine_handles_pending_slowdown_retries_and_authorization() {
-        use std::time::Duration;
-        use gitrust_core::DevicePollOutcome;
         use super::{
             DevicePollState, DevicePollTransition, device_flow_sleep_duration, step_device_poll,
         };
+        use gitrust_core::DevicePollOutcome;
+        use std::time::Duration;
 
         let mut fsm = DevicePollState::new(2);
         assert_eq!(fsm.interval_secs, 5); // enforced minimum 5s
@@ -958,8 +954,8 @@ mod tests {
 
     #[test]
     fn device_flow_state_machine_terminates_on_expired_denied_and_third_error() {
-        use gitrust_core::DevicePollOutcome;
         use super::{DevicePollState, DevicePollTransition, step_device_poll};
+        use gitrust_core::DevicePollOutcome;
 
         let mut fsm = DevicePollState::new(5);
         assert_eq!(
@@ -985,8 +981,8 @@ mod tests {
     #[cfg(not(feature = "gui"))]
     #[test]
     fn is_matching_device_flow_open_rejects_mismatched_code_and_wrong_tab() {
-        use crate::components::overlays::{ActiveDeviceFlow, ActiveOverlay, GitHubAuthTab};
         use super::is_matching_device_flow_open;
+        use crate::components::overlays::{ActiveDeviceFlow, ActiveOverlay, GitHubAuthTab};
 
         let flow = ActiveDeviceFlow {
             host: "github.com".to_string(),
@@ -1026,11 +1022,15 @@ mod tests {
 
     #[test]
     fn ci_status_cache_and_auth_gating_respect_ttl_and_unauthenticated_budget() {
-        use std::time::{Duration, Instant};
-        use gitrust_core::{CiAggregateState, CiStatusSummary};
         use super::{CI_STATUS_CACHE_TTL, CiStatusCache, plan_ci_refs_to_fetch};
+        use gitrust_core::{CiAggregateState, CiStatusSummary};
+        use std::time::{Duration, Instant};
 
-        let shas = vec!["aaa1111".to_string(), "bbb2222".to_string(), "main".to_string()];
+        let shas = vec![
+            "aaa1111".to_string(),
+            "bbb2222".to_string(),
+            "main".to_string(),
+        ];
 
         // Unauthenticated: skip CI queries to preserve the 60 req/hr anonymous quota.
         let unauth = plan_ci_refs_to_fetch(false, "main", &shas, |_| false);

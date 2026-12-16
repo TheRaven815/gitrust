@@ -119,22 +119,21 @@ impl CockpitWorkspace {
                     .cursor_pointer()
                     .flex_shrink_0()
                     .on_click(cx.listener(move |this, _, window, cx| {
-                            let next = match this.history.scope {
-                                gitrust_core::HistoryScope::Head => {
-                                    gitrust_core::HistoryScope::AllBranches
-                                }
+                        let next = match this.history.scope {
+                            gitrust_core::HistoryScope::Head => {
                                 gitrust_core::HistoryScope::AllBranches
-                                | gitrust_core::HistoryScope::Ref(_) => {
-                                    gitrust_core::HistoryScope::Head
-                                }
-                            };
-                            this.execute_command(
-                                crate::components::overlays::CommandId::SetHistoryScope(next),
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
+                            }
+                            gitrust_core::HistoryScope::AllBranches
+                            | gitrust_core::HistoryScope::Ref(_) => {
+                                gitrust_core::HistoryScope::Head
+                            }
+                        };
+                        this.execute_command(
+                            crate::components::overlays::CommandId::SetHistoryScope(next),
+                            window,
+                            cx,
+                        );
+                    }))
                     .child(if let Some(ref r) = ref_scope_label {
                         format!("Ref: {r}")
                     } else if all_branches_scope {
@@ -168,12 +167,11 @@ impl CockpitWorkspace {
                         .text_color(palette.muted.gpui())
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
-                                this.history
-                                    .search_input
-                                    .update(cx, crate::text_field::TextField::clear);
-                                this.reload_commit_history(false, cx);
-                            }),
-                        )
+                            this.history
+                                .search_input
+                                .update(cx, crate::text_field::TextField::clear);
+                            this.reload_commit_history(false, cx);
+                        }))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -219,14 +217,17 @@ impl CockpitWorkspace {
                             .text_color(palette.muted.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, window, cx| {
-                                    this.execute_command(
-                                        crate::components::overlays::CommandId::SelectAllCommits,
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .child(if locale == Locale::Tr { "Tümü" } else { "All" }),
+                                this.execute_command(
+                                    crate::components::overlays::CommandId::SelectAllCommits,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(if locale == Locale::Tr {
+                                "Tümü"
+                            } else {
+                                "All"
+                            }),
                     )
                     .child(
                         div()
@@ -287,43 +288,64 @@ impl CockpitWorkspace {
                                 snap(raw) + rail_width / 2.0
                             };
                             let top_y = bounds.origin.y;
-                            let mid_y = snap(f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5);
+                            let mid_y = snap(
+                                f32::from(bounds.origin.y) + f32::from(bounds.size.height) * 0.5,
+                            );
                             let bot_y = bounds.origin.y + bounds.size.height;
                             let rail = |window: &mut Window, x, top, bottom, color| {
-                                window.paint_quad(fill(Bounds::new(point(x - rail_width / 2.0, top), size(rail_width, bottom - top)), color));
+                                window.paint_quad(fill(
+                                    Bounds::new(
+                                        point(x - rail_width / 2.0, top),
+                                        size(rail_width, bottom - top),
+                                    ),
+                                    color,
+                                ));
                             };
 
                             if let Some(ref g) = graph_opt {
                                 // 1. Pass-through rails
                                 for &(lane_idx, color_idx) in &g.pass_through_lanes {
-                                    rail(window, x_for(lane_idx), top_y, bot_y, lane_palette[color_idx % lane_palette.len()].gpui());
+                                    rail(
+                                        window,
+                                        x_for(lane_idx),
+                                        top_y,
+                                        bot_y,
+                                        lane_palette[color_idx % lane_palette.len()].gpui(),
+                                    );
                                 }
 
                                 // 2. Outgoing edges (straight or smooth cubic-bezier curves)
                                 for edge in &g.outgoing_edges {
                                     let x0 = x_for(edge.from_lane);
                                     let x1 = x_for(edge.to_lane);
-                                    let color = lane_palette[edge.color_idx % lane_palette.len()].gpui();
+                                    let color =
+                                        lane_palette[edge.color_idx % lane_palette.len()].gpui();
                                     if edge.from_lane == edge.to_lane {
                                         rail(window, x0, mid_y, bot_y, color);
                                         continue;
                                     }
                                     let mut pb = PathBuilder::stroke(rail_width);
                                     pb.move_to(point(x0, mid_y));
-                                        let ctrl_y =
-                                            px(f32::midpoint(f32::from(mid_y), f32::from(bot_y)));
-                                        pb.cubic_bezier_to(
-                                            point(x1, bot_y),
-                                            point(x0, ctrl_y),
-                                            point(x1, ctrl_y),
-                                        );
+                                    let ctrl_y =
+                                        px(f32::midpoint(f32::from(mid_y), f32::from(bot_y)));
+                                    pb.cubic_bezier_to(
+                                        point(x1, bot_y),
+                                        point(x0, ctrl_y),
+                                        point(x1, ctrl_y),
+                                    );
                                     if let Ok(path) = pb.build() {
                                         window.paint_path(path, color);
                                     }
                                 }
 
                                 if g.has_incoming {
-                                    rail(window, x_for(g.lane), top_y, mid_y, lane_palette[g.color_idx % lane_palette.len()].gpui());
+                                    rail(
+                                        window,
+                                        x_for(g.lane),
+                                        top_y,
+                                        mid_y,
+                                        lane_palette[g.color_idx % lane_palette.len()].gpui(),
+                                    );
                                 }
 
                                 // 3. Commit node circle (+ double-ring halo for HEAD)
@@ -434,8 +456,16 @@ impl CockpitWorkspace {
                                 MouseButton::Left,
                                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                                     if ev.modifiers.shift {
-                                        let anchor = this.history.log_list_state.selected_index.unwrap_or(idx);
-                                        let (lo, hi) = if anchor <= idx { (anchor, idx) } else { (idx, anchor) };
+                                        let anchor = this
+                                            .history
+                                            .log_list_state
+                                            .selected_index
+                                            .unwrap_or(idx);
+                                        let (lo, hi) = if anchor <= idx {
+                                            (anchor, idx)
+                                        } else {
+                                            (idx, anchor)
+                                        };
                                         this.history.selected_commit_indices.clear();
                                         for i in lo..=hi {
                                             this.history.selected_commit_indices.insert(i);
@@ -443,14 +473,19 @@ impl CockpitWorkspace {
                                         this.history.log_list_state.selected_index = Some(idx);
                                         this.refresh_multi_commit_summary(cx);
                                     } else if ev.modifiers.control || ev.modifiers.platform {
-                                        if let Some(prev) = this.history.log_list_state.selected_index
+                                        if let Some(prev) =
+                                            this.history.log_list_state.selected_index
                                             && this.history.selected_commit_indices.is_empty()
                                         {
                                             this.history.selected_commit_indices.insert(prev);
                                         }
                                         if this.history.selected_commit_indices.remove(&idx) {
-                                            this.history.log_list_state.selected_index =
-                                                this.history.selected_commit_indices.iter().next_back().copied();
+                                            this.history.log_list_state.selected_index = this
+                                                .history
+                                                .selected_commit_indices
+                                                .iter()
+                                                .next_back()
+                                                .copied();
                                         } else {
                                             this.history.selected_commit_indices.insert(idx);
                                             this.history.log_list_state.selected_index = Some(idx);
@@ -470,12 +505,19 @@ impl CockpitWorkspace {
                                     let y: f32 = ev.position.y.into();
                                     let loc = gitrust_core::active_locale();
                                     let is_tr = loc == gitrust_core::Locale::Tr;
-                                    let rv_shas: Vec<String> = if this.history.selected_commit_indices.len() >= 2
+                                    let rv_shas: Vec<String> = if this
+                                        .history
+                                        .selected_commit_indices
+                                        .len()
+                                        >= 2
                                         && this.history.selected_commit_indices.contains(&idx)
                                     {
-                                        this.history.selected_commit_indices
+                                        this.history
+                                            .selected_commit_indices
                                             .iter()
-                                            .filter_map(|&i| this.history.commits.get(i).map(|c| c.sha.clone()))
+                                            .filter_map(|&i| {
+                                                this.history.commits.get(i).map(|c| c.sha.clone())
+                                            })
                                             .collect()
                                     } else {
                                         vec![sha_for_ctx.clone()]
@@ -485,7 +527,9 @@ impl CockpitWorkspace {
                                     cp_shas.reverse();
                                     let mut ctx_items = vec![
                                         ContextMenuItem::action(
-                                            CommandId::OpenCreateBranchAtCommit(sha_for_ctx.clone()),
+                                            CommandId::OpenCreateBranchAtCommit(
+                                                sha_for_ctx.clone(),
+                                            ),
                                             if is_tr {
                                                 "Buradan Yeni Branch Oluştur..."
                                             } else {
@@ -508,7 +552,10 @@ impl CockpitWorkspace {
                                         ContextMenuItem::action(
                                             CommandId::OpenCherryPickDialog(cp_shas),
                                             if is_tr {
-                                                format!("Cherry-Pick Uygula ({} commit)...", rv_shas.len())
+                                                format!(
+                                                    "Cherry-Pick Uygula ({} commit)...",
+                                                    rv_shas.len()
+                                                )
                                             } else {
                                                 format!("Cherry-Pick ({} commit)...", rv_shas.len())
                                             },
@@ -544,7 +591,9 @@ impl CockpitWorkspace {
                                     ctx_items.extend([
                                         ContextMenuItem::Separator,
                                         ContextMenuItem::action(
-                                            CommandId::OpenInteractiveRebaseDialog(sha_for_ctx.clone()),
+                                            CommandId::OpenInteractiveRebaseDialog(
+                                                sha_for_ctx.clone(),
+                                            ),
                                             if is_tr {
                                                 "Bu Commit'ten İnteraktif Rebase..."
                                             } else {
@@ -654,9 +703,8 @@ impl CockpitWorkspace {
                 .text_color(palette.primary.gpui())
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| {
-                        this.reload_commit_history(true, cx);
-                    }),
-                )
+                    this.reload_commit_history(true, cx);
+                }))
                 .child(if locale == Locale::Tr {
                     "Daha fazla commit yükle (+200)"
                 } else {

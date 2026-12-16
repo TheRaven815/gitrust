@@ -131,4 +131,3 @@ impl PartialOrd for SemVer {
         Some(self.cmp(other))
     }
 }
-

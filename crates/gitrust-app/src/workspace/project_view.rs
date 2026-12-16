@@ -981,11 +981,7 @@ impl CockpitWorkspace {
         cx.notify();
     }
 
-    pub(crate) fn sync_inline_editor_blame(
-        &mut self,
-        warn_on_error: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn sync_inline_editor_blame(&mut self, warn_on_error: bool, cx: &mut Context<Self>) {
         if !self.editor.inline_blame || !self.editor.edit_mode {
             self.editor
                 .buffer_input
@@ -1091,10 +1087,9 @@ impl CockpitWorkspace {
         if self.editor.markdown_mode == MarkdownMode::Preview {
             self.editor.markdown_mode = MarkdownMode::Split;
         }
-        let replaced = self
-            .editor
-            .buffer_input
-            .update(cx, |field, cx| field.code_replace_current(&matches, &replacement, cx));
+        let replaced = self.editor.buffer_input.update(cx, |field, cx| {
+            field.code_replace_current(&matches, &replacement, cx)
+        });
         if replaced {
             self.refresh_editor_matches(cx);
             self.find_editor_match(false, cx);
@@ -1195,9 +1190,13 @@ impl CockpitWorkspace {
                 safety_note: Some({
                     let undo_sc = crate::keymap::format_keystroke_for_platform("secondary-z");
                     if tr {
-                        format!("Editör tamponuna uygulanır. Dosyayı kapatana kadar {undo_sc} ile geri alınabilir.")
+                        format!(
+                            "Editör tamponuna uygulanır. Dosyayı kapatana kadar {undo_sc} ile geri alınabilir."
+                        )
                     } else {
-                        format!("Applies to the editor buffer. Undo ({undo_sc}) is available until you close the file.")
+                        format!(
+                            "Applies to the editor buffer. Undo ({undo_sc}) is available until you close the file."
+                        )
                     }
                 }),
                 confirm_label: if tr {

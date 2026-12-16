@@ -48,7 +48,11 @@ impl CockpitWorkspace {
         let cancel_btn = |cx: &mut Context<Self>| {
             crate::components::modal::modal_button(
                 "github-modal-cancel",
-                if locale == Locale::Tr { "Kapat" } else { "Close" },
+                if locale == Locale::Tr {
+                    "Kapat"
+                } else {
+                    "Close"
+                },
                 crate::components::modal::ModalButtonStyle::Secondary,
                 cx.listener(|this, _, _, cx| {
                     this.close_overlay(cx);
@@ -143,26 +147,24 @@ impl CockpitWorkspace {
                                         .gap(px(6.0))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                                let _ = this.prefs_store.update(|p| {
-                                                    if let Some(target_host) = p
-                                                        .github_accounts
-                                                        .iter()
-                                                        .find(|a| a.id == def_id)
-                                                        .map(|a| a.host.clone())
-                                                    {
-                                                        for a in &mut p.github_accounts {
-                                                            if a.host
-                                                                .eq_ignore_ascii_case(&target_host)
-                                                            {
-                                                                a.is_default = a.id == def_id;
-                                                            }
+                                            let _ = this.prefs_store.update(|p| {
+                                                if let Some(target_host) = p
+                                                    .github_accounts
+                                                    .iter()
+                                                    .find(|a| a.id == def_id)
+                                                    .map(|a| a.host.clone())
+                                                {
+                                                    for a in &mut p.github_accounts {
+                                                        if a.host.eq_ignore_ascii_case(&target_host)
+                                                        {
+                                                            a.is_default = a.id == def_id;
                                                         }
                                                     }
-                                                });
-                                                this.refresh_github_context(cx);
-                                                cx.notify();
-                                            }),
-                                        )
+                                                }
+                                            });
+                                            this.refresh_github_context(cx);
+                                            cx.notify();
+                                        }))
                                         .child(render_ui_icon(
                                             if acc.is_default {
                                                 UiIcon::StarFilled
@@ -211,10 +213,9 @@ impl CockpitWorkspace {
                                         .text_color(palette.danger.gpui())
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.sign_out_github_account(&signout_id, cx);
-                                                cx.notify();
-                                            }),
-                                        )
+                                            this.sign_out_github_account(&signout_id, cx);
+                                            cx.notify();
+                                        }))
                                         .child(if locale == Locale::Tr {
                                             "Çıkış"
                                         } else {
@@ -268,48 +269,45 @@ impl CockpitWorkspace {
                         })
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
-                                this.github_device_flow_gen =
-                                    this.github_device_flow_gen.wrapping_add(1);
-                                match target {
-                                    GitHubAuthTab::QuickSignIn => {
-                                        token_btn.update(cx, |f, cx| {
-                                            f.set_masked(false, cx);
-                                            f.clear(cx);
-                                        });
-                                    }
-                                    GitHubAuthTab::PersonalAccessToken => {
-                                        token_btn.update(cx, |f, cx| {
-                                            f.set_masked(true, cx);
-                                            f.set_placeholder("ghp_... / github_pat_...", cx);
-                                            f.clear(cx);
-                                            f.focus(window, cx);
-                                        });
-                                    }
-                                    GitHubAuthTab::DeviceFlow => {
-                                        let saved_cid = this
-                                            .prefs_store
-                                            .snapshot()
-                                            .github_oauth_client_id;
-                                        let cid = resolve_oauth_client_id(
-                                            saved_cid
-                                                .as_deref()
-                                                .filter(|s| !looks_like_github_token(s)),
-                                        );
-                                        token_btn.update(cx, |f, cx| {
-                                            f.set_masked(false, cx);
-                                            f.set_placeholder(
-                                                "Ov23li... (GitHub OAuth App Client ID)",
-                                                cx,
-                                            );
-                                            f.set_text(cid, cx);
-                                            f.focus(window, cx);
-                                        });
-                                    }
+                            this.github_device_flow_gen =
+                                this.github_device_flow_gen.wrapping_add(1);
+                            match target {
+                                GitHubAuthTab::QuickSignIn => {
+                                    token_btn.update(cx, |f, cx| {
+                                        f.set_masked(false, cx);
+                                        f.clear(cx);
+                                    });
                                 }
-                                this.update_github_auth_dialog(target, None, false, None);
-                                cx.notify();
-                            }),
-                        )
+                                GitHubAuthTab::PersonalAccessToken => {
+                                    token_btn.update(cx, |f, cx| {
+                                        f.set_masked(true, cx);
+                                        f.set_placeholder("ghp_... / github_pat_...", cx);
+                                        f.clear(cx);
+                                        f.focus(window, cx);
+                                    });
+                                }
+                                GitHubAuthTab::DeviceFlow => {
+                                    let saved_cid =
+                                        this.prefs_store.snapshot().github_oauth_client_id;
+                                    let cid = resolve_oauth_client_id(
+                                        saved_cid
+                                            .as_deref()
+                                            .filter(|s| !looks_like_github_token(s)),
+                                    );
+                                    token_btn.update(cx, |f, cx| {
+                                        f.set_masked(false, cx);
+                                        f.set_placeholder(
+                                            "Ov23li... (GitHub OAuth App Client ID)",
+                                            cx,
+                                        );
+                                        f.set_text(cid, cx);
+                                        f.focus(window, cx);
+                                    });
+                                }
+                            }
+                            this.update_github_auth_dialog(target, None, false, None);
+                            cx.notify();
+                        }))
                         .child(div().truncate().child(title))
                 };
 
@@ -941,11 +939,10 @@ impl CockpitWorkspace {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.primary_text.gpui())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !busy {
-                                        this.submit_active_github_auth_dialog(cx);
-                                    }
-                                }),
-                            )
+                                if !busy {
+                                    this.submit_active_github_auth_dialog(cx);
+                                }
+                            }))
                             .child(if busy {
                                 if locale == Locale::Tr {
                                     "Doğrulanıyor..."
@@ -1144,13 +1141,12 @@ impl CockpitWorkspace {
                                         .text_color(palette.primary_text.gpui())
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.clone_selected_github_repo(
-                                                    &repo_clone,
-                                                    use_ssh,
-                                                    cx,
-                                                );
-                                            }),
-                                        )
+                                            this.clone_selected_github_repo(
+                                                &repo_clone,
+                                                use_ssh,
+                                                cx,
+                                            );
+                                        }))
                                         .child(if locale == Locale::Tr {
                                             "Klonla"
                                         } else {
@@ -1201,18 +1197,17 @@ impl CockpitWorkspace {
                                                     .text_color(palette.text.gpui())
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                            if let Some(
-                                                                ActiveOverlay::CloneFromGitHubDialog {
-                                                                    category: ref mut c,
-                                                                    ..
-                                                                },
-                                                            ) = this.overlay
-                                                            {
-                                                                *c = cat;
-                                                            }
-                                                            cx.notify();
-                                                        }),
-                                                    )
+                                                        if let Some(
+                                                            ActiveOverlay::CloneFromGitHubDialog {
+                                                                category: ref mut c,
+                                                                ..
+                                                            },
+                                                        ) = this.overlay
+                                                        {
+                                                            *c = cat;
+                                                        }
+                                                        cx.notify();
+                                                    }))
                                                     .child(lbl)
                                             }),
                                         ))
@@ -1230,18 +1225,17 @@ impl CockpitWorkspace {
                                                 .text_color(palette.primary.gpui())
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let Some(
-                                                            ActiveOverlay::CloneFromGitHubDialog {
-                                                                use_ssh: ref mut s,
-                                                                ..
-                                                            },
-                                                        ) = this.overlay
-                                                        {
-                                                            *s = !*s;
-                                                        }
-                                                        cx.notify();
-                                                    }),
-                                                )
+                                                    if let Some(
+                                                        ActiveOverlay::CloneFromGitHubDialog {
+                                                            use_ssh: ref mut s,
+                                                            ..
+                                                        },
+                                                    ) = this.overlay
+                                                    {
+                                                        *s = !*s;
+                                                    }
+                                                    cx.notify();
+                                                }))
                                                 .child(if use_ssh { "SSH" } else { "HTTPS" }),
                                         ),
                                 )
@@ -1268,14 +1262,13 @@ impl CockpitWorkspace {
                                                 .text_color(palette.text.gpui())
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |_this, _, _, cx| {
-                                                        Self::pick_native_directory_into(
-                                                            "Select Clone Parent Folder",
-                                                            dest_browse.clone(),
-                                                            None,
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )
+                                                    Self::pick_native_directory_into(
+                                                        "Select Clone Parent Folder",
+                                                        dest_browse.clone(),
+                                                        None,
+                                                        cx,
+                                                    );
+                                                }))
                                                 .child(if locale == Locale::Tr {
                                                     "Gözat…"
                                                 } else {
@@ -1304,40 +1297,40 @@ impl CockpitWorkspace {
                 let description_input = description_input.clone();
                 let remote_input = remote_input.clone();
                 Some(
-                backdrop(cx)
-                    .child(
-                        card(460.0)
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(palette.text.gpui())
-                                    .child(if locale == Locale::Tr {
-                                        "Yerel Depoyu GitHub'a Yayınla"
-                                    } else {
-                                        "Publish Local Repository to GitHub"
-                                    }),
-                            )
-                            .child(name_input)
-                            .child(description_input)
-                            .child(remote_input)
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .id("pub-vis-toggle")
-                                            .px(px(9.0))
-                                            .py(px(4.0))
-                                            .rounded(px(5.0))
-                                            .bg(palette.select_soft.gpui())
-                                            .border_1()
-                                            .border_color(palette.active_border.gpui())
-                                            .text_xs()
-                                            .text_color(palette.text.gpui())
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                    backdrop(cx)
+                        .child(
+                            card(460.0)
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(palette.text.gpui())
+                                        .child(if locale == Locale::Tr {
+                                            "Yerel Depoyu GitHub'a Yayınla"
+                                        } else {
+                                            "Publish Local Repository to GitHub"
+                                        }),
+                                )
+                                .child(name_input)
+                                .child(description_input)
+                                .child(remote_input)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .id("pub-vis-toggle")
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.select_soft.gpui())
+                                                .border_1()
+                                                .border_color(palette.active_border.gpui())
+                                                .text_xs()
+                                                .text_color(palette.text.gpui())
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Some(
                                                         ActiveOverlay::PublishGitHubDialog {
                                                             private: ref mut p,
@@ -1348,28 +1341,27 @@ impl CockpitWorkspace {
                                                         *p = !*p;
                                                     }
                                                     cx.notify();
+                                                }))
+                                                .child(if private {
+                                                    "🔒 Private"
+                                                } else {
+                                                    "🌐 Public"
                                                 }),
-                                            )
-                                            .child(if private {
-                                                "🔒 Private"
-                                            } else {
-                                                "🌐 Public"
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("pub-proto-toggle")
-                                            .px(px(9.0))
-                                            .py(px(4.0))
-                                            .rounded(px(5.0))
-                                            .bg(palette.card.gpui())
-                                            .border_1()
-                                            .border_color(palette.border.gpui())
-                                            .font_family(crate::theme::active_code_font())
-                                            .text_xs()
-                                            .text_color(palette.text.gpui())
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                        )
+                                        .child(
+                                            div()
+                                                .id("pub-proto-toggle")
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.card.gpui())
+                                                .border_1()
+                                                .border_color(palette.border.gpui())
+                                                .font_family(crate::theme::active_code_font())
+                                                .text_xs()
+                                                .text_color(palette.text.gpui())
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
                                                     if let Some(
                                                         ActiveOverlay::PublishGitHubDialog {
                                                             use_ssh: ref mut s,
@@ -1380,56 +1372,54 @@ impl CockpitWorkspace {
                                                         *s = !*s;
                                                     }
                                                     cx.notify();
-                                                }),
-                                            )
-                                            .child(if use_ssh { "SSH" } else { "HTTPS" }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .gap(px(8.0))
-                                    .child(cancel_btn(cx))
-                                    .child(
-                                        div()
-                                            .id("pub-submit-btn")
-                                            .h(px(28.0))
-                                            .px(px(14.0))
-                                            .rounded(px(5.0))
-                                            .bg(palette.primary.gpui())
-                                            .border_1()
-                                            .border_color(palette.primary.gpui())
-                                            .when(busy, |el| el.opacity(0.65))
-                                            .when(!busy, |el| {
-                                                el.hover(|s| s.opacity(0.92)).cursor_pointer()
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(palette.primary_text.gpui())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                }))
+                                                .child(if use_ssh { "SSH" } else { "HTTPS" }),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(8.0))
+                                        .child(cancel_btn(cx))
+                                        .child(
+                                            div()
+                                                .id("pub-submit-btn")
+                                                .h(px(28.0))
+                                                .px(px(14.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.primary.gpui())
+                                                .border_1()
+                                                .border_color(palette.primary.gpui())
+                                                .when(busy, |el| el.opacity(0.65))
+                                                .when(!busy, |el| {
+                                                    el.hover(|s| s.opacity(0.92)).cursor_pointer()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(palette.primary_text.gpui())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
                                                     if !busy {
                                                         this.submit_publish_to_github(
                                                             private, use_ssh, cx,
                                                         );
                                                     }
+                                                }))
+                                                .child(if busy {
+                                                    "..."
+                                                } else if locale == Locale::Tr {
+                                                    "Yayınla ve Push Et"
+                                                } else {
+                                                    "Publish & Push"
                                                 }),
-                                            )
-                                            .child(if busy {
-                                                "..."
-                                            } else if locale == Locale::Tr {
-                                                "Yayınla ve Push Et"
-                                            } else {
-                                                "Publish & Push"
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .into_any_element(),
+                                        ),
+                                ),
+                        )
+                        .into_any_element(),
                 )
             }
             ActiveOverlay::CreatePrDialog {
@@ -1447,50 +1437,53 @@ impl CockpitWorkspace {
                 let head_input = head_input.clone();
                 let body_input = body_input.clone();
                 Some(
-                backdrop(cx)
-                    .child(
-                        card(540.0)
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(palette.text.gpui())
-                                    .child(if locale == Locale::Tr {
-                                        "Pull Request Oluştur"
-                                    } else {
-                                        "Create Pull Request"
-                                    }),
-                            )
-                            .child(title_input)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(div().flex_1().child(head_input))
-                                    .child(
-                                        div().text_xs().text_color(palette.muted.gpui()).child("→"),
-                                    )
-                                    .child(div().flex_1().child(base_input)),
-                            )
-                            .child(body_input)
-                            .child(
-                                div()
-                                    .id("create-pr-draft-toggle")
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(5.0))
-                                    .bg(if draft {
-                                        palette.select_soft.gpui()
-                                    } else {
-                                        palette.card.gpui()
-                                    })
-                                    .border_1()
-                                    .border_color(palette.border.gpui())
-                                    .text_xs()
-                                    .text_color(palette.text.gpui())
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                    backdrop(cx)
+                        .child(
+                            card(540.0)
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::BOLD)
+                                        .text_color(palette.text.gpui())
+                                        .child(if locale == Locale::Tr {
+                                            "Pull Request Oluştur"
+                                        } else {
+                                            "Create Pull Request"
+                                        }),
+                                )
+                                .child(title_input)
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(div().flex_1().child(head_input))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.muted.gpui())
+                                                .child("→"),
+                                        )
+                                        .child(div().flex_1().child(base_input)),
+                                )
+                                .child(body_input)
+                                .child(
+                                    div()
+                                        .id("create-pr-draft-toggle")
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(5.0))
+                                        .bg(if draft {
+                                            palette.select_soft.gpui()
+                                        } else {
+                                            palette.card.gpui()
+                                        })
+                                        .border_1()
+                                        .border_color(palette.border.gpui())
+                                        .text_xs()
+                                        .text_color(palette.text.gpui())
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
                                             if let Some(ActiveOverlay::CreatePrDialog {
                                                 draft: ref mut d,
                                                 ..
@@ -1499,90 +1492,87 @@ impl CockpitWorkspace {
                                                 *d = !*d;
                                             }
                                             cx.notify();
-                                        }),
-                                    )
-                                    .child(format!(
-                                        "{} {}",
-                                        if draft { "☑" } else { "☐" },
-                                        if locale == Locale::Tr {
-                                            "Taslak Pull Request (Draft PR)"
-                                        } else {
-                                            "Create as Draft Pull Request"
-                                        }
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .gap(px(8.0))
-                                    .child(cancel_btn(cx))
-                                    .child(
-                                        div()
-                                            .id("create-pr-browser-btn")
-                                            .h(px(28.0))
-                                            .px(px(12.0))
-                                            .rounded(px(5.0))
-                                            .bg(palette.card.gpui())
-                                            .border_1()
-                                            .border_color(palette.border.gpui())
-                                            .hover(|s| {
-                                                s.bg(palette.hover.gpui())
-                                                    .border_color(palette.border_strong.gpui())
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_xs()
-                                            .text_color(palette.text.gpui())
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.submit_create_pr(draft, true, cx);
-                                                }),
-                                            )
-                                            .child(if locale == Locale::Tr {
-                                                "Tarayıcıda Aç ↗"
+                                        }))
+                                        .child(format!(
+                                            "{} {}",
+                                            if draft { "☑" } else { "☐" },
+                                            if locale == Locale::Tr {
+                                                "Taslak Pull Request (Draft PR)"
                                             } else {
-                                                "Open in Browser ↗"
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("create-pr-api-btn")
-                                            .h(px(28.0))
-                                            .px(px(14.0))
-                                            .rounded(px(5.0))
-                                            .bg(palette.primary.gpui())
-                                            .border_1()
-                                            .border_color(palette.primary.gpui())
-                                            .when(busy, |el| el.opacity(0.65))
-                                            .when(!busy, |el| {
-                                                el.hover(|s| s.opacity(0.92)).cursor_pointer()
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(palette.primary_text.gpui())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                "Create as Draft Pull Request"
+                                            }
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(8.0))
+                                        .child(cancel_btn(cx))
+                                        .child(
+                                            div()
+                                                .id("create-pr-browser-btn")
+                                                .h(px(28.0))
+                                                .px(px(12.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.card.gpui())
+                                                .border_1()
+                                                .border_color(palette.border.gpui())
+                                                .hover(|s| {
+                                                    s.bg(palette.hover.gpui())
+                                                        .border_color(palette.border_strong.gpui())
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .text_color(palette.text.gpui())
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.submit_create_pr(draft, true, cx);
+                                                }))
+                                                .child(if locale == Locale::Tr {
+                                                    "Tarayıcıda Aç ↗"
+                                                } else {
+                                                    "Open in Browser ↗"
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("create-pr-api-btn")
+                                                .h(px(28.0))
+                                                .px(px(14.0))
+                                                .rounded(px(5.0))
+                                                .bg(palette.primary.gpui())
+                                                .border_1()
+                                                .border_color(palette.primary.gpui())
+                                                .when(busy, |el| el.opacity(0.65))
+                                                .when(!busy, |el| {
+                                                    el.hover(|s| s.opacity(0.92)).cursor_pointer()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_xs()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(palette.primary_text.gpui())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
                                                     if !busy {
                                                         this.submit_create_pr(draft, false, cx);
                                                     }
+                                                }))
+                                                .child(if busy {
+                                                    "..."
+                                                } else if locale == Locale::Tr {
+                                                    "PR Oluştur"
+                                                } else {
+                                                    "Create PR"
                                                 }),
-                                            )
-                                            .child(if busy {
-                                                "..."
-                                            } else if locale == Locale::Tr {
-                                                "PR Oluştur"
-                                            } else {
-                                                "Create PR"
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .into_any_element(),
+                                        ),
+                                ),
+                        )
+                        .into_any_element(),
                 )
             }
             ActiveOverlay::CiChecksDialog { summary } => {
@@ -1624,13 +1614,12 @@ impl CockpitWorkspace {
                             .gap(px(8.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.execute_command(
-                                        CommandId::OpenUrlExternal(url.clone()),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            )
+                                this.execute_command(
+                                    CommandId::OpenUrlExternal(url.clone()),
+                                    window,
+                                    cx,
+                                );
+                            }))
                             .child(
                                 div()
                                     .flex()

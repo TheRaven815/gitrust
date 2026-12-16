@@ -259,8 +259,7 @@ impl CockpitWorkspace {
                 (index, eligible)
             })
             .collect();
-        let filtering =
-            !query.is_empty() || self.sidebar.repo_filter_mode != RepoFilterMode::All;
+        let filtering = !query.is_empty() || self.sidebar.repo_filter_mode != RepoFilterMode::All;
         let mut subtree_memo: HashMap<usize, SubtreeStats> = HashMap::new();
         let mut visiting: HashSet<usize> = HashSet::new();
         for index in 0..self.repos.len() {
@@ -311,9 +310,7 @@ impl CockpitWorkspace {
                 }
                 let repo = &self.repos[index];
                 let id = repo.worktree_id;
-                let all_children = children_by_index
-                    .get(&index)
-                    .map_or(&[][..], Vec::as_slice);
+                let all_children = children_by_index.get(&index).map_or(&[][..], Vec::as_slice);
                 let stats = subtree_memo.get(&index).copied().unwrap_or_default();
                 let visible = !filtering || stats.any_match;
                 if !visible {
@@ -1043,14 +1040,8 @@ mod tests {
         let mut memo = HashMap::new();
         let mut visiting = HashSet::new();
         let matches = |idx: usize| repos[idx].name.contains("grandchild");
-        let root_stats = compute_repo_subtree_stats(
-            0,
-            &repos,
-            &children,
-            &matches,
-            &mut memo,
-            &mut visiting,
-        );
+        let root_stats =
+            compute_repo_subtree_stats(0, &repos, &children, &matches, &mut memo, &mut visiting);
         assert!(root_stats.any_match);
         assert_eq!(root_stats.total_dirty, 5);
         assert_eq!(root_stats.total_ahead, 4);

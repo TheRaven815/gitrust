@@ -536,9 +536,7 @@ where
             if let Some(existing) = active_lanes
                 .iter()
                 .enumerate()
-                .find(|(idx, slot)| {
-                    *idx != lane && slot.is_some_and(|(s, _)| s == first_parent)
-                })
+                .find(|(idx, slot)| *idx != lane && slot.is_some_and(|(s, _)| s == first_parent))
                 .map(|(idx, _)| idx)
             {
                 active_lanes[lane] = None;
@@ -1413,10 +1411,8 @@ mod tests {
             assert_eq!(q.keyword, None);
         }
 
-        let dir = std::env::temp_dir().join(format!(
-            "gitrust_hist_sha_fallback_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("gitrust_hist_sha_fallback_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
 
@@ -1476,9 +1472,8 @@ mod tests {
         );
 
         // Real 7-char commit SHA prefix resolves directly.
-        let sha_page =
-            load_commit_history(&dir, &HistoryQuery::parse_search_bar(&head_sha[..7]))
-                .expect("real sha");
+        let sha_page = load_commit_history(&dir, &HistoryQuery::parse_search_bar(&head_sha[..7]))
+            .expect("real sha");
         assert!(!sha_page.commits.is_empty());
         assert_eq!(sha_page.commits[0].sha, head_sha);
 

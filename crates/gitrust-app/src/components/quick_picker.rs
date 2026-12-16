@@ -75,7 +75,8 @@ impl QuickPickerView {
     }
 
     pub(crate) fn set_placeholder(&mut self, placeholder: &str, cx: &mut Context<Self>) {
-        self.input.update(cx, |f, cx| f.set_placeholder(placeholder, cx));
+        self.input
+            .update(cx, |f, cx| f.set_placeholder(placeholder, cx));
     }
 
     pub(crate) fn open(
@@ -119,7 +120,12 @@ impl QuickPickerView {
         }
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let len = self.filtered.len();
         match event.keystroke.key.as_str() {
             "up" if len > 0 => {

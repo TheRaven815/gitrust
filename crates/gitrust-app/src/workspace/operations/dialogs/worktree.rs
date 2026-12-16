@@ -5,8 +5,8 @@ use std::path::Path;
 
 #[cfg(feature = "gui")]
 use gpui::{
-    AnyElement, Context, InteractiveElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    AnyElement, Context, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
+    div, prelude::FluentBuilder, px,
 };
 
 #[cfg(feature = "gui")]
@@ -268,16 +268,13 @@ impl CockpitWorkspace {
                 };
                 let card = Self::dialog_card(380.0)
                     .child(Self::dialog_title(title))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.muted.gpui())
-                            .child(if path.is_empty() {
-                                "/".to_string()
-                            } else {
-                                path.clone()
-                            }),
-                    )
+                    .child(div().text_xs().text_color(palette.muted.gpui()).child(
+                        if path.is_empty() {
+                            "/".to_string()
+                        } else {
+                            path.clone()
+                        },
+                    ))
                     .child(name_input)
                     .child(
                         div()
@@ -381,17 +378,16 @@ impl CockpitWorkspace {
                             .gap(px(6.0))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(ActiveOverlay::NestedReposConfirmDialog {
-                                        selected,
-                                        ..
-                                    }) = &mut this.overlay
-                                        && let Some(slot) = selected.get_mut(idx)
-                                    {
-                                        *slot = !*slot;
-                                        cx.notify();
-                                    }
-                                }),
-                            )
+                                if let Some(ActiveOverlay::NestedReposConfirmDialog {
+                                    selected,
+                                    ..
+                                }) = &mut this.overlay
+                                    && let Some(slot) = selected.get_mut(idx)
+                                {
+                                    *slot = !*slot;
+                                    cx.notify();
+                                }
+                            }))
                             .child(
                                 div()
                                     .flex()
@@ -695,16 +691,15 @@ impl CockpitWorkspace {
                             .text_color(palette.text.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(ActiveOverlay::CreateWorktreeDialog {
-                                        create_new_branch,
-                                        ..
-                                    }) = &mut this.overlay
-                                    {
-                                        *create_new_branch = !*create_new_branch;
-                                        cx.notify();
-                                    }
-                                }),
-                            )
+                                if let Some(ActiveOverlay::CreateWorktreeDialog {
+                                    create_new_branch,
+                                    ..
+                                }) = &mut this.overlay
+                                {
+                                    *create_new_branch = !*create_new_branch;
+                                    cx.notify();
+                                }
+                            }))
                             .child(if create_new_branch { "[✓]" } else { "[ ]" })
                             .child(if is_tr {
                                 "Yeni branch oluştur (-b)"
@@ -824,16 +819,15 @@ impl CockpitWorkspace {
                             .text_color(palette.remote.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(ActiveOverlay::WorktreeSyncDialog {
-                                        use_remote_main,
-                                        ..
-                                    }) = &mut this.overlay
-                                    {
-                                        *use_remote_main = !*use_remote_main;
-                                        cx.notify();
-                                    }
-                                }),
-                            )
+                                if let Some(ActiveOverlay::WorktreeSyncDialog {
+                                    use_remote_main,
+                                    ..
+                                }) = &mut this.overlay
+                                {
+                                    *use_remote_main = !*use_remote_main;
+                                    cx.notify();
+                                }
+                            }))
                             .child(if use_remote_main { "[✓]" } else { "[ ]" })
                             .child(format!(
                                 "Base on {rem} (+{} ahead of local {})",
@@ -915,16 +909,15 @@ impl CockpitWorkspace {
                             })
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(ActiveOverlay::WorktreeSyncDialog {
-                                        selected_strategy,
-                                        ..
-                                    }) = &mut this.overlay
-                                    {
-                                        *selected_strategy = strat;
-                                        cx.notify();
-                                    }
-                                }),
-                            )
+                                if let Some(ActiveOverlay::WorktreeSyncDialog {
+                                    selected_strategy,
+                                    ..
+                                }) = &mut this.overlay
+                                {
+                                    *selected_strategy = strat;
+                                    cx.notify();
+                                }
+                            }))
                             .child(
                                 div()
                                     .flex()

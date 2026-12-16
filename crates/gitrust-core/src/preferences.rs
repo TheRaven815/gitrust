@@ -768,7 +768,10 @@ mod tests {
         assert_eq!(prefs.font_size, defaults.font_size);
         assert_eq!(prefs.line_height, defaults.line_height);
         assert_eq!(prefs.sidebar_width, defaults.sidebar_width);
-        assert_eq!(prefs.branches_drawer_height, defaults.branches_drawer_height);
+        assert_eq!(
+            prefs.branches_drawer_height,
+            defaults.branches_drawer_height
+        );
         assert_eq!(prefs.inspector_width, defaults.inspector_width);
         assert_eq!(prefs.inspector_height, defaults.inspector_height);
         assert_eq!(prefs.commit_box_height, defaults.commit_box_height);
@@ -788,7 +791,10 @@ mod tests {
             let store =
                 PreferencesStore::open_with_coalesce(&prefs_path, Duration::from_millis(20))
                     .expect("corrupt preferences should fall back to defaults");
-            assert_eq!(store.snapshot().ui_scale, AppPreferences::default().ui_scale);
+            assert_eq!(
+                store.snapshot().ui_scale,
+                AppPreferences::default().ui_scale
+            );
 
             let backup_path = corrupt_backup_path(&prefs_path);
             assert!(backup_path.is_file(), "expected .corrupt backup file");
@@ -838,7 +844,10 @@ mod tests {
                     break;
                 }
                 drop(st);
-                assert!(Instant::now() < deadline, "timed out waiting for failed write");
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for failed write"
+                );
                 thread::sleep(Duration::from_millis(10));
             }
 

@@ -83,8 +83,7 @@ impl CockpitWorkspace {
                             .text_size(px(11.0))
                             .text_color(palette.muted.gpui())
                             .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_inspector_dock(cx)),
-                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_inspector_dock(cx)))
                             .child(dock_toggle_label),
                     )
                     .child(
@@ -102,11 +101,10 @@ impl CockpitWorkspace {
                             .justify_center()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                    this.layout.inspector_dock = InspectorDock::Hidden;
-                                    this.persist_layout_preferences();
-                                    cx.notify();
-                                }),
-                            )
+                                this.layout.inspector_dock = InspectorDock::Hidden;
+                                this.persist_layout_preferences();
+                                cx.notify();
+                            }))
                             .child(render_ui_icon(UiIcon::Close, 10.0, palette.muted.gpui())),
                     ),
             );
@@ -135,122 +133,109 @@ impl CockpitWorkspace {
                 file_cnt,
                 &self.history.inspector_multi_files_list_state,
                 cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                        let palette = active_palette();
-                        let mut items = Vec::with_capacity(range.len());
-                        let Some(summary) = this.history.multi_commit_summary.as_ref() else {
-                            return items;
+                    let palette = active_palette();
+                    let mut items = Vec::with_capacity(range.len());
+                    let Some(summary) = this.history.multi_commit_summary.as_ref() else {
+                        return items;
+                    };
+                    for i in range {
+                        let Some(f) = summary.files.get(i) else {
+                            continue;
                         };
-                        for i in range {
-                            let Some(f) = summary.files.get(i) else {
-                                continue;
-                            };
-                            let fp = f.path.clone();
-                            let icon = icon_for_path(&f.path);
-                            let icon_color = ColorToken::rgb(icon.hex_for_theme(is_dark)).gpui();
-                            let (parent_dir, file_name) = match f.path.rsplit_once('/') {
-                                Some((dir, name)) => (Some(dir.to_string()), name.to_string()),
-                                None => (None, f.path.clone()),
-                            };
-                            items.push(
-                                div().w_full().h(px(38.0)).pb(px(2.0)).child(
-                                    div()
-                                        .id(("multi-insp-file", i))
-                                        .w_full()
-                                        .h_full()
-                                        .min_w_0()
-                                        .px(px(6.0))
-                                        .rounded(px(4.0))
-                                        .hover(|s| s.bg(palette.hover.gpui()))
-                                        .flex()
-                                        .flex_col()
-                                        .justify_center()
-                                        .gap(px(1.0))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.open_multi_commit_file_diff(&fp, cx);
-                                            }),
-                                        )
-                                        .child(
-                                            div()
-                                                .w_full()
-                                                .min_w_0()
-                                                .flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(6.0))
-                                                        .min_w_0()
-                                                        .flex_1()
-                                                        .child(render_ui_icon(
-                                                            icon.ui_icon,
-                                                            13.0,
-                                                            icon_color,
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .min_w_0()
-                                                                .flex_1()
-                                                                .text_xs()
-                                                                .text_color(palette.text.gpui())
-                                                                .truncate()
-                                                                .child(file_name),
-                                                        ),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex()
-                                                        .items_center()
-                                                        .gap(px(4.0))
-                                                        .flex_shrink_0()
-                                                        .text_size(px(10.5))
-                                                        .font_family(
-                                                            crate::theme::active_code_font(),
-                                                        )
-                                                        .when(f.additions > 0, |el| {
-                                                            el.child(
-                                                                div()
-                                                                    .text_color(
-                                                                        palette.success.gpui(),
-                                                                    )
-                                                                    .child(format!(
-                                                                        "+{}",
-                                                                        f.additions
-                                                                    )),
-                                                            )
-                                                        })
-                                                        .when(f.deletions > 0, |el| {
-                                                            el.child(
-                                                                div()
-                                                                    .text_color(
-                                                                        palette.danger.gpui(),
-                                                                    )
-                                                                    .child(format!(
-                                                                        "-{}",
-                                                                        f.deletions
-                                                                    )),
-                                                            )
-                                                        }),
-                                                ),
-                                        )
-                                        .when_some(parent_dir, |el, dir| {
-                                            el.child(
+                        let fp = f.path.clone();
+                        let icon = icon_for_path(&f.path);
+                        let icon_color = ColorToken::rgb(icon.hex_for_theme(is_dark)).gpui();
+                        let (parent_dir, file_name) = match f.path.rsplit_once('/') {
+                            Some((dir, name)) => (Some(dir.to_string()), name.to_string()),
+                            None => (None, f.path.clone()),
+                        };
+                        items.push(
+                            div().w_full().h(px(38.0)).pb(px(2.0)).child(
+                                div()
+                                    .id(("multi-insp-file", i))
+                                    .w_full()
+                                    .h_full()
+                                    .min_w_0()
+                                    .px(px(6.0))
+                                    .rounded(px(4.0))
+                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .gap(px(1.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.open_multi_commit_file_diff(&fp, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
                                                 div()
-                                                    .pl(px(19.0))
-                                                    .text_size(px(10.0))
-                                                    .text_color(palette.subtle.gpui())
-                                                    .truncate()
-                                                    .child(dir),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .child(render_ui_icon(
+                                                        icon.ui_icon,
+                                                        13.0,
+                                                        icon_color,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .flex_1()
+                                                            .text_xs()
+                                                            .text_color(palette.text.gpui())
+                                                            .truncate()
+                                                            .child(file_name),
+                                                    ),
                                             )
-                                        }),
-                                ),
-                            );
-                        }
-                        items
-                    }),
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .flex_shrink_0()
+                                                    .text_size(px(10.5))
+                                                    .font_family(crate::theme::active_code_font())
+                                                    .when(f.additions > 0, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_color(palette.success.gpui())
+                                                                .child(format!("+{}", f.additions)),
+                                                        )
+                                                    })
+                                                    .when(f.deletions > 0, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .text_color(palette.danger.gpui())
+                                                                .child(format!("-{}", f.deletions)),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
+                                    .when_some(parent_dir, |el, dir| {
+                                        el.child(
+                                            div()
+                                                .pl(px(19.0))
+                                                .text_size(px(10.0))
+                                                .text_color(palette.subtle.gpui())
+                                                .truncate()
+                                                .child(dir),
+                                        )
+                                    }),
+                            ),
+                        );
+                    }
+                    items
+                }),
             );
             let m_files = div()
                 .id("inspector-multi-files-scroll")
@@ -859,9 +844,8 @@ impl CockpitWorkspace {
                                 sb_parent.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.jump_to_commit_sha(&full_p, cx);
-                                }),
-                            )
+                                this.jump_to_commit_sha(&full_p, cx);
+                            }))
                             .child(short_p),
                     );
                 }
@@ -985,15 +969,14 @@ impl CockpitWorkspace {
                         })
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
-                                this.history.selected_commit_parent_idx = None;
-                                this.history.selected_commit_file_idx = 0;
-                                if this.center_tab == CenterTab::CommitDiff {
-                                    this.reload_active_diff(true, cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            }),
-                        )
+                            this.history.selected_commit_parent_idx = None;
+                            this.history.selected_commit_file_idx = 0;
+                            if this.center_tab == CenterTab::CommitDiff {
+                                this.reload_active_diff(true, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }))
                         .child(if is_tr { "Birleşik" } else { "Combined" }),
                 );
                 for (p_idx, (p_sha, p_files)) in commit.parent_diffs.iter().enumerate() {
@@ -1025,15 +1008,14 @@ impl CockpitWorkspace {
                             })
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.history.selected_commit_parent_idx = Some(p_idx);
-                                    this.history.selected_commit_file_idx = 0;
-                                    if this.center_tab == CenterTab::CommitDiff {
-                                        this.reload_active_diff(true, cx);
-                                    } else {
-                                        cx.notify();
-                                    }
-                                }),
-                            )
+                                this.history.selected_commit_parent_idx = Some(p_idx);
+                                this.history.selected_commit_file_idx = 0;
+                                if this.center_tab == CenterTab::CommitDiff {
+                                    this.reload_active_diff(true, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }))
                             .child(format!("P{} {short_p} ({})", p_idx + 1, p_files.len())),
                     );
                 }

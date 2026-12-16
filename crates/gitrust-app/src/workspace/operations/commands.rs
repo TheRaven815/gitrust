@@ -332,10 +332,7 @@ impl CockpitWorkspace {
                     .iter()
                     .find(|g| g.id == group_id)
                     .map_or_else(|| format!("#{group_id}"), |g| g.name.clone());
-                let member_count = self
-                    .group_memberships
-                    .get(&group_id)
-                    .map_or(0, Vec::len);
+                let member_count = self.group_memberships.get(&group_id).map_or(0, Vec::len);
                 self.overlay = Some(ActiveOverlay::ConfirmDialog(ConfirmDialogSpec {
                     severity: ConfirmSeverity::Warning,
                     title: if is_tr {
@@ -369,20 +366,18 @@ impl CockpitWorkspace {
                     on_confirm: CommandId::ExecuteDeleteGroup(group_id),
                 }));
             }
-            CommandId::ExecuteDeleteGroup(group_id) => {
-                match self.registry.delete_group(group_id) {
-                    Ok(()) => {
-                        self.reload_repo_groups(cx);
-                        let msg = if active_locale() == Locale::Tr {
-                            "Depo grubu silindi"
-                        } else {
-                            "Repository group deleted"
-                        };
-                        self.push_ok_notice(msg, cx);
-                    }
-                    Err(err) => self.report_core_error(&err, cx),
+            CommandId::ExecuteDeleteGroup(group_id) => match self.registry.delete_group(group_id) {
+                Ok(()) => {
+                    self.reload_repo_groups(cx);
+                    let msg = if active_locale() == Locale::Tr {
+                        "Depo grubu silindi"
+                    } else {
+                        "Repository group deleted"
+                    };
+                    self.push_ok_notice(msg, cx);
                 }
-            }
+                Err(err) => self.report_core_error(&err, cx),
+            },
             CommandId::ToggleGroupCollapsed(group_id) => {
                 if let Some(g) = self.repo_groups.iter().find(|g| g.id == group_id) {
                     let next = !g.collapsed;

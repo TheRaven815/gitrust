@@ -45,10 +45,10 @@ use gitrust_core::{
     DetailedStashEntry, DetectedEditor, DetectedTerminal, DiffOptions, FileGutterDiff,
     FocusRefreshGuard, GitHubRemoteId, GitHubRepoInfo, HighlightedDiff, HistoryScope,
     InProgressOpState, LfsStatus, Locale, LocalePreference, NestedRepoRecord, PrFilter,
-    PreferencesStore, ProjectFileEntry, PullRequestDetail, PullRequestSummary,
-    RegistryHandle, RemoteInfo, RepoFileWatcher, RepoGroup, ShelfEntry, StagingMode,
-    StashLayerKind, StashLayerPreview, SubmoduleInfo, ThemeMode, ThreeWayConflict,
-    UnifiedSelection, WorktreeId, active_locale,
+    PreferencesStore, ProjectFileEntry, PullRequestDetail, PullRequestSummary, RegistryHandle,
+    RemoteInfo, RepoFileWatcher, RepoGroup, ShelfEntry, StagingMode, StashLayerKind,
+    StashLayerPreview, SubmoduleInfo, ThemeMode, ThreeWayConflict, UnifiedSelection, WorktreeId,
+    active_locale,
 };
 
 #[cfg(feature = "gui")]
@@ -344,9 +344,8 @@ impl CockpitWorkspace {
                 .await;
             let _ = this.update(cx, |ws, cx| {
                 ws.available_mono_fonts = mono_fonts;
-                let current_pref =
-                    TypographyMetrics::from_preferences(&ws.prefs_store.snapshot())
-                        .code_font_family;
+                let current_pref = TypographyMetrics::from_preferences(&ws.prefs_store.snapshot())
+                    .code_font_family;
                 let final_font = if current_pref.eq_ignore_ascii_case(&preferred_code_font) {
                     resolved_font
                 } else {
@@ -372,13 +371,11 @@ impl CockpitWorkspace {
         let ws_entity = cx.entity();
         let settings_view = cx.new(|cx| settings_view::SettingsView::new(&ws_entity, cx));
         let code_editor_pane = cx.new(|cx| code_editor_pane::CodeEditorPane::new(&ws_entity, cx));
-        let commit_composer = cx.new(|cx| {
-            CommitComposerView::new(status_bar.clone(), prefs.confirm_before_commit, cx)
-        });
+        let commit_composer = cx
+            .new(|cx| CommitComposerView::new(status_bar.clone(), prefs.confirm_before_commit, cx));
         let quick_picker =
             cx.new(|cx| QuickPickerView::new(strings.command_palette_placeholder, cx));
-        let notice_log_dialog =
-            cx.new(|cx| NoticeLogDialogView::new(status_bar.clone(), cx));
+        let notice_log_dialog = cx.new(|cx| NoticeLogDialogView::new(status_bar.clone(), cx));
         let branch_filter_input =
             cx.new(|cx| TextField::new(strings.branch_filter_placeholder, false, cx));
         let history_search_input =
@@ -437,8 +434,7 @@ impl CockpitWorkspace {
         } else {
             format!("Find ({find_shortcut})...")
         };
-        let editor_find_input =
-            cx.new(|cx| TextField::new(editor_find_placeholder, false, cx));
+        let editor_find_input = cx.new(|cx| TextField::new(editor_find_placeholder, false, cx));
         let editor_replace_input =
             cx.new(|cx| TextField::new(strings.editor_replace_placeholder, false, cx));
         let editor_goto_input =
@@ -480,49 +476,53 @@ impl CockpitWorkspace {
                 this.on_window_focus_return(cx);
             }
         }));
-        subscriptions.push(cx.subscribe_in(
-            &status_bar,
-            window,
-            |this, _, event, window, cx| match event {
-                StatusBarEvent::OpenNoticeLog { errors_only } => {
-                    let target = if *errors_only {
-                        NoticeLogFilter::Errors
-                    } else {
-                        NoticeLogFilter::All
-                    };
-                    let current_filter = this.notice_log_dialog.read(cx).filter();
-                    if matches!(this.overlay, Some(ActiveOverlay::NoticeLogDialog { .. }))
-                        && current_filter == target
-                    {
-                        this.clear_overlay();
-                    } else {
-                        this.notice_log_dialog.update(cx, |dlg, cx| {
-                            dlg.set_filter(target, cx);
-                        });
-                        this.overlay = Some(ActiveOverlay::NoticeLogDialog { filter: target });
+        subscriptions.push(
+            cx.subscribe_in(
+                &status_bar,
+                window,
+                |this, _, event, window, cx| match event {
+                    StatusBarEvent::OpenNoticeLog { errors_only } => {
+                        let target = if *errors_only {
+                            NoticeLogFilter::Errors
+                        } else {
+                            NoticeLogFilter::All
+                        };
+                        let current_filter = this.notice_log_dialog.read(cx).filter();
+                        if matches!(this.overlay, Some(ActiveOverlay::NoticeLogDialog { .. }))
+                            && current_filter == target
+                        {
+                            this.clear_overlay();
+                        } else {
+                            this.notice_log_dialog.update(cx, |dlg, cx| {
+                                dlg.set_filter(target, cx);
+                            });
+                            this.overlay = Some(ActiveOverlay::NoticeLogDialog { filter: target });
+                        }
+                        cx.notify();
                     }
-                    cx.notify();
-                }
-                StatusBarEvent::ResetZoom => {
-                    this.adjust_zoom(None, window, cx);
-                }
-            },
-        ));
-        subscriptions.push(cx.subscribe_in(
-            &quick_picker,
-            window,
-            |this, _, event, window, cx| match event {
-                QuickPickerEvent::Select(cmd) => {
-                    this.execute_command(cmd.clone(), window, cx);
-                    this.focus_handle.focus(window, cx);
-                }
-                QuickPickerEvent::Dismiss => {
-                    this.clear_overlay();
-                    this.focus_handle.focus(window, cx);
-                    cx.notify();
-                }
-            },
-        ));
+                    StatusBarEvent::ResetZoom => {
+                        this.adjust_zoom(None, window, cx);
+                    }
+                },
+            ),
+        );
+        subscriptions.push(
+            cx.subscribe_in(
+                &quick_picker,
+                window,
+                |this, _, event, window, cx| match event {
+                    QuickPickerEvent::Select(cmd) => {
+                        this.execute_command(cmd.clone(), window, cx);
+                        this.focus_handle.focus(window, cx);
+                    }
+                    QuickPickerEvent::Dismiss => {
+                        this.clear_overlay();
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }
+                },
+            ),
+        );
         subscriptions.push(cx.subscribe_in(
             &notice_log_dialog,
             window,
@@ -546,8 +546,8 @@ impl CockpitWorkspace {
                 cx.notify();
             }
         }));
-        subscriptions.push(cx.subscribe(&diff_search_input, |this, _, event, cx| {
-            match event {
+        subscriptions.push(
+            cx.subscribe(&diff_search_input, |this, _, event, cx| match event {
                 TextFieldEvent::Changed(_) => {
                     this.diff_search_match_idx = 0;
                     this.jump_to_current_diff_search_match(cx);
@@ -556,18 +556,20 @@ impl CockpitWorkspace {
                     this.step_diff_search_match(true, cx);
                 }
                 TextFieldEvent::GutterMarkerClicked(_) => {}
-            }
-        }));
+            }),
+        );
         subscriptions.push(cx.subscribe(&settings_editor_input, |this, _, event, cx| {
             if matches!(event, TextFieldEvent::Submitted(_)) {
                 this.save_custom_editor_pref(cx);
             }
         }));
-        subscriptions.push(cx.subscribe(&settings_terminal_input, |this, _, event, cx| {
-            if matches!(event, TextFieldEvent::Submitted(_)) {
-                this.save_custom_terminal_pref(cx);
-            }
-        }));
+        subscriptions.push(
+            cx.subscribe(&settings_terminal_input, |this, _, event, cx| {
+                if matches!(event, TextFieldEvent::Submitted(_)) {
+                    this.save_custom_terminal_pref(cx);
+                }
+            }),
+        );
         subscriptions.push(cx.subscribe(&github_repo_search_input, |_, _, event, cx| {
             if matches!(event, TextFieldEvent::Changed(_)) {
                 cx.notify();
@@ -601,9 +603,8 @@ impl CockpitWorkspace {
         );
         subscriptions.push(cx.subscribe(&repo_filter_input, |_, _, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe(&worktree_filter_input, |_, _, _, cx| cx.notify()));
-        subscriptions.push(cx.subscribe(
-            &editor_find_input,
-            |this, _, event, cx| match event {
+        subscriptions.push(
+            cx.subscribe(&editor_find_input, |this, _, event, cx| match event {
                 TextFieldEvent::Changed(_) => {
                     this.refresh_editor_matches(cx);
                     this.code_editor_pane.update(cx, |_, cx| cx.notify());
@@ -613,8 +614,8 @@ impl CockpitWorkspace {
                     this.find_editor_match(false, cx);
                 }
                 TextFieldEvent::GutterMarkerClicked(_) => {}
-            },
-        ));
+            }),
+        );
         subscriptions.push(cx.subscribe_in(
             &editor_goto_input,
             window,
@@ -631,9 +632,8 @@ impl CockpitWorkspace {
 
         // Live structured history search listener: debounce live typing (200ms) to avoid spawning
         // a `git log` process on every keystroke, while keeping Enter (`Submitted`) immediate.
-        subscriptions.push(cx.subscribe(
-            &history_search_input,
-            |this, _, event, cx| match event {
+        subscriptions.push(
+            cx.subscribe(&history_search_input, |this, _, event, cx| match event {
                 TextFieldEvent::Changed(_) => {
                     this.history.search_debounce_task = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor()
@@ -650,8 +650,8 @@ impl CockpitWorkspace {
                     this.reload_commit_history(false, cx);
                 }
                 TextFieldEvent::GutterMarkerClicked(_) => {}
-            },
-        ));
+            }),
+        );
 
         // Handle isolated CommitComposerView events without repainting the cockpit on edits.
         subscriptions.push(cx.subscribe_in(
@@ -673,16 +673,15 @@ impl CockpitWorkspace {
                 }
             },
         ));
-        subscriptions.push(cx.subscribe(
-            &conflict_editor_input,
-            |this, field, event, cx| {
+        subscriptions.push(
+            cx.subscribe(&conflict_editor_input, |this, field, event, cx| {
                 if matches!(event, TextFieldEvent::Changed(_)) {
                     let text = field.read(cx).text();
                     this.active_conflict_blocks = gitrust_core::unresolved_conflict_blocks(text);
                     cx.notify();
                 }
-            },
-        ));
+            }),
+        );
 
         // Event-driven bounded(1) file-watcher / auto-fetch wakeup task (zero polling when idle).
         cx.spawn(async move |this, cx| {
@@ -1374,13 +1373,8 @@ impl CockpitWorkspace {
                                 .text_color(palette.primary_text.gpui())
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                        this.execute_command(
-                                            CommandId::CancelActiveSync,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                )
+                                    this.execute_command(CommandId::CancelActiveSync, window, cx);
+                                }))
                                 .child(if is_tr { "İptal" } else { "Cancel" }),
                         ),
                 )
@@ -1586,11 +1580,7 @@ impl CockpitWorkspace {
         }
     }
 
-    pub(crate) fn refresh_localized_placeholders(
-        &self,
-        locale: Locale,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn refresh_localized_placeholders(&self, locale: Locale, cx: &mut Context<Self>) {
         let strings = UiStrings::for_locale(locale);
         let find_shortcut = crate::keymap::format_keystroke_for_platform("secondary-f");
         let editor_find_placeholder = if locale == Locale::Tr {
@@ -1683,7 +1673,12 @@ impl CockpitWorkspace {
     }
 
     pub(crate) fn save_custom_editor_pref(&mut self, cx: &mut Context<Self>) {
-        let raw = self.settings_editor_input.read(cx).text().trim().to_string();
+        let raw = self
+            .settings_editor_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
         let _ = self.prefs_store.update(|p| {
             p.external_editor = (!raw.is_empty()).then_some(raw);
         });
@@ -2105,7 +2100,6 @@ impl CockpitWorkspace {
         }
         cx.notify();
     }
-
 }
 
 #[cfg(feature = "gui")]

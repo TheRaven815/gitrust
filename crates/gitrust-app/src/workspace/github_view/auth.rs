@@ -120,7 +120,11 @@ impl CockpitWorkspace {
         }
     }
 
-    pub(super) fn start_quick_github_login(&mut self, allow_interactive: bool, cx: &mut Context<Self>) {
+    pub(super) fn start_quick_github_login(
+        &mut self,
+        allow_interactive: bool,
+        cx: &mut Context<Self>,
+    ) {
         let (host, label) = match self.overlay.as_ref() {
             Some(ActiveOverlay::GitHubAuthDialog {
                 host_input,
@@ -641,7 +645,12 @@ impl CockpitWorkspace {
     }
 
     #[allow(clippy::too_many_lines)]
-    pub(super) fn submit_publish_to_github(&mut self, private: bool, use_ssh: bool, cx: &mut Context<Self>) {
+    pub(super) fn submit_publish_to_github(
+        &mut self,
+        private: bool,
+        use_ssh: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
@@ -725,35 +734,33 @@ impl CockpitWorkspace {
                 };
                 publish_local_repo_to_github(&repo_path, &client, &req, use_ssh)
             },
-            move |ws, res, cx| {
-                match res {
-                    Ok(published) => {
-                        if matches!(ws.overlay, Some(ActiveOverlay::PublishGitHubDialog { .. })) {
-                            ws.clear_overlay();
-                        }
-                        ws.status_bar.update(cx, |bar, cx| {
-                            bar.push_notice(
-                                NoticeLevel::Success,
-                                format!(
-                                    "Published {} ({})",
-                                    published.repo.full_name, published.pushed_branch
-                                ),
-                                cx,
-                            );
-                        });
-                        if ws.active_real_repo_path().as_deref() == Some(repo_for_check.as_path()) {
-                            ws.refresh_active_repo(cx);
-                            ws.refresh_github_context(cx);
-                        }
+            move |ws, res, cx| match res {
+                Ok(published) => {
+                    if matches!(ws.overlay, Some(ActiveOverlay::PublishGitHubDialog { .. })) {
+                        ws.clear_overlay();
                     }
-                    Err(e) => {
-                        if let Some(ActiveOverlay::PublishGitHubDialog { busy, .. }) =
-                            ws.overlay.as_mut()
-                        {
-                            *busy = false;
-                        }
-                        ws.report_core_error(&e, cx);
+                    ws.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(
+                            NoticeLevel::Success,
+                            format!(
+                                "Published {} ({})",
+                                published.repo.full_name, published.pushed_branch
+                            ),
+                            cx,
+                        );
+                    });
+                    if ws.active_real_repo_path().as_deref() == Some(repo_for_check.as_path()) {
+                        ws.refresh_active_repo(cx);
+                        ws.refresh_github_context(cx);
                     }
+                }
+                Err(e) => {
+                    if let Some(ActiveOverlay::PublishGitHubDialog { busy, .. }) =
+                        ws.overlay.as_mut()
+                    {
+                        *busy = false;
+                    }
+                    ws.report_core_error(&e, cx);
                 }
             },
             cx,

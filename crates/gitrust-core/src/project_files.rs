@@ -215,10 +215,8 @@ mod tests {
 
     #[test]
     fn change_project_entry_stays_within_worktree_root_for_unnormalized_repo_path() {
-        let base = std::env::temp_dir().join(format!(
-            "gitrust_project_entry_root_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("gitrust_project_entry_root_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         // Outer directory contains a `.git` marker, and child repo is inside it.
         fs::create_dir_all(base.join(".git")).expect("outer .git");
@@ -230,8 +228,12 @@ mod tests {
         // Pass an unnormalized path (`inner_repo/src/..`) to verify we anchor to `dirs.worktree_root`
         // and never walk above `worktree_root` into the outer `.git`.
         let unnormalized = repo.join("src").join("..");
-        change_project_entry(&unnormalized, "src/hello.txt", &ProjectEntryAction::CreateFile)
-            .expect("create file with unnormalized repo path");
+        change_project_entry(
+            &unnormalized,
+            "src/hello.txt",
+            &ProjectEntryAction::CreateFile,
+        )
+        .expect("create file with unnormalized repo path");
         assert!(repo.join("src/hello.txt").is_file());
 
         // Still rejects mutating files inside a genuinely nested Git repo.

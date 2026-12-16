@@ -336,9 +336,10 @@ fn format_download_stage_text(
             }
         }
         #[cfg(feature = "gui")]
-        (UpdateDownloadStage::Extracting, DownloadStageTextStyle::Modal) => {
-            pick("Güncelleme paketi hazırlanıyor…", "Preparing update package…")
-        }
+        (UpdateDownloadStage::Extracting, DownloadStageTextStyle::Modal) => pick(
+            "Güncelleme paketi hazırlanıyor…",
+            "Preparing update package…",
+        ),
         (UpdateDownloadStage::VerifyingSignature, DownloadStageTextStyle::Pill) => {
             pick("İmza…", "Signing…")
         }
@@ -1202,9 +1203,8 @@ impl CockpitWorkspace {
                     status_bar.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
-                        this.open_update_dialog(cx);
-                    }),
-                )
+                    this.open_update_dialog(cx);
+                }))
                 .child(
                     div()
                         .relative()
@@ -1553,7 +1553,11 @@ impl CockpitWorkspace {
                             .gap(px(6.0))
                             .child(update_modal_button(
                                 recheck_id,
-                                if is_tr { "Tekrar Denetle" } else { "Check Again" },
+                                if is_tr {
+                                    "Tekrar Denetle"
+                                } else {
+                                    "Check Again"
+                                },
                                 false,
                                 cx.listener(|this, _, _, cx| {
                                     this.start_update_check(true, cx);
@@ -1713,10 +1717,8 @@ impl CockpitWorkspace {
                 })
                 .into_any_element()
         } else {
-            let doc = gitrust_core::markdown::parse_document(
-                &release.notes,
-                palette.resolved.is_dark(),
-            );
+            let doc =
+                gitrust_core::markdown::parse_document(&release.notes, palette.resolved.is_dark());
             let follow: crate::components::markdown_preview::FollowLink =
                 std::rc::Rc::new(|href: &str, _window, cx| {
                     if href.starts_with("https://") || href.starts_with("http://") {
@@ -1786,9 +1788,8 @@ impl CockpitWorkspace {
                             .text_color(palette.primary.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(move |_, _, _, cx| {
-                                    Self::open_url_async(release_url.clone(), cx);
-                                }),
-                            )
+                                Self::open_url_async(release_url.clone(), cx);
+                            }))
                             .child(if is_tr { "GitHub ↗" } else { "Release ↗" }),
                     ),
             )

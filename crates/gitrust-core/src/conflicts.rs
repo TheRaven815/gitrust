@@ -437,7 +437,12 @@ pub(crate) fn detect_in_progress_op_with_dirs(
         }
         InProgressOpKind::Merge => {
             let incoming = merge_head.map(|s| s.chars().take(7).collect::<String>());
-            (None, None, current_head_short(&dirs.worktree_root), incoming)
+            (
+                None,
+                None,
+                current_head_short(&dirs.worktree_root),
+                incoming,
+            )
         }
         InProgressOpKind::SquashMerge => (
             None,
@@ -686,7 +691,10 @@ pub fn resolve_conflict(
     let both_sides_symlink = {
         let s2 = stage_entry(2).map(|(m, _)| m);
         let s3 = stage_entry(3).map(|(m, _)| m);
-        matches!((s2, s3), (Some("120000"), Some("120000") | None) | (None, Some("120000")))
+        matches!(
+            (s2, s3),
+            (Some("120000"), Some("120000") | None) | (None, Some("120000"))
+        )
     };
 
     // Always validate that no ancestor directory is a symlink/junction. Leaf-level symlink checks
@@ -1247,7 +1255,9 @@ fn expand_both_conflict_blocks(merged_with_markers: &[u8], ours_first: bool) -> 
                         first.as_slice()
                     };
                     out.extend_from_slice(first_slice);
-                    if !first_slice.is_empty() && !first_slice.ends_with(b"\n") && !second.is_empty()
+                    if !first_slice.is_empty()
+                        && !first_slice.ends_with(b"\n")
+                        && !second.is_empty()
                     {
                         out.extend_from_slice(if file_has_crlf { b"\r\n" } else { b"\n" });
                     }
@@ -1272,8 +1282,8 @@ fn combine_two_byte_sides(first: &[u8], second: &[u8]) -> Vec<u8> {
     if second.is_empty() {
         return first.to_vec();
     }
-    let has_crlf = first.windows(2).any(|w| w == b"\r\n")
-        || second.windows(2).any(|w| w == b"\r\n");
+    let has_crlf =
+        first.windows(2).any(|w| w == b"\r\n") || second.windows(2).any(|w| w == b"\r\n");
     let sep: &[u8] = if has_crlf { b"\r\n" } else { b"\n" };
     let mut out = Vec::with_capacity(first.len() + second.len() + sep.len());
     out.extend_from_slice(first);
@@ -1483,7 +1493,9 @@ mod tests {
     #[test]
     fn detects_single_partial_conflict_markers_and_reftable_common_dir_and_crlf_expansion() {
         // Partial / single leftover conflict marker lines must be rejected.
-        assert!(has_conflict_markers("top\n<<<<<<< HEAD\nours\n=======\ntheirs\n"));
+        assert!(has_conflict_markers(
+            "top\n<<<<<<< HEAD\nours\n=======\ntheirs\n"
+        ));
         assert!(has_conflict_markers("top\n=======\nbottom\n"));
         assert!(has_conflict_markers("top\n>>>>>>> feature\n"));
         assert!(has_conflict_markers("<<<<<<<\n"));
@@ -1511,8 +1523,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn resolve_conflict_preserves_symlink_120000_mode() {
-        let dir = std::env::temp_dir().join(format!("gitrust_symlink_conflict_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("gitrust_symlink_conflict_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
 
@@ -1545,7 +1559,12 @@ mod tests {
 
         // Commit base symlink via update-index so test works even without Windows symlink privileges.
         GitCommand::in_repo(&dir)
-            .args(["update-index", "--add", "--cacheinfo", &format!("120000,{base_oid},link.txt")])
+            .args([
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("120000,{base_oid},link.txt"),
+            ])
             .run_checked()
             .expect("add base symlink");
         GitCommand::in_repo(&dir)
@@ -1562,7 +1581,11 @@ mod tests {
             .run_checked()
             .expect("branch feature");
         GitCommand::in_repo(&dir)
-            .args(["update-index", "--cacheinfo", &format!("120000,{theirs_oid},link.txt")])
+            .args([
+                "update-index",
+                "--cacheinfo",
+                &format!("120000,{theirs_oid},link.txt"),
+            ])
             .run_checked()
             .expect("update theirs symlink");
         GitCommand::in_repo(&dir)
@@ -1579,7 +1602,11 @@ mod tests {
             .run_checked()
             .expect("checkout main");
         GitCommand::in_repo(&dir)
-            .args(["update-index", "--cacheinfo", &format!("120000,{ours_oid},link.txt")])
+            .args([
+                "update-index",
+                "--cacheinfo",
+                &format!("120000,{ours_oid},link.txt"),
+            ])
             .run_checked()
             .expect("update ours symlink");
         GitCommand::in_repo(&dir)
@@ -1598,7 +1625,9 @@ mod tests {
         assert!(!merge_out.success(), "expected symlink conflict");
 
         // AcceptBoth must be rejected for symlinks.
-        assert!(resolve_conflict(&dir, "link.txt", &ConflictResolution::AcceptBothOursFirst).is_err());
+        assert!(
+            resolve_conflict(&dir, "link.txt", &ConflictResolution::AcceptBothOursFirst).is_err()
+        );
 
         // AcceptTheirs must preserve mode `120000` and exact `theirs_oid` in the index!
         resolve_conflict(&dir, "link.txt", &ConflictResolution::AcceptTheirs)

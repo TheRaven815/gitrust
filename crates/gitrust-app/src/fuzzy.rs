@@ -191,9 +191,7 @@ where
     let mut matches: Vec<(usize, FuzzyMatch)> = items
         .iter()
         .enumerate()
-        .filter_map(|(idx, item)| {
-            fuzzy_match_prepared(&prepared, text_of(item)).map(|m| (idx, m))
-        })
+        .filter_map(|(idx, item)| fuzzy_match_prepared(&prepared, text_of(item)).map(|m| (idx, m)))
         .collect();
 
     matches.sort_by(|a, b| b.1.score.cmp(&a.1.score).then_with(|| a.0.cmp(&b.0)));
@@ -288,7 +286,8 @@ mod tests {
         let lower_query = fuzzy_match("işlem", "İşlemler").expect("işlem should match İşlemler");
         assert_eq!(lower_query.matched_indices, vec![0, 1, 2, 3, 4]);
 
-        let nfd_query = fuzzy_match("i\u{0307}ptal", "İptal").expect("NFD i+dot should match İptal");
+        let nfd_query =
+            fuzzy_match("i\u{0307}ptal", "İptal").expect("NFD i+dot should match İptal");
         assert_eq!(nfd_query.matched_indices, vec![0, 1, 2, 3, 4]);
 
         let ranked = rank_fuzzy("İşlem", &["Dosya", "İşlemler", "Git İşlemleri"], |s| s);

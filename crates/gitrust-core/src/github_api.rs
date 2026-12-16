@@ -586,14 +586,11 @@ impl GitHubClient {
             });
 
             let files_res = files_handle.join().unwrap_or_else(|_| {
-                Err(CoreError::network(
-                    None,
-                    "PR changed-files worker panicked",
-                ))
+                Err(CoreError::network(None, "PR changed-files worker panicked"))
             });
-            let reviews_res = reviews_handle.join().unwrap_or_else(|_| {
-                Err(CoreError::network(None, "PR reviews worker panicked"))
-            });
+            let reviews_res = reviews_handle
+                .join()
+                .unwrap_or_else(|_| Err(CoreError::network(None, "PR reviews worker panicked")));
             let checks_res = checks_handle.join().unwrap_or_else(|_| {
                 Some(Err(CoreError::network(
                     None,
@@ -617,7 +614,10 @@ impl GitHubClient {
         let reviews = match reviews_res {
             Ok(items) => items,
             Err(err) => {
-                partial_errors.push(format!("Reviews unavailable: {}", err.user_message_active()));
+                partial_errors.push(format!(
+                    "Reviews unavailable: {}",
+                    err.user_message_active()
+                ));
                 Vec::new()
             }
         };
@@ -688,7 +688,8 @@ impl GitHubClient {
         let owner_enc = encode_url_segment(owner);
         let repo_enc = encode_url_segment(repo);
         let ref_enc = encode_url_segment(trimmed);
-        let path = format!("/repos/{owner_enc}/{repo_enc}/commits/{ref_enc}/check-runs?per_page=50");
+        let path =
+            format!("/repos/{owner_enc}/{repo_enc}/commits/{ref_enc}/check-runs?per_page=50");
         let mut url = format!("{}{}", self.api_base, path);
         let mut seen = HashSet::new();
         let mut runs = Vec::new();
@@ -732,9 +733,9 @@ fn parse_next_link(header: &str, api_base: &str) -> Option<String> {
             continue;
         }
         let url = raw_url.strip_prefix('<')?.strip_suffix('>')?.trim();
-        let same_origin = url.strip_prefix(base).is_some_and(|rest| {
-            rest.is_empty() || rest.starts_with('/') || rest.starts_with('?')
-        });
+        let same_origin = url
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || rest.starts_with('?'));
         if same_origin {
             return Some(url.to_string());
         }
@@ -1658,7 +1659,9 @@ mod tests {
         );
         assert_eq!(
             parse_next_link(
-                &format!(r#"<{base}/user/repos?page=2>; rel="next", <{base}/user/repos?page=5>; rel="last""#),
+                &format!(
+                    r#"<{base}/user/repos?page=2>; rel="next", <{base}/user/repos?page=5>; rel="last""#
+                ),
                 &base
             ),
             Some(format!("{base}/user/repos?page=2"))
@@ -1691,11 +1694,19 @@ mod tests {
                         r#"{"number":9,"title":"Partial failure PR","state":"open","draft":false,"user":{"login":"alex"},"head":{"ref":"feat/p","sha":"abc1234","repo":{"full_name":"alex/r1"}},"base":{"ref":"main"},"html_url":"https://github.com/alex/r1/pull/9","updated_at":"2026-12-09T11:00:00Z","body":""}"#,
                     )
                 } else if first_line.starts_with("GET /repos/alex/r1/pulls/9/files") {
-                    ("500 Internal Server Error", String::new(), r#"{"message":"files boom"}"#)
+                    (
+                        "500 Internal Server Error",
+                        String::new(),
+                        r#"{"message":"files boom"}"#,
+                    )
                 } else if first_line.starts_with("GET /repos/alex/r1/pulls/9/reviews") {
                     ("200 OK", String::new(), "[]")
                 } else {
-                    ("500 Internal Server Error", String::new(), r#"{"message":"checks boom"}"#)
+                    (
+                        "500 Internal Server Error",
+                        String::new(),
+                        r#"{"message":"checks boom"}"#,
+                    )
                 };
 
                 let resp = format!(

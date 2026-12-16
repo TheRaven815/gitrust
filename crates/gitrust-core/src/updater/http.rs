@@ -193,7 +193,10 @@ pub(super) fn validate_update_url(url: &str) -> CoreResult<()> {
 static SHARED_UPDATE_META_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 static SHARED_UPDATE_DOWNLOAD_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
-pub(super) fn build_update_http_agent_with_proxy(proxy: Option<&str>, read_timeout: Duration) -> ureq::Agent {
+pub(super) fn build_update_http_agent_with_proxy(
+    proxy: Option<&str>,
+    read_timeout: Duration,
+) -> ureq::Agent {
     if proxy.is_none() {
         if read_timeout == Duration::from_secs(20) {
             return SHARED_UPDATE_META_AGENT
@@ -253,7 +256,10 @@ pub(super) fn sleep_with_cancel(delay: Duration, cancel: Option<&CancellationTok
     !token.is_cancelled()
 }
 
-pub(super) fn http_get_string_with_retry(url: &str, cancel: Option<&CancellationToken>) -> CoreResult<String> {
+pub(super) fn http_get_string_with_retry(
+    url: &str,
+    cancel: Option<&CancellationToken>,
+) -> CoreResult<String> {
     let attempts = build_proxy_attempts(detect_system_proxy_for_url(url), 3);
     let backoff = [Duration::from_millis(600), Duration::from_millis(1500)];
     let mut last_err: Option<CoreError> = None;

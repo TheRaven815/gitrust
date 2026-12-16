@@ -78,8 +78,7 @@ impl CommitComposerView {
         let summary_input =
             cx.new(|cx| TextField::new(strings.commit_summary_placeholder, false, cx));
         let body_input = cx.new(|cx| TextField::new(strings.commit_body_placeholder, true, cx));
-        let co_author_input =
-            cx.new(|cx| TextField::new(strings.co_author_placeholder, false, cx));
+        let co_author_input = cx.new(|cx| TextField::new(strings.co_author_placeholder, false, cx));
 
         let mut subs = Vec::new();
         subs.push(cx.subscribe(&summary_input, |_, _, event, cx| {
@@ -187,7 +186,12 @@ impl CommitComposerView {
         cx.notify();
     }
 
-    pub(crate) fn set_message(&mut self, summary: String, description: String, cx: &mut Context<Self>) {
+    pub(crate) fn set_message(
+        &mut self,
+        summary: String,
+        description: String,
+        cx: &mut Context<Self>,
+    ) {
         self.summary_input
             .update(cx, |f, cx| f.set_text(summary, cx));
         self.body_input
@@ -617,8 +621,7 @@ impl Render for CommitComposerView {
                                         "Undo Last Commit… (git reset --soft HEAD^)".to_string()
                                     }
                                 });
-                                status_bar_undo
-                                    .update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
+                                status_bar_undo.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                             })
                             .on_click(cx.listener(|_this, _, _, cx| {
                                 cx.emit(CommitComposerEvent::UndoLastCommit);

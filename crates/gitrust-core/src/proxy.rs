@@ -270,7 +270,8 @@ fn host_matches_cidr(host: &str, pattern: &str) -> bool {
         return false;
     };
 
-    if let (Ok(host_v4), Some(net_v4)) = (host.parse::<Ipv4Addr>(), parse_ipv4_prefix_addr(addr_str))
+    if let (Ok(host_v4), Some(net_v4)) =
+        (host.parse::<Ipv4Addr>(), parse_ipv4_prefix_addr(addr_str))
     {
         if prefix_len > 32 {
             return false;
@@ -551,9 +552,7 @@ pub fn parse_windows_internet_settings(output: &str, target_url_or_host: &str) -
         // Format: `Name    REG_TYPE    Value` (fields separated by whitespace; value may contain spaces)
         let mut parts = trimmed.splitn(3, |c: char| c.is_ascii_whitespace());
         let Some(name) = parts.next() else { continue };
-        let Some(rest_after_name) = parts.next().map(|_| {
-            trimmed[name.len()..].trim_start()
-        }) else {
+        let Some(rest_after_name) = parts.next().map(|_| trimmed[name.len()..].trim_start()) else {
             continue;
         };
         let Some((reg_type, raw_value)) = rest_after_name
@@ -677,13 +676,9 @@ pub(crate) fn map_ureq_error(err: ureq::Error) -> CoreError {
             let redacted = redact_sensitive_text(&detail);
             let is_rate_limit = code == 429
                 || (code == 403
-                    && (ratelimit_exhausted
-                        || detail.to_ascii_lowercase().contains("rate limit")));
+                    && (ratelimit_exhausted || detail.to_ascii_lowercase().contains("rate limit")));
             if is_rate_limit {
-                CoreError::network(
-                    Some(code),
-                    format!("API rate limit reached: {redacted}"),
-                )
+                CoreError::network(Some(code), format!("API rate limit reached: {redacted}"))
             } else if code == 401 || code == 403 {
                 CoreError::auth(format!("HTTP {code}: {redacted}"))
             } else {
@@ -788,7 +783,10 @@ mod tests {
         // Wildcards, domain suffixes, and optional ports
         assert!(host_matches_exception("printer.local", "*.local"));
         assert!(host_matches_exception("corp.internal", ".corp.internal"));
-        assert!(host_matches_exception("git.corp.internal", "*.corp.internal:*"));
+        assert!(host_matches_exception(
+            "git.corp.internal",
+            "*.corp.internal:*"
+        ));
         assert!(host_matches_exception("localhost", "localhost:8080"));
 
         // Windows `<local>`

@@ -872,8 +872,8 @@ impl GitCommand {
                     };
 
                 let stderr_buf = stderr_handle.join().unwrap_or_default();
-                let stdin_res = stdin_handle
-                    .map_or(Ok(()), |handle| handle.join().unwrap_or(Ok(())));
+                let stdin_res =
+                    stdin_handle.map_or(Ok(()), |handle| handle.join().unwrap_or(Ok(())));
                 (
                     stdout_buf,
                     truncated,

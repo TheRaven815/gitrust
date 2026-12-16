@@ -2,8 +2,8 @@
 
 #[cfg(feature = "gui")]
 use gpui::{
-    AnyElement, Context, InteractiveElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    AnyElement, Context, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
+    div, prelude::FluentBuilder, px,
 };
 
 #[cfg(feature = "gui")]
@@ -76,16 +76,15 @@ impl CockpitWorkspace {
                             .text_color(palette.text.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(ActiveOverlay::CherryPickDialog {
-                                        append_origin_x,
-                                        ..
-                                    }) = &mut this.overlay
-                                    {
-                                        *append_origin_x = !*append_origin_x;
-                                        cx.notify();
-                                    }
-                                }),
-                            )
+                                if let Some(ActiveOverlay::CherryPickDialog {
+                                    append_origin_x,
+                                    ..
+                                }) = &mut this.overlay
+                                {
+                                    *append_origin_x = !*append_origin_x;
+                                    cx.notify();
+                                }
+                            }))
                             .child(if append_origin_x { "[✓]" } else { "[ ]" })
                             .child("Append origin reference (-x)"),
                     );
@@ -121,16 +120,15 @@ impl CockpitWorkspace {
                             .font_family(crate::theme::active_code_font())
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(ActiveOverlay::CherryPickDialog {
-                                        mainline_parent,
-                                        ..
-                                    }) = &mut this.overlay
-                                    {
-                                        *mainline_parent = opt;
-                                        cx.notify();
-                                    }
-                                }),
-                            )
+                                if let Some(ActiveOverlay::CherryPickDialog {
+                                    mainline_parent,
+                                    ..
+                                }) = &mut this.overlay
+                                {
+                                    *mainline_parent = opt;
+                                    cx.notify();
+                                }
+                            }))
                             .child(lbl),
                     );
                 }
@@ -245,14 +243,13 @@ impl CockpitWorkspace {
                             })
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(ActiveOverlay::ResetDialog { mode, .. }) =
-                                        &mut this.overlay
-                                    {
-                                        *mode = m;
-                                        cx.notify();
-                                    }
-                                }),
-                            )
+                                if let Some(ActiveOverlay::ResetDialog { mode, .. }) =
+                                    &mut this.overlay
+                                {
+                                    *mode = m;
+                                    cx.notify();
+                                }
+                            }))
                             .child(lbl),
                     );
                 }
@@ -374,16 +371,15 @@ impl CockpitWorkspace {
                             .text_xs()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(ActiveOverlay::SaveStashDialog {
-                                        include_untracked,
-                                        ..
-                                    }) = &mut this.overlay
-                                    {
-                                        *include_untracked = !*include_untracked;
-                                        cx.notify();
-                                    }
-                                }),
-                            )
+                                if let Some(ActiveOverlay::SaveStashDialog {
+                                    include_untracked,
+                                    ..
+                                }) = &mut this.overlay
+                                {
+                                    *include_untracked = !*include_untracked;
+                                    cx.notify();
+                                }
+                            }))
                             .child(if include_untracked { "[✓]" } else { "[ ]" })
                             .child(if is_tr {
                                 "Untracked dosyaları dahil et (-u)"
@@ -400,15 +396,13 @@ impl CockpitWorkspace {
                             .text_xs()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(ActiveOverlay::SaveStashDialog {
-                                        keep_index, ..
-                                    }) = &mut this.overlay
-                                    {
-                                        *keep_index = !*keep_index;
-                                        cx.notify();
-                                    }
-                                }),
-                            )
+                                if let Some(ActiveOverlay::SaveStashDialog { keep_index, .. }) =
+                                    &mut this.overlay
+                                {
+                                    *keep_index = !*keep_index;
+                                    cx.notify();
+                                }
+                            }))
                             .child(if keep_index { "[✓]" } else { "[ ]" })
                             .child(if is_tr {
                                 "Staged (indeks) alanını koru (--keep-index)"
@@ -494,7 +488,9 @@ impl CockpitWorkspace {
                                         this.spawn_repo_write(
                                             format!("Creating branch '{br}' from {st}..."),
                                             move || branch_from_stash(&repo_path, &st, &br),
-                                            move |ws, res, cx| ws.finish_simple_op(res, &ok_msg, cx),
+                                            move |ws, res, cx| {
+                                                ws.finish_simple_op(res, &ok_msg, cx);
+                                            },
                                             cx,
                                         );
                                     })
@@ -658,43 +654,43 @@ impl CockpitWorkspace {
                                         let fetch = fetch_submit.read(cx).text().trim().to_string();
                                         let push = push_submit.read(cx).text().trim().to_string();
                                         let editing = editing_submit.clone();
-                                    let repo_for_check = repo_path.clone();
-                                    let ok_msg = format!("Saved remote '{name}'");
-                                    this.clear_overlay();
-                                    this.spawn_repo_write(
-                                        format!("Saving remote '{name}'..."),
-                                        move || {
-                                            let push_opt =
-                                                (!push.is_empty()).then_some(push.as_str());
-                                            if let Some(ref old_name) = editing {
-                                                let r1 = if old_name == &name {
-                                                    Ok(())
+                                        let repo_for_check = repo_path.clone();
+                                        let ok_msg = format!("Saved remote '{name}'");
+                                        this.clear_overlay();
+                                        this.spawn_repo_write(
+                                            format!("Saving remote '{name}'..."),
+                                            move || {
+                                                let push_opt =
+                                                    (!push.is_empty()).then_some(push.as_str());
+                                                if let Some(ref old_name) = editing {
+                                                    let r1 = if old_name == &name {
+                                                        Ok(())
+                                                    } else {
+                                                        rename_remote(&repo_path, old_name, &name)
+                                                    };
+                                                    r1.and_then(|()| {
+                                                        set_remote_urls(
+                                                            &repo_path, &name, &fetch, push_opt,
+                                                        )
+                                                    })
                                                 } else {
-                                                    rename_remote(&repo_path, old_name, &name)
-                                                };
-                                                r1.and_then(|()| {
-                                                    set_remote_urls(
-                                                        &repo_path, &name, &fetch, push_opt,
-                                                    )
-                                                })
-                                            } else {
-                                                add_remote(&repo_path, &name, &fetch, push_opt)
-                                            }
-                                        },
-                                        move |ws, res, cx| match res {
-                                            Ok(()) => {
-                                                ws.push_ok_notice(ok_msg, cx);
-                                                if ws.active_real_repo_path().as_deref()
-                                                    == Some(repo_for_check.as_path())
-                                                {
-                                                    ws.refresh_active_repo(cx);
+                                                    add_remote(&repo_path, &name, &fetch, push_opt)
                                                 }
-                                            }
-                                            Err(err) => ws.report_core_error(&err, cx),
-                                        },
-                                        cx,
-                                    );
-                                })
+                                            },
+                                            move |ws, res, cx| match res {
+                                                Ok(()) => {
+                                                    ws.push_ok_notice(ok_msg, cx);
+                                                    if ws.active_real_repo_path().as_deref()
+                                                        == Some(repo_for_check.as_path())
+                                                    {
+                                                        ws.refresh_active_repo(cx);
+                                                    }
+                                                }
+                                                Err(err) => ws.report_core_error(&err, cx),
+                                            },
+                                            cx,
+                                        );
+                                    })
                                 },
                             )),
                     );

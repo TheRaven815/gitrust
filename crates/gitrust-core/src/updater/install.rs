@@ -583,7 +583,9 @@ pub(super) struct WindowsAuthenticodeInfo {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-pub(super) fn parse_windows_authenticode_json(raw_json: &str) -> CoreResult<WindowsAuthenticodeInfo> {
+pub(super) fn parse_windows_authenticode_json(
+    raw_json: &str,
+) -> CoreResult<WindowsAuthenticodeInfo> {
     #[derive(Deserialize)]
     struct RawSig {
         #[serde(rename = "Status")]

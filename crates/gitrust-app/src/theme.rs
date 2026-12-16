@@ -1058,9 +1058,21 @@ mod tests {
             .hunk_text
             .contrast_ratio(HIGH_CONTRAST_LIGHT_PALETTE.diff.hunk_bg);
 
-        assert!(dark_gutter >= 7.0, "HC dark gutter contrast too low: {dark_gutter:.2}");
-        assert!(dark_hunk >= 7.0, "HC dark hunk contrast too low: {dark_hunk:.2}");
-        assert!(light_gutter >= 7.0, "HC light gutter contrast too low: {light_gutter:.2}");
-        assert!(light_hunk >= 7.0, "HC light hunk contrast too low: {light_hunk:.2}");
+        assert!(
+            dark_gutter >= 7.0,
+            "HC dark gutter contrast too low: {dark_gutter:.2}"
+        );
+        assert!(
+            dark_hunk >= 7.0,
+            "HC dark hunk contrast too low: {dark_hunk:.2}"
+        );
+        assert!(
+            light_gutter >= 7.0,
+            "HC light gutter contrast too low: {light_gutter:.2}"
+        );
+        assert!(
+            light_hunk >= 7.0,
+            "HC light hunk contrast too low: {light_hunk:.2}"
+        );
     }
 }

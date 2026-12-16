@@ -300,7 +300,9 @@ pub fn lfs_fetch(repo_root: &Path) -> CoreResult<String> {
 /// Executes `git lfs prune`.
 pub fn lfs_prune(repo_root: &Path) -> CoreResult<String> {
     with_repo_write_lock(repo_root, |dirs| {
-        dirs.git_command().args(["lfs", "prune"]).run_stdout_string()
+        dirs.git_command()
+            .args(["lfs", "prune"])
+            .run_stdout_string()
     })
 }
 

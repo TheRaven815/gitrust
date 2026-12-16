@@ -415,10 +415,7 @@ fn write_file_atomic(target: &Path, bytes: &[u8], context: &str) -> CoreResult<(
         let _ = tmp_file.set_permissions(perms);
     }
 
-    if let Err(err) = tmp_file
-        .write_all(bytes)
-        .and_then(|()| tmp_file.sync_all())
-    {
+    if let Err(err) = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all()) {
         drop(tmp_file);
         let _ = std::fs::remove_file(&tmp_path);
         return Err(CoreError::io(context, err));
@@ -462,7 +459,11 @@ pub fn apply_working_tree_block(
             std::fs::read(&full_path).map_err(|e| CoreError::io("reading working-tree file", e))?;
         let updated_bytes =
             apply_block_to_bytes(&original_bytes, &raw_diff, hunk_index, block_index, mode)?;
-        write_file_atomic(&full_path, &updated_bytes, "writing updated working-tree file")?;
+        write_file_atomic(
+            &full_path,
+            &updated_bytes,
+            "writing updated working-tree file",
+        )?;
         Ok(original_bytes)
     })
 }
@@ -536,8 +537,14 @@ diff --git a/demo.txt b/demo.txt\n\
         stack.push("a.txt", vec![30; chunk]); // 15 MiB (newer than b.txt & c.txt!)
         stack.push("d.txt", vec![40; chunk]); // 20 MiB -> must evict `b.txt`, NOT newer `a.txt`!
 
-        assert!(!stack.can_undo("b.txt"), "oldest live snapshot b.txt must be evicted");
-        assert!(stack.can_undo("a.txt"), "newer snapshot a.txt must NOT be evicted by phantom keys");
+        assert!(
+            !stack.can_undo("b.txt"),
+            "oldest live snapshot b.txt must be evicted"
+        );
+        assert!(
+            stack.can_undo("a.txt"),
+            "newer snapshot a.txt must NOT be evicted by phantom keys"
+        );
         assert!(stack.can_undo("c.txt"));
         assert!(stack.can_undo("d.txt"));
         assert_eq!(stack.total_bytes(), 3 * chunk);

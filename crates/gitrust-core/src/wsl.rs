@@ -260,7 +260,10 @@ mod tests {
         assert_eq!(normalize_diagnostic(short_le), short_tr.as_bytes());
 
         // UTF-8 diagnostics (including Turkish) and NUL-delimited UTF-8 must remain untouched.
-        assert_eq!(normalize_diagnostic(tr_text.as_bytes().to_vec()), tr_text.as_bytes());
+        assert_eq!(
+            normalize_diagnostic(tr_text.as_bytes().to_vec()),
+            tr_text.as_bytes()
+        );
         let nul_utf8 = b"foo\0bar\0".to_vec();
         assert_eq!(normalize_diagnostic(nul_utf8.clone()), nul_utf8);
     }

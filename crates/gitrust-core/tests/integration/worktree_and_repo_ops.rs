@@ -5,12 +5,11 @@
 use gitrust_core::{
     CloneOptions, CompareTarget, DiffOptions, HistoryQuery, HistoryScope, RegistryHandle,
     RepoHealth, add_local_repo, add_remote, check_repo_health, clone_repository, compare_revisions,
-    create_worktree, infer_repo_dir_name, init_repository, list_remotes,
-    list_worktrees_detailed, load_commit_detail, load_commit_history, load_file_blame,
-    load_file_gutter_diff, load_file_history, lock_worktree, parse_submodule_status,
-    parse_worktree_porcelain, read_project_file, remove_remote, remove_worktree, rename_remote,
-    repair_missing_repo, resolve_picked_clone_destination, set_remote_urls, unlock_worktree,
-    write_project_file,
+    create_worktree, infer_repo_dir_name, init_repository, list_remotes, list_worktrees_detailed,
+    load_commit_detail, load_commit_history, load_file_blame, load_file_gutter_diff,
+    load_file_history, lock_worktree, parse_submodule_status, parse_worktree_porcelain,
+    read_project_file, remove_remote, remove_worktree, rename_remote, repair_missing_repo,
+    resolve_picked_clone_destination, set_remote_urls, unlock_worktree, write_project_file,
 };
 
 use crate::common::{TempTestDir, commit_file, git_ok, init_fresh_repo};

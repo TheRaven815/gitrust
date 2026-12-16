@@ -186,10 +186,7 @@ impl StatusBarState {
             .iter()
             .filter(|e| e.level != NoticeLevel::Error)
             .count();
-        self.last_notice = self
-            .entries
-            .last()
-            .map(|e| (e.level, e.summary.clone()));
+        self.last_notice = self.entries.last().map(|e| (e.level, e.summary.clone()));
     }
 
     pub fn record_notice(
@@ -200,17 +197,19 @@ impl StatusBarState {
     ) {
         let raw = message.into();
         let summary = single_line_preview(&raw);
-        let effective_detail = detail.and_then(|d| {
-            let trimmed = d.trim().to_string();
-            (!trimmed.is_empty()).then_some(trimmed)
-        }).or_else(|| {
-            if raw.contains('\n') || raw.contains('\r') {
-                let trimmed = raw.trim().to_string();
+        let effective_detail = detail
+            .and_then(|d| {
+                let trimmed = d.trim().to_string();
                 (!trimmed.is_empty()).then_some(trimmed)
-            } else {
-                None
-            }
-        });
+            })
+            .or_else(|| {
+                if raw.contains('\n') || raw.contains('\r') {
+                    let trimmed = raw.trim().to_string();
+                    (!trimmed.is_empty()).then_some(trimmed)
+                } else {
+                    None
+                }
+            });
         let id = self.next_notice_id;
         self.next_notice_id = self.next_notice_id.saturating_add(1);
         self.entries.push(NoticeEntry {
@@ -539,11 +538,12 @@ impl Render for HoveredHintBar {
                     .h_full()
                     .overflow_hidden()
                     .when(has_entries, |el| {
-                        el.cursor_pointer().on_click(cx.listener(move |_this, _, _, cx| {
-                            cx.emit(StatusBarEvent::OpenNoticeLog {
-                                errors_only: last_is_error,
-                            });
-                        }))
+                        el.cursor_pointer()
+                            .on_click(cx.listener(move |_this, _, _, cx| {
+                                cx.emit(StatusBarEvent::OpenNoticeLog {
+                                    errors_only: last_is_error,
+                                });
+                            }))
                     })
                     .child(
                         div()
@@ -599,7 +599,10 @@ impl Render for HoveredHintBar {
                             })
                             .cursor_pointer()
                             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                this.set_hover_hint((*hovered).then(|| zoom_reset_hint.clone()), cx);
+                                this.set_hover_hint(
+                                    (*hovered).then(|| zoom_reset_hint.clone()),
+                                    cx,
+                                );
                             }))
                             .on_click(cx.listener(|_this, _, _, cx| {
                                 cx.emit(StatusBarEvent::ResetZoom);
@@ -620,7 +623,10 @@ mod tests {
         let clean = single_line_preview(raw);
         assert!(!clean.contains('\n'));
         assert!(!clean.contains('\r'));
-        assert_eq!(clean, "Updating fd7f240..23f01ef Fast-forward index.html | 465 +++");
+        assert_eq!(
+            clean,
+            "Updating fd7f240..23f01ef Fast-forward index.html | 465 +++"
+        );
     }
 
     #[test]

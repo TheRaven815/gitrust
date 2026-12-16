@@ -172,7 +172,8 @@ impl UnifiedSelection {
             .filter(|e| !e.is_conflicted)
             .map(|e| e.path.as_str())
             .collect();
-        self.selected.retain(|p| selectable_set.contains(p.as_str()));
+        self.selected
+            .retain(|p| selectable_set.contains(p.as_str()));
         for entry in entries {
             if !entry.is_conflicted && !known_paths.contains(&entry.path) {
                 self.selected.insert(entry.path.clone());

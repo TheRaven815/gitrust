@@ -10,9 +10,8 @@ use std::sync::Arc;
 use gpui::{
     AnyElement, Bounds, ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle, Image,
     ImageFormat, ImageSource, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ObjectFit, ParentElement, ScrollDelta, ScrollEvent, StatefulInteractiveElement,
-    Styled, StyledImage, StyledText, canvas, div, fill, img, point, prelude::FluentBuilder, px,
-    size,
+    ObjectFit, ParentElement, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled,
+    StyledImage, StyledText, canvas, div, fill, img, point, prelude::FluentBuilder, px, size,
 };
 
 #[cfg(feature = "gui")]
@@ -146,8 +145,10 @@ impl CockpitWorkspace {
         }
 
         let fmt = image_format_from_extension(&data.extension);
-        let old_image = fmt.and_then(|f| old_slice.map(|b| Arc::new(Image::from_bytes(f, b.to_vec()))));
-        let new_image = fmt.and_then(|f| new_slice.map(|b| Arc::new(Image::from_bytes(f, b.to_vec()))));
+        let old_image =
+            fmt.and_then(|f| old_slice.map(|b| Arc::new(Image::from_bytes(f, b.to_vec()))));
+        let new_image =
+            fmt.and_then(|f| new_slice.map(|b| Arc::new(Image::from_bytes(f, b.to_vec()))));
         self.image_diff_cache = Some(ImageDiffCache {
             path: path.to_string(),
             extension: data.extension.clone(),
@@ -1080,16 +1081,13 @@ impl CockpitWorkspace {
                                     .flex()
                                     .items_center()
                                     .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.muted.gpui())
-                                            .child(if locale == Locale::Tr {
-                                                format!("Opaklık: {pct}%")
-                                            } else {
-                                                format!("Blend: {pct}%")
-                                            }),
-                                    )
+                                    .child(div().text_xs().text_color(palette.muted.gpui()).child(
+                                        if locale == Locale::Tr {
+                                            format!("Opaklık: {pct}%")
+                                        } else {
+                                            format!("Blend: {pct}%")
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .id("img-overlay-minus")
@@ -1103,12 +1101,11 @@ impl CockpitWorkspace {
                                             .text_color(palette.text.gpui())
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.image_diff_overlay_opacity =
-                                                        (this.image_diff_overlay_opacity - 0.1)
-                                                            .clamp(0.0, 1.0);
-                                                    cx.notify();
-                                                }),
-                                            )
+                                                this.image_diff_overlay_opacity =
+                                                    (this.image_diff_overlay_opacity - 0.1)
+                                                        .clamp(0.0, 1.0);
+                                                cx.notify();
+                                            }))
                                             .child("−"),
                                     )
                                     .children(presets.iter().map(|&(label_pct, value)| {
@@ -1137,10 +1134,9 @@ impl CockpitWorkspace {
                                             })
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.image_diff_overlay_opacity = value;
-                                                    cx.notify();
-                                                }),
-                                            )
+                                                this.image_diff_overlay_opacity = value;
+                                                cx.notify();
+                                            }))
                                             .child(format!("{label_pct}%"))
                                     }))
                                     .child(
@@ -1156,12 +1152,11 @@ impl CockpitWorkspace {
                                             .text_color(palette.text.gpui())
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.image_diff_overlay_opacity =
-                                                        (this.image_diff_overlay_opacity + 0.1)
-                                                            .clamp(0.0, 1.0);
-                                                    cx.notify();
-                                                }),
-                                            )
+                                                this.image_diff_overlay_opacity =
+                                                    (this.image_diff_overlay_opacity + 0.1)
+                                                        .clamp(0.0, 1.0);
+                                                cx.notify();
+                                            }))
                                             .child("+"),
                                     ),
                             ),
@@ -1326,10 +1321,9 @@ impl CockpitWorkspace {
                                     .text_color(palette.primary.gpui())
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                            this.image_diff_overlay = !this.image_diff_overlay;
-                                            cx.notify();
-                                        }),
-                                    )
+                                        this.image_diff_overlay = !this.image_diff_overlay;
+                                        cx.notify();
+                                    }))
                                     .child(if overlay_mode {
                                         if locale == Locale::Tr {
                                             "Yan Yana Görünüme Geç"
@@ -1820,10 +1814,9 @@ impl CockpitWorkspace {
                             sb_close.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
-                                this.diff_search_open = false;
-                                cx.notify();
-                            }),
-                        )
+                            this.diff_search_open = false;
+                            cx.notify();
+                        }))
                         .child(render_ui_icon(UiIcon::Close, 10.0, palette.muted.gpui())),
                 )
         });
@@ -1889,11 +1882,7 @@ impl CockpitWorkspace {
         cx.notify();
     }
 
-    pub(crate) fn toggle_diff_search(
-        &mut self,
-        window: &mut gpui::Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn toggle_diff_search(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         if self.diff_search_open {
             self.diff_search_open = false;
             cx.notify();
@@ -1926,9 +1915,7 @@ impl CockpitWorkspace {
                 .unified_rows
                 .iter()
                 .enumerate()
-                .filter_map(|(idx, row)| {
-                    row.text.to_lowercase().contains(&needle).then_some(idx)
-                })
+                .filter_map(|(idx, row)| row.text.to_lowercase().contains(&needle).then_some(idx))
                 .collect(),
         }
     }
@@ -2080,9 +2067,8 @@ impl CockpitWorkspace {
                                     .text_color(palette.primary.gpui())
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                            this.select_center_tab(CenterTab::Log, cx);
-                                        }),
-                                    )
+                                        this.select_center_tab(CenterTab::Log, cx);
+                                    }))
                                     .child(if is_tr {
                                         "Geçmişe Dön"
                                     } else {
@@ -2124,9 +2110,8 @@ impl CockpitWorkspace {
                                 .gap(px(8.0))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_commit_file_diff(idx, false, cx);
-                                    }),
-                                )
+                                    this.open_commit_file_diff(idx, false, cx);
+                                }))
                                 .child(
                                     div()
                                         .flex()
@@ -2210,11 +2195,10 @@ impl CockpitWorkspace {
                                     .text_color(palette.primary.gpui())
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                            this.layout.inspector_dock = InspectorDock::Right;
-                                            this.persist_layout_preferences();
-                                            cx.notify();
-                                        }),
-                                    )
+                                        this.layout.inspector_dock = InspectorDock::Right;
+                                        this.persist_layout_preferences();
+                                        cx.notify();
+                                    }))
                                     .child(if is_tr {
                                         "Commit Detayı Panelini Göster"
                                     } else {
@@ -2368,9 +2352,8 @@ impl CockpitWorkspace {
                         .gap(px(8.0))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_working_change(idx, cx);
-                            }),
-                        )
+                            this.select_working_change(idx, cx);
+                        }))
                         .child(
                             div()
                                 .flex()
@@ -2420,10 +2403,9 @@ impl CockpitWorkspace {
                             .text_color(palette.primary.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                    this.layout.sidebar_visible = true;
-                                    this.select_sidebar_tab(SidebarTab::Changes, cx);
-                                }),
-                            )
+                                this.layout.sidebar_visible = true;
+                                this.select_sidebar_tab(SidebarTab::Changes, cx);
+                            }))
                             .child(if is_tr {
                                 "Sol Panelde Değişiklikleri Aç"
                             } else {
@@ -2650,19 +2632,26 @@ impl CockpitWorkspace {
                     .text_color(palette.muted.gpui())
                     .cursor_pointer()
                     .on_click(cx.listener(|this, _, _, cx| {
-                            this.diff_options.mode = match this.diff_options.mode {
-                                DiffViewMode::Split => DiffViewMode::Unified,
-                                DiffViewMode::Unified => DiffViewMode::Split,
-                            };
-                            cx.notify();
-                        }),
-                    )
+                        this.diff_options.mode = match this.diff_options.mode {
+                            DiffViewMode::Split => DiffViewMode::Unified,
+                            DiffViewMode::Unified => DiffViewMode::Split,
+                        };
+                        cx.notify();
+                    }))
                     .child(match mode {
                         DiffViewMode::Split => {
-                            if locale == Locale::Tr { "Yan Yana" } else { "Split" }
+                            if locale == Locale::Tr {
+                                "Yan Yana"
+                            } else {
+                                "Split"
+                            }
                         }
                         DiffViewMode::Unified => {
-                            if locale == Locale::Tr { "Birleşik" } else { "Unified" }
+                            if locale == Locale::Tr {
+                                "Birleşik"
+                            } else {
+                                "Unified"
+                            }
                         }
                     }),
             );
@@ -2828,12 +2817,11 @@ fn render_hunk_header_row(
                             .text_color(palette.primary.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !this.changes.selected_hunks.remove(&hunk_idx) {
-                                        this.changes.selected_hunks.insert(hunk_idx);
-                                    }
-                                    cx.notify();
-                                }),
-                            )
+                                if !this.changes.selected_hunks.remove(&hunk_idx) {
+                                    this.changes.selected_hunks.insert(hunk_idx);
+                                }
+                                cx.notify();
+                            }))
                             .child(if hunk_checked { "✓" } else { "" }),
                     )
                 })
@@ -2852,10 +2840,9 @@ fn render_hunk_header_row(
                             .cursor_pointer()
                             .flex_shrink_0()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.diff_options.full_context = true;
-                                    this.reload_active_diff(is_commit_diff, cx);
-                                }),
-                            )
+                                this.diff_options.full_context = true;
+                                this.reload_active_diff(is_commit_diff, cx);
+                            }))
                             .child(if locale == Locale::Tr {
                                 format!("⋮ {n} değişmemiş satır gizli")
                             } else {
@@ -2892,9 +2879,8 @@ fn render_hunk_header_row(
                             .text_color(palette.primary.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.apply_hunk_action(hunk_idx, staged_view, false, cx);
-                                }),
-                            )
+                                this.apply_hunk_action(hunk_idx, staged_view, false, cx);
+                            }))
                             .child(if staged_view {
                                 if locale == Locale::Tr {
                                     "Hunk Unstage Et"
@@ -2921,9 +2907,8 @@ fn render_hunk_header_row(
                                 .text_color(palette.danger.gpui())
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.request_discard_hunk_confirm(hunk_idx, cx);
-                                    }),
-                                )
+                                    this.request_discard_hunk_confirm(hunk_idx, cx);
+                                }))
                                 .child(if locale == Locale::Tr {
                                     "Geri Al"
                                 } else {
@@ -3421,16 +3406,15 @@ fn render_unified_row(
                                         .text_color(palette.primary.gpui())
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.apply_block_action(
-                                                    hunk_idx,
-                                                    b_idx,
-                                                    staged_view,
-                                                    false,
-                                                    cx,
-                                                );
-                                                cx.stop_propagation();
-                                            }),
-                                        )
+                                            this.apply_block_action(
+                                                hunk_idx,
+                                                b_idx,
+                                                staged_view,
+                                                false,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }))
                                         .child(if staged_view { "−Block" } else { "+Block" }),
                                 )
                                 .when(!staged_view, |e2| {
@@ -3779,9 +3763,12 @@ fn build_line_style_runs(
         }
 
         let word_next = w.map_or(usize::MAX, |(wa, wb)| if in_word { wb } else { wa });
-        let syn_next = s.map_or(usize::MAX, |(sa, sb, _, _, _)| {
-            if active_syn.is_some() { sb } else { sa }
-        });
+        let syn_next = s.map_or(
+            usize::MAX,
+            |(sa, sb, _, _, _)| {
+                if active_syn.is_some() { sb } else { sa }
+            },
+        );
         let end = word_next.min(syn_next).min(max_len);
         if end <= cursor {
             cursor = cursor.saturating_add(1);

@@ -191,7 +191,11 @@ fn render_markdown_block(
                                 .hover(|s| s.bg(palette.hover.gpui()))
                                 .when(copied, |el| el.text_color(palette.success.gpui()))
                                 .child(if copied {
-                                    if is_tr { "✓ Kopyalandı" } else { "✓ Copied" }
+                                    if is_tr {
+                                        "✓ Kopyalandı"
+                                    } else {
+                                        "✓ Copied"
+                                    }
                                 } else if is_tr {
                                     "Kopyala"
                                 } else {

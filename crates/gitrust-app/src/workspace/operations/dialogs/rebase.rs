@@ -2,8 +2,8 @@
 
 #[cfg(feature = "gui")]
 use gpui::{
-    AnyElement, Context, InteractiveElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Context, InteractiveElement, ParentElement, StatefulInteractiveElement, Styled,
+    div, px,
 };
 
 #[cfg(feature = "gui")]
@@ -113,14 +113,13 @@ impl CockpitWorkspace {
                             .text_color(palette.text.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(ActiveOverlay::RebaseDialog { autostash, .. }) =
-                                        &mut this.overlay
-                                    {
-                                        *autostash = !*autostash;
-                                        cx.notify();
-                                    }
-                                }),
-                            )
+                                if let Some(ActiveOverlay::RebaseDialog { autostash, .. }) =
+                                    &mut this.overlay
+                                {
+                                    *autostash = !*autostash;
+                                    cx.notify();
+                                }
+                            }))
                             .child(format!(
                                 "[{}] --autostash (stash & re-apply local changes)",
                                 if autostash { "x" } else { " " }
@@ -278,14 +277,13 @@ impl CockpitWorkspace {
                             .text_color(palette.text.gpui())
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(ActiveOverlay::MergeDialog { mode, .. }) =
-                                        &mut this.overlay
-                                    {
-                                        *mode = m;
-                                        cx.notify();
-                                    }
-                                }),
-                            )
+                                if let Some(ActiveOverlay::MergeDialog { mode, .. }) =
+                                    &mut this.overlay
+                                {
+                                    *mode = m;
+                                    cx.notify();
+                                }
+                            }))
                             .child(lbl),
                     );
                 }
@@ -432,54 +430,51 @@ impl CockpitWorkspace {
                                             .text_color(action_color)
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(
-                                                        ActiveOverlay::InteractiveRebaseDialog {
+                                                if let Some(
+                                                    ActiveOverlay::InteractiveRebaseDialog {
+                                                        entries,
+                                                        editing_msg_idx,
+                                                        message_input,
+                                                        ..
+                                                    },
+                                                ) = &mut this.overlay
+                                                {
+                                                    if let Some(prev_idx) = *editing_msg_idx {
+                                                        let pending = message_input
+                                                            .read(cx)
+                                                            .text()
+                                                            .to_string();
+                                                        flush_rebase_editing_message(
                                                             entries,
-                                                            editing_msg_idx,
-                                                            message_input,
-                                                            ..
-                                                        },
-                                                    ) = &mut this.overlay
-                                                    {
-                                                        if let Some(prev_idx) = *editing_msg_idx {
-                                                            let pending = message_input
-                                                                .read(cx)
-                                                                .text()
-                                                                .to_string();
-                                                            flush_rebase_editing_message(
-                                                                entries,
-                                                                Some(prev_idx),
-                                                                &pending,
-                                                            );
-                                                        }
-                                                        if let Some(row) = entries.get_mut(idx) {
-                                                            row.action = row.action.next_cycle();
-                                                            if matches!(
-                                                                row.action,
-                                                                RebaseAction::Reword
-                                                                    | RebaseAction::Squash
-                                                            ) {
-                                                                *editing_msg_idx = Some(idx);
-                                                                let seed = row
-                                                                    .new_message
-                                                                    .clone()
-                                                                    .unwrap_or_else(|| {
-                                                                        row.summary.clone()
-                                                                    });
-                                                                let input_clone =
-                                                                    message_input.clone();
-                                                                input_clone.update(cx, |f, cx| {
-                                                                    f.set_text(seed, cx);
-                                                                });
-                                                            } else if *editing_msg_idx == Some(idx)
-                                                            {
-                                                                *editing_msg_idx = None;
-                                                            }
-                                                            cx.notify();
-                                                        }
+                                                            Some(prev_idx),
+                                                            &pending,
+                                                        );
                                                     }
-                                                }),
-                                            )
+                                                    if let Some(row) = entries.get_mut(idx) {
+                                                        row.action = row.action.next_cycle();
+                                                        if matches!(
+                                                            row.action,
+                                                            RebaseAction::Reword
+                                                                | RebaseAction::Squash
+                                                        ) {
+                                                            *editing_msg_idx = Some(idx);
+                                                            let seed = row
+                                                                .new_message
+                                                                .clone()
+                                                                .unwrap_or_else(|| {
+                                                                    row.summary.clone()
+                                                                });
+                                                            let input_clone = message_input.clone();
+                                                            input_clone.update(cx, |f, cx| {
+                                                                f.set_text(seed, cx);
+                                                            });
+                                                        } else if *editing_msg_idx == Some(idx) {
+                                                            *editing_msg_idx = None;
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                }
+                                            }))
                                             .child(entry.action.label()),
                                     )
                                     .child(

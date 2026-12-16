@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::conflicts::{
-    InProgressOpKind, detect_in_progress_op, detect_in_progress_op_with_dirs,
-};
+use crate::conflicts::{InProgressOpKind, detect_in_progress_op, detect_in_progress_op_with_dirs};
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::{CancellationToken, GitCommand};
 use crate::platform::strip_verbatim_prefix;
@@ -336,7 +334,9 @@ pub fn create_worktree(
 
         let mut cmd = dirs.git_command().args(["worktree", "add"]);
         if create_new_branch {
-            cmd = cmd.args(["-b", branch_trimmed, "--"]).path_arg(&clean_target);
+            cmd = cmd
+                .args(["-b", branch_trimmed, "--"])
+                .path_arg(&clean_target);
             if let Some(sp) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
                 if sp.starts_with('-') {
                     return Err(CoreError::invalid_input(
@@ -383,7 +383,9 @@ pub fn unlock_worktree(repo_root: &Path, worktree_path: &Path) -> CoreResult<()>
 /// Prunes stale worktree administrative entries (`git worktree prune`).
 pub fn prune_worktrees(repo_root: &Path) -> CoreResult<()> {
     with_repo_write_lock(repo_root, |dirs| {
-        dirs.git_command().args(["worktree", "prune"]).run_checked()?;
+        dirs.git_command()
+            .args(["worktree", "prune"])
+            .run_checked()?;
         Ok(())
     })
 }

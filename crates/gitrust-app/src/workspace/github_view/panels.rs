@@ -2,8 +2,8 @@
 
 #[cfg(feature = "gui")]
 use gpui::{
-    Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
+    Context, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement, Styled,
+    div, prelude::FluentBuilder, px,
 };
 
 #[cfg(feature = "gui")]
@@ -57,14 +57,13 @@ impl CockpitWorkspace {
                 .text_color(color)
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
-                        this.execute_command(
-                            CommandId::OpenCiChecksForRef(ref_key.clone()),
-                            window,
-                            cx,
-                        );
-                        cx.stop_propagation();
-                    }),
-                )
+                    this.execute_command(
+                        CommandId::OpenCiChecksForRef(ref_key.clone()),
+                        window,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                }))
                 .child(format!(
                     "{glyph} {}/{}",
                     summary.passed_count, summary.total_count
@@ -319,9 +318,8 @@ impl CockpitWorkspace {
                     .flex_col()
                     .gap(px(2.0))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_pull_request(pr_num, cx);
-                        }),
-                    )
+                        this.select_pull_request(pr_num, cx);
+                    }))
                     .child(
                         div()
                             .flex()
@@ -444,9 +442,8 @@ impl CockpitWorkspace {
                                 .text_color(palette.primary.gpui())
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                        this.execute_command(CommandId::SyncActiveFork, window, cx);
-                                    }),
-                                )
+                                    this.execute_command(CommandId::SyncActiveFork, window, cx);
+                                }))
                                 .child(format!(
                                     "⇄ {} ({parent})",
                                     if locale == Locale::Tr {
@@ -532,13 +529,8 @@ impl CockpitWorkspace {
                                 .text_color(palette.text.gpui())
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                        this.execute_command(
-                                            CommandId::ViewRepoOnGitHub,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                )
+                                    this.execute_command(CommandId::ViewRepoOnGitHub, window, cx);
+                                }))
                                 .child(if locale == Locale::Tr {
                                     "GitHub'da Aç"
                                 } else {
@@ -601,15 +593,14 @@ impl CockpitWorkspace {
                                 .text_color(palette.text.gpui())
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.execute_command(
-                                            CommandId::SetDefaultGitHubAccount(
-                                                default_account_id.clone(),
-                                            ),
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                )
+                                    this.execute_command(
+                                        CommandId::SetDefaultGitHubAccount(
+                                            default_account_id.clone(),
+                                        ),
+                                        window,
+                                        cx,
+                                    );
+                                }))
                                 .child(render_ui_icon(
                                     if acc.is_default {
                                         UiIcon::StarFilled
@@ -637,15 +628,12 @@ impl CockpitWorkspace {
                                 .justify_center()
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.execute_command(
-                                            CommandId::SignOutGitHubAccount(
-                                                remove_account_id.clone(),
-                                            ),
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                )
+                                    this.execute_command(
+                                        CommandId::SignOutGitHubAccount(remove_account_id.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }))
                                 .child(render_ui_icon(UiIcon::Close, 9.5, palette.danger.gpui())),
                         ),
                 );
@@ -755,10 +743,9 @@ impl CockpitWorkspace {
                         .text_color(palette.text.gpui())
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_pr_file_idx = idx;
-                                cx.notify();
-                            }),
-                        )
+                            this.selected_pr_file_idx = idx;
+                            cx.notify();
+                        }))
                         .child(format!(
                             "{} (+{} -{})",
                             f.filename, f.additions, f.deletions
@@ -877,16 +864,15 @@ impl CockpitWorkspace {
                                         .text_color(palette.primary_text.gpui())
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.execute_command(
-                                                    CommandId::CheckoutPrLocally {
-                                                        number: pr_num,
-                                                        head_ref: head_ref_co.clone(),
-                                                    },
-                                                    window,
-                                                    cx,
-                                                );
-                                            }),
-                                        )
+                                            this.execute_command(
+                                                CommandId::CheckoutPrLocally {
+                                                    number: pr_num,
+                                                    head_ref: head_ref_co.clone(),
+                                                },
+                                                window,
+                                                cx,
+                                            );
+                                        }))
                                         .child(if locale == Locale::Tr {
                                             "PR Branch'ini Yerelde Checkout Et"
                                         } else {
@@ -1027,9 +1013,8 @@ impl CockpitWorkspace {
                         .text_color(palette.text.gpui())
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, window, cx| {
-                                this.execute_command(cmd.clone(), window, cx);
-                            }),
-                        )
+                            this.execute_command(cmd.clone(), window, cx);
+                        }))
                         .child(render_ui_icon(icon, 12.0, palette.muted.gpui()))
                         .child(label)
                 };

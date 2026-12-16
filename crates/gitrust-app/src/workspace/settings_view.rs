@@ -92,8 +92,7 @@ impl CockpitWorkspace {
                 .text_xs()
                 .text_color(palette.text.gpui())
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| this.set_theme_pref(target, cx)),
-                )
+                .on_click(cx.listener(move |this, _, _, cx| this.set_theme_pref(target, cx)))
                 .child(label)
         };
 
@@ -119,9 +118,8 @@ impl CockpitWorkspace {
                     .text_color(palette.text.gpui())
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
-                            this.set_locale_pref(target, window, cx);
-                        }),
-                    )
+                        this.set_locale_pref(target, window, cx);
+                    }))
                     .child(label)
             };
 

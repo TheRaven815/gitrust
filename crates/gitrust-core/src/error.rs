@@ -354,7 +354,9 @@ fn extract_git_error_headline(stderr: &str) -> &str {
             return line;
         }
         if first_rejected.is_none()
-            && (line.starts_with("! [") || lower.contains("[rejected]") || lower.contains("[remote rejected]"))
+            && (line.starts_with("! [")
+                || lower.contains("[rejected]")
+                || lower.contains("[remote rejected]"))
         {
             first_rejected = Some(line);
         }
@@ -395,7 +397,10 @@ mod tests {
             "bad url https://alice:ghp_1234567890abcdef1234567890abcdef1234@example.com/repo.git",
         );
         let tr = invalid.user_message(Locale::Tr);
-        assert!(!tr.contains("ghp_1234567890abcdef1234567890abcdef1234"), "got: {tr}");
+        assert!(
+            !tr.contains("ghp_1234567890abcdef1234567890abcdef1234"),
+            "got: {tr}"
+        );
 
         let net = CoreError::network(Some(503), "service unavailable");
         assert!(!net.user_message(Locale::En).contains("GitHub"));

@@ -12,9 +12,9 @@ use std::process::ExitCode;
 
 use gitrust_app::workspace::model::RepoSummary;
 use gitrust_core::platform::default_app_data_dir;
+use gitrust_core::{PreferencesStore, RegistryHandle, active_locale};
 #[cfg(not(feature = "gui"))]
 use gitrust_core::{probe_git_executable, resolve_git_executable};
-use gitrust_core::{PreferencesStore, RegistryHandle, active_locale};
 
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();

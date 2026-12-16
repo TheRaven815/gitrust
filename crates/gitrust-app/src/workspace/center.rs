@@ -302,9 +302,8 @@ impl CockpitWorkspace {
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                            this.select_center_tab(tab, cx);
-                        }),
-                    )
+                        this.select_center_tab(tab, cx);
+                    }))
                     .child(label),
             );
         }
@@ -535,9 +534,8 @@ impl CockpitWorkspace {
                 })
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
-                        this.execute_command(cmd.clone(), window, cx);
-                    }),
-                )
+                    this.execute_command(cmd.clone(), window, cx);
+                }))
                 .child(label)
         };
 

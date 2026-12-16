@@ -6,22 +6,21 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gitrust_core::{
     AdvancedOpOutcome, BatchFetchTarget, CherryPickOptions, CompareTarget, ConflictKind,
-    ConflictResolution, DiffOptions, GitCommand, InProgressOpKind, MergeMode,
-    NestedScanLimits, OpRecoveryOutcome, RebaseAction, RegistryHandle, ResetMode, StashLayerKind,
-    SubmoduleState, WorktreeSyncOutcome, WorktreeSyncStrategy, abort_in_progress_op,
-    add_local_repo, add_remote, apply_stash, batch_fetch_repos, branch_from_stash,
-    compare_revisions, continue_in_progress_op, create_worktree, delete_shelf,
-    detect_in_progress_op, discover_nested_repos_pruned, execute_cherry_pick,
-    execute_interactive_rebase, execute_merge, execute_reset, execute_revert,
+    ConflictResolution, DiffOptions, GitCommand, InProgressOpKind, MergeMode, NestedScanLimits,
+    OpRecoveryOutcome, RebaseAction, RegistryHandle, ResetMode, StashLayerKind, SubmoduleState,
+    WorktreeSyncOutcome, WorktreeSyncStrategy, abort_in_progress_op, add_local_repo, add_remote,
+    apply_stash, batch_fetch_repos, branch_from_stash, compare_revisions, continue_in_progress_op,
+    create_worktree, delete_shelf, detect_in_progress_op, discover_nested_repos_pruned,
+    execute_cherry_pick, execute_interactive_rebase, execute_merge, execute_reset, execute_revert,
     execute_sync_with_main_worktree, init_repository, inspect_lfs_status, inspect_stash_layers,
     list_remotes, list_shelves, list_stashes_detailed, list_worktrees_detailed,
     load_compare_file_diff, load_file_blame, load_file_gutter_diff, load_file_history,
     load_interactive_rebase_entries, load_multi_commit_file_diff, load_multi_commit_summary,
     load_shelf_file_diff, load_stash_layer_file_diff, load_three_way_conflict, lock_worktree,
-    parse_submodule_status, plan_sync_with_main_worktree, preview_merge,
-    preview_reset, prune_worktrees, remove_remote, remove_worktree, rename_remote,
-    resolve_conflict, restore_shelf, rollback_hunk_in_text, save_stash, set_remote_urls,
-    shelve_selected_files, unlock_worktree,
+    parse_submodule_status, plan_sync_with_main_worktree, preview_merge, preview_reset,
+    prune_worktrees, remove_remote, remove_worktree, rename_remote, resolve_conflict,
+    restore_shelf, rollback_hunk_in_text, save_stash, set_remote_urls, shelve_selected_files,
+    unlock_worktree,
 };
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(1);
@@ -603,10 +602,11 @@ fn multi_commit_history_blame_compare_gutter_markdown_and_repo_mgmt() {
         "# Title\n\nHello **world**\n\n- item 1\n\n```rust\nfn main() {}\n```\n",
         true,
     );
-    assert!(doc.blocks.iter().any(|b| matches!(
-        b,
-        gitrust_core::markdown::Block::Heading { level: 1, .. }
-    )));
+    assert!(
+        doc.blocks
+            .iter()
+            .any(|b| matches!(b, gitrust_core::markdown::Block::Heading { level: 1, .. }))
+    );
     assert!(doc.blocks.iter().any(|b| matches!(
         b,
         gitrust_core::markdown::Block::Code { language, .. } if language == "rust"
