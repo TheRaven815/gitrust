@@ -10,19 +10,25 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
 use crate::platform::resolve_nofollow_leaf;
+use crate::preferences::replace_file_atomic;
 use crate::runtime::repo_write_lock;
 use crate::worktree::{ResolvedGitDirs, resolve_git_dirs};
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Copies a Git index file into `dest` while preserving source `mtime` and permissions so Git's
-/// racy-git stat cache is never invalidated or fooled into missing working-tree edits.
+/// Copies a Git index file into `dest` while preserving source `mtime` and permissions best-effort
+/// so Git's racy-git stat cache is preserved without failing on WSL 9P, SMB, or FAT filesystems.
 fn write_index_copy(source: &Path, dest: &mut File) -> io::Result<()> {
     let mut src = File::open(source)?;
-    let meta = src.metadata()?;
+    let meta = src.metadata().ok();
     io::copy(&mut src, dest)?;
-    dest.set_modified(meta.modified()?)?;
-    dest.set_permissions(meta.permissions())
+    if let Some(meta) = meta {
+        if let Ok(mtime) = meta.modified() {
+            let _ = dest.set_modified(mtime);
+        }
+        let _ = dest.set_permissions(meta.permissions());
+    }
+    Ok(())
 }
 
 pub(crate) fn copy_index_preserving_mtime(source: &Path, destination: &Path) -> CoreResult<()> {
@@ -101,7 +107,7 @@ impl GitIndexLock {
         // Close the handle before renaming so Windows never hits ERROR_SHARING_VIOLATION.
         drop(self.file.take());
 
-        std::fs::rename(&self.lock_path, &self.real_index)
+        replace_file_atomic(&self.lock_path, &self.real_index)
             .map_err(|e| CoreError::io("atomically publishing .git/index.lock -> .git/index", e))?;
         self.published = true;
         Ok(())
@@ -250,12 +256,7 @@ impl Drop for ScratchIndexSession {
 
 /// Computes a fast FNV-1a 64-bit fingerprint over raw diff bytes for stale-preview protection.
 pub fn fingerprint_bytes(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &b in bytes {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
+    crate::git_cli::fnv1a64(bytes)
 }
 
 /// Shared deterministic `git diff` flags used by both [`crate::diff::load_working_diff`] and
@@ -289,7 +290,7 @@ pub fn load_raw_file_patch(
     load_raw_file_patch_in_dirs(&dirs, None, path, staged)
 }
 
-fn load_raw_file_patch_in_dirs(
+pub(crate) fn load_raw_file_patch_in_dirs(
     dirs: &ResolvedGitDirs,
     index_file: Option<&Path>,
     path: &str,
@@ -868,7 +869,7 @@ where
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let raw_diff = load_raw_file_patch(&dirs.worktree_root, path, false)?.ok_or_else(|| {
+    let raw_diff = load_raw_file_patch_in_dirs(&dirs, None, path, false)?.ok_or_else(|| {
         CoreError::invalid_input(format!("no unstaged diff available for `{path}`"))
     })?;
 

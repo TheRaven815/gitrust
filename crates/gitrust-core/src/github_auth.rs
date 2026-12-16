@@ -3,19 +3,29 @@
 //! URL builders.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
 use crate::git_env::resolve_git_executable;
 use crate::platform::configure_background_command;
+use crate::proxy::map_ureq_error;
+
+/// RFC 3986 unreserved characters stay literal; every other byte (including `/`, `#`, `?`, `%`,
+/// `&`, whitespace, and control characters) is percent-encoded so a single URL path segment or
+/// query parameter value cannot inject extra path segments, query strings, or fragments.
+const RFC3986_UNRESERVED_SET: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
 
 /// Default GitHub.com hostname.
 pub const DEFAULT_GITHUB_HOST: &str = "github.com";
@@ -463,13 +473,30 @@ impl std::fmt::Debug for DevicePollOutcome {
     }
 }
 
-pub(crate) fn build_http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(20))
-        .timeout_write(Duration::from_secs(15))
-        .user_agent("GitRust/0.1 (Pure-Rust Desktop Git Client)")
-        .build()
+static SHARED_GITHUB_AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+
+pub(crate) fn build_http_agent_for_url(url: &str) -> ureq::Agent {
+    const GITHUB_UA: &str = "GitRust/0.1 (Pure-Rust Desktop Git Client)";
+    if let Some(proxy_url) = crate::proxy::detect_system_proxy_for_url(url) {
+        return crate::proxy::build_agent_with_proxy(
+            Some(&proxy_url),
+            Duration::from_secs(10),
+            Duration::from_secs(20),
+            Some(Duration::from_secs(15)),
+            Some(GITHUB_UA),
+        );
+    }
+    SHARED_GITHUB_AGENT
+        .get_or_init(|| {
+            crate::proxy::build_agent_with_proxy(
+                None,
+                Duration::from_secs(10),
+                Duration::from_secs(20),
+                Some(Duration::from_secs(15)),
+                Some(GITHUB_UA),
+            )
+        })
+        .clone()
 }
 
 /// Initiates GitHub OAuth Device Flow (`POST {web_base}/login/device/code`).
@@ -487,7 +514,7 @@ pub fn request_device_code(
     }
     let scope_val = scope.unwrap_or(DEFAULT_OAUTH_SCOPE);
     let url = format!("{}/login/device/code", github_web_base(&norm_host));
-    let agent = build_http_agent();
+    let agent = build_http_agent_for_url(&url);
 
     let resp = agent
         .post(&url)
@@ -525,7 +552,7 @@ pub fn poll_device_access_token(
 ) -> CoreResult<DevicePollOutcome> {
     let norm_host = normalize_github_host(host)?;
     let url = format!("{}/login/oauth/access_token", github_web_base(&norm_host));
-    let agent = build_http_agent();
+    let agent = build_http_agent_for_url(&url);
 
     let resp = agent
         .post(&url)
@@ -599,7 +626,7 @@ pub fn verify_token_and_fetch_profile(host: &str, token: &str) -> CoreResult<Git
     }
 
     let url = format!("{}/user", github_api_base(&norm_host));
-    let agent = build_http_agent();
+    let agent = build_http_agent_for_url(&url);
     let resp = agent
         .get(&url)
         .set("Accept", "application/vnd.github+json")
@@ -1269,19 +1296,9 @@ pub fn github_compare_pr_url(
     url
 }
 
-/// Percent-encodes a URL query component safely (`RFC 3986` unreserved chars untouched).
+/// Percent-encodes a URL query component or path segment safely (`RFC 3986` unreserved chars untouched).
 pub(crate) fn encode_query_component(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for b in input.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else if b == b' ' {
-            out.push_str("%20");
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
+    utf8_percent_encode(input, RFC3986_UNRESERVED_SET).to_string()
 }
 
 fn encode_url_path_preserving_slashes(input: &str) -> String {
@@ -1337,60 +1354,13 @@ pub fn open_url_in_browser(url: &str) -> CoreResult<()> {
     }
 }
 
-pub(crate) fn map_ureq_error(err: ureq::Error) -> CoreError {
-    match err {
-        ureq::Error::Status(code, resp) => {
-            let body_text = resp.into_string().unwrap_or_default();
-            let detail = extract_github_error_message(&body_text).unwrap_or_else(|| {
-                let trimmed = body_text.trim();
-                let lower = trimmed.to_ascii_lowercase();
-                if trimmed.is_empty() {
-                    format!("HTTP {code}")
-                } else if lower.starts_with("<!doctype html") || lower.starts_with("<html") {
-                    if code == 404 {
-                        "HTTP 404: endpoint or OAuth Client ID not found".to_string()
-                    } else {
-                        format!("HTTP {code}: unexpected HTML error response from host")
-                    }
-                } else {
-                    trimmed.chars().take(240).collect()
-                }
-            });
-            if code == 401 || code == 403 {
-                CoreError::auth(format!("HTTP {code}: {detail}"))
-            } else {
-                CoreError::network(Some(code), detail)
-            }
-        }
-        ureq::Error::Transport(t) => CoreError::network(None, t.to_string()),
-    }
-}
-
-fn extract_github_error_message(body: &str) -> Option<String> {
-    let val: serde_json::Value = serde_json::from_str(body).ok()?;
-    let msg = val.get("message").and_then(serde_json::Value::as_str)?;
-    if let Some(errors) = val.get("errors").and_then(serde_json::Value::as_array) {
-        let extra: Vec<String> = errors
-            .iter()
-            .filter_map(|e| {
-                e.get("message")
-                    .and_then(serde_json::Value::as_str)
-                    .or_else(|| e.get("code").and_then(serde_json::Value::as_str))
-                    .map(str::to_string)
-            })
-            .collect();
-        if !extra.is_empty() {
-            return Some(format!("{msg} ({})", extra.join("; ")));
-        }
-    }
-    Some(msg.to_string())
-}
-
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
     use std::thread;
+
+    use crate::proxy::read_http_request;
 
     use super::*;
 
@@ -1718,38 +1688,5 @@ mod tests {
         // Direct API/web base calls must never echo non-loopback cleartext HTTP
         assert!(!github_api_base("http://evil.com").starts_with("http://"));
         assert!(!github_web_base("http://localhost:80@evil.com").starts_with("http://"));
-    }
-
-    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
-        let mut data = Vec::new();
-        let mut buf = [0u8; 2048];
-        let mut content_len: usize = 0;
-        let mut header_end: Option<usize> = None;
-
-        while let Ok(n) = stream.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            data.extend_from_slice(&buf[..n]);
-            if header_end.is_none()
-                && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
-            {
-                header_end = Some(pos + 4);
-                let hdr = String::from_utf8_lossy(&data[..pos]);
-                for line in hdr.lines() {
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.trim().eq_ignore_ascii_case("content-length")
-                    {
-                        content_len = v.trim().parse().unwrap_or(0);
-                    }
-                }
-            }
-            if let Some(end) = header_end
-                && data.len() >= end + content_len
-            {
-                break;
-            }
-        }
-        String::from_utf8_lossy(&data).into_owned()
     }
 }

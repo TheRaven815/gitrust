@@ -10,6 +10,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
+use std::fmt::Write as _;
+
 use gitrust_core::Locale;
 #[cfg(feature = "gui")]
 use gitrust_core::active_locale;
@@ -47,6 +49,7 @@ pub struct NoticeEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StatusBarEvent {
     OpenNoticeLog { errors_only: bool },
+    ResetZoom,
 }
 
 /// Collapses any newlines/tabs/repeated whitespace into a single line safe for the 22px status bar.
@@ -71,10 +74,10 @@ pub fn format_pull_summary(raw: &str, locale: Locale) -> String {
 
     for line in trimmed.lines() {
         let l = line.trim();
-        if let Some(rest) = l.strip_prefix("Updating ") {
-            if let Some(range) = rest.split_whitespace().next() {
-                updating_range = Some(range);
-            }
+        if let Some(rest) = l.strip_prefix("Updating ")
+            && let Some(range) = rest.split_whitespace().next()
+        {
+            updating_range = Some(range);
         }
         if l.contains("file changed") || l.contains("files changed") {
             for part in l.split(',') {
@@ -101,7 +104,7 @@ pub fn format_pull_summary(raw: &str, locale: Locale) -> String {
     if updating_range.is_some() || stat_files.is_some() {
         let mut out = String::from(base);
         if let Some(range) = updating_range {
-            out.push_str(&format!(" ({range})"));
+            let _ = write!(out, " ({range})");
         }
         if let Some(files) = stat_files {
             let files_part = match locale {
@@ -120,7 +123,7 @@ pub fn format_pull_summary(raw: &str, locale: Locale) -> String {
                 (None, Some(d)) => format!(" (-{d})"),
                 (None, None) => String::new(),
             };
-            out.push_str(&format!(" · {files_part}{diff_part}"));
+            let _ = write!(out, " · {files_part}{diff_part}");
         }
         return out;
     }
@@ -227,11 +230,11 @@ impl StatusBarState {
     pub fn remove_entry(&mut self, id: u64) -> bool {
         let before = self.entries.len();
         self.entries.retain(|e| e.id != id);
-        if self.entries.len() != before {
+        if self.entries.len() == before {
+            false
+        } else {
             self.recompute_counts();
             true
-        } else {
-            false
         }
     }
 
@@ -470,12 +473,9 @@ impl Render for HoveredHintBar {
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         this.set_hover_hint((*hovered).then(|| err_hover.clone()), cx);
                     }))
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|_this, _, _, cx| {
-                            cx.emit(StatusBarEvent::OpenNoticeLog { errors_only: true });
-                        }),
-                    )
+                    .on_click(cx.listener(|_this, _, _, cx| {
+                        cx.emit(StatusBarEvent::OpenNoticeLog { errors_only: true });
+                    }))
                     .child(render_ui_icon(UiIcon::Warning, 11.0, palette.danger.gpui()))
                     .child(err_label),
             );
@@ -504,12 +504,9 @@ impl Render for HoveredHintBar {
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         this.set_hover_hint((*hovered).then(|| notice_hover.clone()), cx);
                     }))
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|_this, _, _, cx| {
-                            cx.emit(StatusBarEvent::OpenNoticeLog { errors_only: false });
-                        }),
-                    )
+                    .on_click(cx.listener(|_this, _, _, cx| {
+                        cx.emit(StatusBarEvent::OpenNoticeLog { errors_only: false });
+                    }))
                     .child(render_ui_icon(UiIcon::Info, 11.0, palette.remote.gpui()))
                     .child(format!("{notice_count}")),
             );
@@ -542,14 +539,11 @@ impl Render for HoveredHintBar {
                     .h_full()
                     .overflow_hidden()
                     .when(has_entries, |el| {
-                        el.cursor_pointer().on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |_this, _, _, cx| {
-                                cx.emit(StatusBarEvent::OpenNoticeLog {
-                                    errors_only: last_is_error,
-                                });
-                            }),
-                        )
+                        el.cursor_pointer().on_click(cx.listener(move |_this, _, _, cx| {
+                            cx.emit(StatusBarEvent::OpenNoticeLog {
+                                errors_only: last_is_error,
+                            });
+                        }))
                     })
                     .child(
                         div()
@@ -576,15 +570,42 @@ impl Render for HoveredHintBar {
                     )
                     .child(bg_badge)
                     .child(badges)
-                    .child(
+                    .child({
+                        let zoom_reset_hint = {
+                            let sc = crate::keymap::format_keystroke_for_platform("secondary-0");
+                            if is_tr {
+                                format!("Yakınlaştırmayı %100'e sıfırla ({sc})")
+                            } else {
+                                format!("Reset zoom to 100% ({sc})")
+                            }
+                        };
                         div()
-                            .px(px(4.0))
+                            .id("status-zoom-badge")
+                            .px(px(5.0))
                             .py(px(0.5))
                             .rounded(px(3.0))
                             .bg(palette.card.gpui())
-                            .text_color(palette.muted.gpui())
-                            .child(format!("{}%", self.state.zoom_percent)),
-                    ),
+                            .border_1()
+                            .border_color(if self.state.zoom_percent == 100 {
+                                palette.border.gpui()
+                            } else {
+                                palette.active_border.gpui()
+                            })
+                            .hover(|s| s.bg(palette.hover.gpui()))
+                            .text_color(if self.state.zoom_percent == 100 {
+                                palette.muted.gpui()
+                            } else {
+                                palette.primary.gpui()
+                            })
+                            .cursor_pointer()
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                this.set_hover_hint((*hovered).then(|| zoom_reset_hint.clone()), cx);
+                            }))
+                            .on_click(cx.listener(|_this, _, _, cx| {
+                                cx.emit(StatusBarEvent::ResetZoom);
+                            }))
+                            .child(format!("{}%", self.state.zoom_percent))
+                    }),
             )
     }
 }

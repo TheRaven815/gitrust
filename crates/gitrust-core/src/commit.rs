@@ -5,12 +5,12 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::conflicts::detect_in_progress_op;
+use crate::conflicts::detect_in_progress_op_with_dirs;
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
 use crate::runtime::repo_write_lock;
 use crate::staging::{
-    GitIndexLock, build_multi_hunk_patch, copy_index_preserving_mtime, load_raw_file_patch,
+    GitIndexLock, build_multi_hunk_patch, copy_index_preserving_mtime, load_raw_file_patch_in_dirs,
 };
 use crate::status::{encode_nul_paths, read_working_tree_status};
 use crate::worktree::{ResolvedGitDirs, resolve_git_dirs};
@@ -167,7 +167,12 @@ pub struct CommitRequest {
 /// Rejects ordinary commits while a Merge, Rebase, Cherry-Pick, or Revert is in progress so
 /// users resolve or continue the active operation instead of corrupting state.
 pub fn ensure_ordinary_commit(repo_root: &Path) -> CoreResult<()> {
-    if let Some(op) = detect_in_progress_op(repo_root)? {
+    let dirs = resolve_git_dirs(repo_root)?;
+    ensure_ordinary_commit_with_dirs(&dirs)
+}
+
+pub(crate) fn ensure_ordinary_commit_with_dirs(dirs: &ResolvedGitDirs) -> CoreResult<()> {
+    if let Some(op) = detect_in_progress_op_with_dirs(dirs)? {
         return Err(CoreError::invalid_input(format!(
             "cannot create an ordinary commit while {} is in progress; finish or abort it first",
             op.kind.label_en()
@@ -178,8 +183,8 @@ pub fn ensure_ordinary_commit(repo_root: &Path) -> CoreResult<()> {
 
 /// Builds a lightweight pre-commit review summary without mutating repository state.
 pub fn prepare_commit_preview(repo_root: &Path, req: &CommitRequest) -> CoreResult<CommitPreview> {
-    ensure_ordinary_commit(repo_root)?;
     let dirs = resolve_git_dirs(repo_root)?;
+    ensure_ordinary_commit_with_dirs(&dirs)?;
     let status = read_working_tree_status(&dirs.worktree_root)?;
     let branch = status
         .branch
@@ -664,7 +669,7 @@ pub fn create_commit(repo_root: &Path, req: &CommitRequest) -> CoreResult<Commit
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    ensure_ordinary_commit(&dirs.worktree_root)?;
+    ensure_ordinary_commit_with_dirs(&dirs)?;
 
     let full_message = format_commit_message(&req.summary, &req.description, &req.co_authors);
     let scope = resolve_effective_scope(req);
@@ -818,7 +823,7 @@ pub fn create_commit(repo_root: &Path, req: &CommitRequest) -> CoreResult<Commit
                     "select at least one hunk to commit",
                 ));
             }
-            let raw = load_raw_file_patch(&dirs.worktree_root, &path, false)?.ok_or_else(|| {
+            let raw = load_raw_file_patch_in_dirs(&dirs, None, &path, false)?.ok_or_else(|| {
                 CoreError::invalid_input(format!("no unstaged hunks for `{path}`"))
             })?;
             let patch_bytes = build_multi_hunk_patch(&raw, &hunk_indices)?;
@@ -985,9 +990,9 @@ pub fn recent_commit_messages(
     Ok(items)
 }
 
-/// Undoes the most recent commit safely (`git reset --soft HEAD^`, or `git update-ref -d HEAD`
-/// for the root commit), keeping all changes staged and returning the undone commit's subject and
-/// body so the UI can refill the commit box automatically.
+/// Undoes the most recent commit safely (`git reset --soft HEAD^`, or `git update-ref -d <branch_ref>`
+/// for a root commit on a branch), keeping all changes staged and returning the undone commit's
+/// subject and body so the UI can refill the commit box automatically.
 pub fn undo_last_commit(repo_root: &Path) -> CoreResult<UndoneCommit> {
     let dirs = resolve_git_dirs(repo_root)?;
     let lock = repo_write_lock(&dirs.common_dir);
@@ -995,7 +1000,11 @@ pub fn undo_last_commit(repo_root: &Path) -> CoreResult<UndoneCommit> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+    ensure_ordinary_commit_with_dirs(&dirs)?;
+
     let head_info = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only()
         .args(["log", "-1", "--format=%H%x00%s%x00%b"])
         .run_stdout_string()?;
 
@@ -1011,18 +1020,38 @@ pub fn undo_last_commit(repo_root: &Path) -> CoreResult<UndoneCommit> {
     }
 
     let has_parent = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only()
         .args(["rev-parse", "--verify", "HEAD^"])
         .output()?
         .success();
 
     if has_parent {
         GitCommand::in_repo(&dirs.worktree_root)
+            .anchored_git_dir(&dirs.git_dir)
             .args(["reset", "--soft", "HEAD^"])
             .run_checked()?;
     } else {
-        // Root commit undo: delete HEAD ref while keeping index & working tree intact!
+        // Root commit undo: require a symbolic branch ref so we never delete `.git/HEAD` on a
+        // detached root commit (which would leave the repository invalid).
+        let sym_out = GitCommand::in_repo(&dirs.worktree_root)
+            .anchored_git_dir(&dirs.git_dir)
+            .read_only()
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .output()?;
+        let branch_ref = if sym_out.success() {
+            sym_out.stdout_lossy().trim().to_string()
+        } else {
+            String::new()
+        };
+        if branch_ref.is_empty() {
+            return Err(CoreError::invalid_input(
+                "cannot undo the root commit while HEAD is detached; switch to a branch first",
+            ));
+        }
         GitCommand::in_repo(&dirs.worktree_root)
-            .args(["update-ref", "-d", "HEAD"])
+            .anchored_git_dir(&dirs.git_dir)
+            .args(["update-ref", "-d", &branch_ref])
             .run_checked()?;
     }
 
@@ -1345,6 +1374,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn unified_batch_commit_handles_many_files_deletions_staged_only_and_utf8_paths() {
         let repo = create_test_repo("unified_batch_60");
         std::fs::write(repo.join("keep_del.txt"), "to delete full\n").expect("write keep_del");
@@ -1629,5 +1659,60 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn undo_last_commit_rejects_detached_root_and_in_progress_merge() {
+        // 1. Detached root commit must be rejected without deleting `.git/HEAD`.
+        let repo = create_test_repo("undo_detached_root");
+        GitCommand::in_repo(&repo)
+            .args(["checkout", "--detach", "HEAD"])
+            .run_checked()
+            .expect("detach HEAD");
+        let err = undo_last_commit(&repo).expect_err("detached root undo must be rejected");
+        assert!(err.to_string().contains("detached"));
+        assert!(
+            repo.join(".git").join("HEAD").is_file(),
+            ".git/HEAD must remain intact after rejected detached root undo"
+        );
+        // Switching back to branch allows root undo cleanly.
+        GitCommand::in_repo(&repo)
+            .args(["checkout", "main"])
+            .run_checked()
+            .expect("checkout main");
+        let undone = undo_last_commit(&repo).expect("root undo on branch succeeds");
+        assert_eq!(undone.summary, "chore: initial commit");
+        assert!(repo.join(".git").join("HEAD").is_file());
+        let _ = std::fs::remove_dir_all(&repo);
+
+        // 2. Active merge conflict must reject `undo_last_commit`.
+        let repo2 = create_test_repo("undo_in_progress_merge");
+        GitCommand::in_repo(&repo2)
+            .args(["checkout", "-b", "feat"])
+            .run_checked()
+            .expect("feat");
+        std::fs::write(repo2.join("base.txt"), "feat change\n").expect("write feat");
+        GitCommand::in_repo(&repo2)
+            .args(["commit", "-am", "feat change"])
+            .run_checked()
+            .expect("commit feat");
+        GitCommand::in_repo(&repo2)
+            .args(["checkout", "main"])
+            .run_checked()
+            .expect("main");
+        std::fs::write(repo2.join("base.txt"), "main change\n").expect("write main");
+        GitCommand::in_repo(&repo2)
+            .args(["commit", "-am", "main change"])
+            .run_checked()
+            .expect("commit main");
+        let merge_out = GitCommand::in_repo(&repo2)
+            .args(["merge", "feat"])
+            .output()
+            .expect("merge");
+        assert!(!merge_out.success(), "expected merge conflict");
+
+        let err2 = undo_last_commit(&repo2).expect_err("undo during merge must fail");
+        assert!(err2.to_string().contains("in progress"));
+        let _ = std::fs::remove_dir_all(&repo2);
     }
 }

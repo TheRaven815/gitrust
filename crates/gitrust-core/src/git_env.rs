@@ -362,17 +362,17 @@ struct GitRoutingTable {
 }
 
 impl GitRoutingTable {
-    fn resolve(&self, repo_dir: Option<&Path>) -> PathBuf {
+    fn resolve_override(&self, repo_dir: Option<&Path>) -> Option<PathBuf> {
         if let Some(executable) = repo_dir.and_then(|dir| self.repo_override(dir)) {
-            return executable.clone();
+            return Some(executable.clone());
         }
-        if let Some(global) = &self.global_override {
-            return global.clone();
-        }
-        locate_system_git()
+        self.global_override.clone()
     }
 
     fn repo_override(&self, repo: &Path) -> Option<&PathBuf> {
+        if self.repo_overrides.is_empty() {
+            return None;
+        }
         let key = normalize_prefix_key(repo);
         self.repo_overrides
             .iter()
@@ -399,10 +399,11 @@ fn routing_lock() -> &'static RwLock<GitRoutingTable> {
 
 /// Resolves the Git executable for `repo_dir` with zero disk I/O via longest-prefix match.
 pub fn resolve_git_executable(repo_dir: Option<&Path>) -> PathBuf {
-    match routing_lock().read() {
-        Ok(table) => table.resolve(repo_dir),
-        Err(poisoned) => poisoned.into_inner().resolve(repo_dir),
-    }
+    let override_path = match routing_lock().read() {
+        Ok(table) => table.resolve_override(repo_dir),
+        Err(poisoned) => poisoned.into_inner().resolve_override(repo_dir),
+    };
+    override_path.unwrap_or_else(locate_system_git)
 }
 
 /// Sets or clears the global custom `git` executable path.
@@ -512,17 +513,17 @@ mod tests {
             .sort_by_key(|a| std::cmp::Reverse(a.0.len()));
 
         assert_eq!(
-            table.resolve(Some(Path::new("/work/monorepo/sub/pkg"))),
-            PathBuf::from("/sub/git")
+            table.resolve_override(Some(Path::new("/work/monorepo/sub/pkg"))),
+            Some(PathBuf::from("/sub/git"))
         );
         assert_eq!(
-            table.resolve(Some(Path::new("/work/monorepo/other"))),
-            PathBuf::from("/mono/git")
+            table.resolve_override(Some(Path::new("/work/monorepo/other"))),
+            Some(PathBuf::from("/mono/git"))
         );
         // Must not partially match sibling folder name `/work/monorepo2`
         assert_eq!(
-            table.resolve(Some(Path::new("/work/monorepo2"))),
-            PathBuf::from("/global/git")
+            table.resolve_override(Some(Path::new("/work/monorepo2"))),
+            Some(PathBuf::from("/global/git"))
         );
     }
 

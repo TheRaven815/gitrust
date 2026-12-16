@@ -28,7 +28,7 @@ use crate::theme::{ColorToken, active_palette, author_avatar_color, author_initi
 #[cfg(feature = "gui")]
 use crate::workspace::CockpitWorkspace;
 #[cfg(feature = "gui")]
-use crate::workspace::model::{CenterTab, FileChangeStatus, InspectorDock, RefKind};
+use crate::workspace::model::{CenterTab, InspectorDock, RefKind};
 
 #[cfg(feature = "gui")]
 impl CockpitWorkspace {
@@ -41,7 +41,6 @@ impl CockpitWorkspace {
     ) -> impl IntoElement + use<> {
         let palette = active_palette();
         let strings = UiStrings::for_locale(active_locale());
-        let selected_commit = self.selected_commit().cloned();
         let is_dark = palette.resolved.is_dark();
 
         let dock_toggle_label = match dock {
@@ -84,9 +83,7 @@ impl CockpitWorkspace {
                             .text_size(px(11.0))
                             .text_color(palette.muted.gpui())
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.toggle_inspector_dock(cx)),
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_inspector_dock(cx)),
                             )
                             .child(dock_toggle_label),
                     )
@@ -104,10 +101,9 @@ impl CockpitWorkspace {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, _, cx| {
                                     this.layout.inspector_dock = InspectorDock::Hidden;
+                                    this.persist_layout_preferences();
                                     cx.notify();
                                 }),
                             )
@@ -134,17 +130,11 @@ impl CockpitWorkspace {
                 } else {
                     (0, 0, 0)
                 };
-            let m_files = div()
-                .id("inspector-multi-files-scroll")
-                .flex_1()
-                .min_h_0()
-                .p(px(6.0))
-                .overflow_hidden()
-                .child(build_virtual_list(
-                    "inspector-multi-files-vlist",
-                    file_cnt,
-                    &self.history.inspector_multi_files_list_state,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+            let m_files_vlist = build_virtual_list(
+                "inspector-multi-files-vlist",
+                file_cnt,
+                &self.history.inspector_multi_files_list_state,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                         let palette = active_palette();
                         let mut items = Vec::with_capacity(range.len());
                         let Some(summary) = this.history.multi_commit_summary.as_ref() else {
@@ -176,9 +166,7 @@ impl CockpitWorkspace {
                                         .justify_center()
                                         .gap(px(1.0))
                                         .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.open_multi_commit_file_diff(&fp, cx);
                                             }),
                                         )
@@ -198,7 +186,7 @@ impl CockpitWorkspace {
                                                         .min_w_0()
                                                         .flex_1()
                                                         .child(render_ui_icon(
-                                                            UiIcon::for_file_path(&f.path),
+                                                            icon.ui_icon,
                                                             13.0,
                                                             icon_color,
                                                         ))
@@ -263,6 +251,20 @@ impl CockpitWorkspace {
                         }
                         items
                     }),
+            );
+            let m_files = div()
+                .id("inspector-multi-files-scroll")
+                .flex_1()
+                .min_h_0()
+                .p(px(6.0))
+                .flex()
+                .overflow_hidden()
+                .child(self.wrap_virtual_list_scrollbar(
+                    "inspector-multi-files-scrollbar",
+                    &self.history.inspector_multi_files_list_state,
+                    m_files_vlist,
+                    38.0,
+                    cx,
                 ));
 
             // Batch cherry-pick replays oldest -> newest; batch revert stays newest -> oldest.
@@ -419,7 +421,7 @@ impl CockpitWorkspace {
                         ),
                 )
                 .child(m_files)
-        } else if let Some(commit) = selected_commit {
+        } else if let Some(commit) = self.selected_commit() {
             let avatar_bg = author_avatar_color(palette, &commit.author);
             let initials = author_initials(&commit.author);
             let sha_full = commit.sha.clone();
@@ -507,17 +509,7 @@ impl CockpitWorkspace {
                         };
                         let icon = icon_for_path(&file.path);
                         let icon_color = ColorToken::rgb(icon.hex_for_theme(is_dark)).gpui();
-                        let status_color = match file.status {
-                            FileChangeStatus::Added => palette.success.gpui(),
-                            FileChangeStatus::Deleted | FileChangeStatus::Conflicted => {
-                                palette.danger.gpui()
-                            }
-                            FileChangeStatus::Untracked => palette.warning.gpui(),
-                            FileChangeStatus::Modified
-                            | FileChangeStatus::Renamed
-                            | FileChangeStatus::Copied
-                            | FileChangeStatus::TypeChanged => palette.remote.gpui(),
-                        };
+                        let status_color = file.status.status_color(palette);
                         let is_active_file = this.center_tab == CenterTab::CommitDiff
                             && idx == this.history.selected_commit_file_idx;
                         let file_path = file.path.clone();
@@ -589,175 +581,132 @@ impl CockpitWorkspace {
                                                         ContextMenuItem::Header(
                                                             file_path_ctx.clone(),
                                                         ),
-                                                        ContextMenuItem::Action {
-                                                            id: CommandId::CherryPickCommitFile {
+                                                        ContextMenuItem::action(
+                                                            CommandId::CherryPickCommitFile {
                                                                 commit_sha: sha_ctx.clone(),
                                                                 path: file_path_ctx.clone(),
                                                                 parent_sha: parent_ctx.clone(),
                                                             },
-                                                            label: if is_tr {
+                                                            if is_tr {
                                                                 "Seçili Dosya Değişikliğini Cherry-Pick Yap"
-                                                                    .to_string()
                                                             } else {
                                                                 "Cherry-Pick File Changes to Working Tree"
-                                                                    .to_string()
                                                             },
-                                                            shortcut: None,
-                                                            danger: false,
-                                                            enabled: true,
-                                                            subtitle: None,
-                                                            checked: None,
-                                                        },
-                                                        ContextMenuItem::Action {
-                                                            id: CommandId::RevertCommitFile {
+                                                            None,
+                                                            false,
+                                                        ),
+                                                        ContextMenuItem::action(
+                                                            CommandId::RevertCommitFile {
                                                                 commit_sha: sha_ctx.clone(),
                                                                 path: file_path_ctx.clone(),
                                                                 parent_sha: parent_ctx.clone(),
                                                             },
-                                                            label: if is_tr {
+                                                            if is_tr {
                                                                 "Seçili Dosya Değişikliğini Revert Et"
-                                                                    .to_string()
                                                             } else {
                                                                 "Revert File Changes in Working Tree"
-                                                                    .to_string()
                                                             },
-                                                            shortcut: None,
-                                                            danger: false,
-                                                            enabled: true,
-                                                            subtitle: None,
-                                                            checked: None,
-                                                        },
-                                                        ContextMenuItem::Action {
-                                                            id: CommandId::GetFileFromRevision {
+                                                            None,
+                                                            false,
+                                                        ),
+                                                        ContextMenuItem::action(
+                                                            CommandId::GetFileFromRevision {
                                                                 commit_sha: sha_ctx.clone(),
                                                                 path: file_path_ctx.clone(),
                                                             },
-                                                            label: if is_tr {
+                                                            if is_tr {
                                                                 "Bu Revizyondaki Dosyayı Al (Get from Revision)..."
-                                                                    .to_string()
                                                             } else {
                                                                 "Get File from This Revision..."
-                                                                    .to_string()
                                                             },
-                                                            shortcut: None,
-                                                            danger: true,
-                                                            enabled: true,
-                                                            subtitle: None,
-                                                            checked: None,
-                                                        },
+                                                            None,
+                                                            true,
+                                                        ),
                                                         ContextMenuItem::Separator,
-                                                        ContextMenuItem::Action {
-                                                            id: CommandId::CompareRevisionFileWithLocal {
+                                                        ContextMenuItem::action(
+                                                            CommandId::CompareRevisionFileWithLocal {
                                                                 commit_sha: sha_ctx.clone(),
                                                                 path: file_path_ctx.clone(),
                                                                 before_commit: false,
                                                             },
-                                                            label: if is_tr {
+                                                            if is_tr {
                                                                 "Yerel Dosya ile Karşılaştır"
-                                                                    .to_string()
                                                             } else {
-                                                                "Compare with Local".to_string()
+                                                                "Compare with Local"
                                                             },
-                                                            shortcut: None,
-                                                            danger: false,
-                                                            enabled: true,
-                                                            subtitle: None,
-                                                            checked: None,
-                                                        },
-                                                        ContextMenuItem::Action {
-                                                            id: CommandId::CompareRevisionFileWithLocal {
+                                                            None,
+                                                            false,
+                                                        ),
+                                                        ContextMenuItem::action(
+                                                            CommandId::CompareRevisionFileWithLocal {
                                                                 commit_sha: sha_ctx.clone(),
                                                                 path: file_path_ctx.clone(),
                                                                 before_commit: true,
                                                             },
-                                                            label: if is_tr {
+                                                            if is_tr {
                                                                 "Commit Öncesini Yerel Dosya ile Karşılaştır"
-                                                                    .to_string()
                                                             } else {
                                                                 "Compare Before Commit with Local"
-                                                                    .to_string()
                                                             },
-                                                            shortcut: None,
-                                                            danger: false,
-                                                            enabled: true,
-                                                            subtitle: None,
-                                                            checked: None,
-                                                        },
-                                                        ContextMenuItem::Action {
-                                                            id: CommandId::OpenRepositoryFileVersion {
+                                                            None,
+                                                            false,
+                                                        ),
+                                                        ContextMenuItem::action(
+                                                            CommandId::OpenRepositoryFileVersion {
                                                                 commit_sha: sha_ctx.clone(),
                                                                 path: file_path_ctx.clone(),
                                                             },
-                                                            label: if is_tr {
+                                                            if is_tr {
                                                                 "Depo Sürümünü Aç (Salt Okunur)"
-                                                                    .to_string()
                                                             } else {
-                                                                "Open Repository Version".to_string()
+                                                                "Open Repository Version"
                                                             },
-                                                            shortcut: None,
-                                                            danger: false,
-                                                            enabled: true,
-                                                            subtitle: None,
-                                                            checked: None,
-                                                        },
-                                                        ContextMenuItem::Action {
-                                                            id: CommandId::CopyPatchFromCommitFile {
+                                                            None,
+                                                            false,
+                                                        ),
+                                                        ContextMenuItem::action(
+                                                            CommandId::CopyPatchFromCommitFile {
                                                                 commit_sha: sha_ctx.clone(),
                                                                 path: file_path_ctx.clone(),
                                                                 parent_sha: parent_ctx.clone(),
                                                             },
-                                                            label: if is_tr {
+                                                            if is_tr {
                                                                 "Yama (Patch) Oluştur & Panoya Kopyala"
-                                                                    .to_string()
                                                             } else {
                                                                 "Create Patch (Copy to Clipboard)"
-                                                                    .to_string()
                                                             },
-                                                            shortcut: None,
-                                                            danger: false,
-                                                            enabled: true,
-                                                            subtitle: None,
-                                                            checked: None,
-                                                        },
+                                                            None,
+                                                            false,
+                                                        ),
                                                     ];
                                                     if !is_merge_commit {
                                                         ctx_items.push(ContextMenuItem::Separator);
-                                                        ctx_items.push(ContextMenuItem::Action {
-                                                            id: CommandId::OpenExtractCommitFileDialog {
+                                                        ctx_items.push(ContextMenuItem::action(
+                                                            CommandId::OpenExtractCommitFileDialog {
                                                                 commit_sha: sha_ctx.clone(),
                                                                 path: file_path_ctx.clone(),
                                                             },
-                                                            label: if is_tr {
+                                                            if is_tr {
                                                                 "Değişikliği Ayrı Commit'e Ayır (Extract)..."
-                                                                    .to_string()
                                                             } else {
                                                                 "Extract Changes to Separate Commit..."
-                                                                    .to_string()
                                                             },
-                                                            shortcut: None,
-                                                            danger: false,
-                                                            enabled: true,
-                                                            subtitle: None,
-                                                            checked: None,
-                                                        });
-                                                        ctx_items.push(ContextMenuItem::Action {
-                                                            id: CommandId::DropCommitFile {
+                                                            None,
+                                                            false,
+                                                        ));
+                                                        ctx_items.push(ContextMenuItem::action(
+                                                            CommandId::DropCommitFile {
                                                                 commit_sha: sha_ctx.clone(),
                                                                 path: file_path_ctx.clone(),
                                                             },
-                                                            label: if is_tr {
+                                                            if is_tr {
                                                                 "Dosya Değişikliğini Commit'ten Düşür (Drop)..."
-                                                                    .to_string()
                                                             } else {
                                                                 "Drop Changes from Commit..."
-                                                                    .to_string()
                                                             },
-                                                            shortcut: None,
-                                                            danger: true,
-                                                            enabled: true,
-                                                            subtitle: None,
-                                                            checked: None,
-                                                        });
+                                                            None,
+                                                            true,
+                                                        ));
                                                     }
                                                     this.open_context_menu(x, y, ctx_items, cx);
                                                 },
@@ -780,7 +729,7 @@ impl CockpitWorkspace {
                                                         .flex_1()
                                                         .overflow_hidden()
                                                         .child(render_ui_icon(
-                                                            UiIcon::for_file_path(&file.path),
+                                                            icon.ui_icon,
                                                             13.5,
                                                             icon_color,
                                                         ))
@@ -870,16 +819,53 @@ impl CockpitWorkspace {
                 }),
             );
 
-            let parents_text = if commit.parents.is_empty() {
-                "root".to_string()
+            let mut parents_row = div().flex().flex_wrap().items_center().gap(px(4.0));
+            if commit.parents.is_empty() {
+                parents_row = parents_row.child(
+                    div()
+                        .font_family(crate::theme::active_code_font())
+                        .text_color(palette.muted.gpui())
+                        .child("root"),
+                );
             } else {
-                commit
-                    .parents
-                    .iter()
-                    .map(|p| p.chars().take(7).collect::<String>())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
+                for (p_idx, parent_sha) in commit.parents.iter().enumerate() {
+                    let short_p: String = parent_sha.chars().take(7).collect();
+                    let full_p = parent_sha.clone();
+                    let sb_parent = self.status_bar.clone();
+                    let hover_msg = if is_tr {
+                        format!("Ebeveyn commit'e git: {short_p}")
+                    } else {
+                        format!("Jump to parent commit {short_p}")
+                    };
+                    parents_row = parents_row.child(
+                        div()
+                            .id(("insp-parent-jump", p_idx))
+                            .px(px(5.0))
+                            .py(px(0.5))
+                            .rounded(px(3.0))
+                            .bg(palette.card.gpui())
+                            .border_1()
+                            .border_color(palette.border.gpui())
+                            .hover(|s| {
+                                s.bg(palette.hover.gpui())
+                                    .border_color(palette.active_border.gpui())
+                            })
+                            .font_family(crate::theme::active_code_font())
+                            .text_size(px(10.0))
+                            .text_color(palette.primary.gpui())
+                            .cursor_pointer()
+                            .on_hover(move |hovered, _, cx| {
+                                let hint = hovered.then(|| hover_msg.clone());
+                                sb_parent.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.jump_to_commit_sha(&full_p, cx);
+                                }),
+                            )
+                            .child(short_p),
+                    );
+                }
+            }
 
             let sha_actions = commit.sha.clone();
             let mut containing_row = div().flex().flex_wrap().gap(px(3.0));
@@ -898,6 +884,26 @@ impl CockpitWorkspace {
                         .child(br.clone()),
                 );
             }
+            if commit.containing_branches.len() > 12 {
+                let extra = commit.containing_branches.len() - 12;
+                containing_row = containing_row.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(0.5))
+                        .rounded(px(3.0))
+                        .bg(palette.chrome.gpui())
+                        .border_1()
+                        .border_color(palette.border.gpui())
+                        .text_size(px(10.0))
+                        .font_family(crate::theme::active_code_font())
+                        .text_color(palette.subtle.gpui())
+                        .child(if is_tr {
+                            format!("+{extra} dal")
+                        } else {
+                            format!("+{extra} more")
+                        }),
+                );
+            }
             for tg in commit.containing_tags.iter().take(8) {
                 containing_row = containing_row.child(
                     div()
@@ -911,6 +917,26 @@ impl CockpitWorkspace {
                         .font_family(crate::theme::active_code_font())
                         .text_color(palette.warning.gpui())
                         .child(format!("tag:{tg}")),
+                );
+            }
+            if commit.containing_tags.len() > 8 {
+                let extra = commit.containing_tags.len() - 8;
+                containing_row = containing_row.child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(0.5))
+                        .rounded(px(3.0))
+                        .bg(palette.chrome.gpui())
+                        .border_1()
+                        .border_color(palette.border.gpui())
+                        .text_size(px(10.0))
+                        .font_family(crate::theme::active_code_font())
+                        .text_color(palette.warning.gpui())
+                        .child(if is_tr {
+                            format!("+{extra} etiket")
+                        } else {
+                            format!("+{extra} tags")
+                        }),
                 );
             }
             let has_containing =
@@ -958,12 +984,14 @@ impl CockpitWorkspace {
                             palette.muted.gpui()
                         })
                         .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, _, cx| {
                                 this.history.selected_commit_parent_idx = None;
                                 this.history.selected_commit_file_idx = 0;
-                                cx.notify();
+                                if this.center_tab == CenterTab::CommitDiff {
+                                    this.reload_active_diff(true, cx);
+                                } else {
+                                    cx.notify();
+                                }
                             }),
                         )
                         .child(if is_tr { "Birleşik" } else { "Combined" }),
@@ -996,9 +1024,7 @@ impl CockpitWorkspace {
                                 palette.muted.gpui()
                             })
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                     this.history.selected_commit_parent_idx = Some(p_idx);
                                     this.history.selected_commit_file_idx = 0;
                                     if this.center_tab == CenterTab::CommitDiff {
@@ -1096,9 +1122,7 @@ impl CockpitWorkspace {
                                 .text_size(px(10.5))
                                 .text_color(palette.primary.gpui())
                                 .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             sha_full.clone(),
                                         ));
@@ -1155,9 +1179,7 @@ impl CockpitWorkspace {
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(palette.primary.gpui())
                                         .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
+                                        .on_click(cx.listener(move |this, _, _, cx| {
                                                 if this
                                                     .history
                                                     .expanded_commit_body_sha
@@ -1219,9 +1241,7 @@ impl CockpitWorkspace {
                                     palette.text.gpui()
                                 })
                                 .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                         this.center_tab = CenterTab::CommitDiff;
                                         if this.active_commit_diff.is_none() {
                                             this.reload_active_diff(true, cx);
@@ -1250,9 +1270,7 @@ impl CockpitWorkspace {
                                     .text_size(px(11.0))
                                     .text_color(palette.primary.gpui())
                                     .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                             this.execute_command(
                                                 CommandId::ViewCommitOnGitHub,
                                                 window,
@@ -1295,83 +1313,62 @@ impl CockpitWorkspace {
                                             } else {
                                                 "COMMIT ACTIONS".to_string()
                                             }),
-                                            ContextMenuItem::Action {
-                                                id: CommandId::OpenSmartPushDialog(Some(
-                                                    sha.clone(),
-                                                )),
-                                                label: if is_tr {
-                                                    "Bu Commit'e Kadar Push...".to_string()
+                                            ContextMenuItem::action(
+                                                CommandId::OpenSmartPushDialog(Some(sha.clone())),
+                                                if is_tr {
+                                                    "Bu Commit'e Kadar Push..."
                                                 } else {
-                                                    "Push Up to Here...".to_string()
+                                                    "Push Up to Here..."
                                                 },
-                                                shortcut: None,
-                                                danger: false,
-                                                enabled: true,
-                                                subtitle: None,
-                                                checked: None,
-                                            },
-                                            ContextMenuItem::Action {
-                                                id: CommandId::OpenCherryPickDialog(vec![
-                                                    sha.clone(),
-                                                ]),
-                                                label: if is_tr {
-                                                    "Cherry-pick Uygula...".to_string()
+                                                None,
+                                                false,
+                                            ),
+                                            ContextMenuItem::action(
+                                                CommandId::OpenCherryPickDialog(vec![sha.clone()]),
+                                                if is_tr {
+                                                    "Cherry-pick Uygula..."
                                                 } else {
-                                                    "Cherry-pick Commit...".to_string()
+                                                    "Cherry-pick Commit..."
                                                 },
-                                                shortcut: None,
-                                                danger: false,
-                                                enabled: true,
-                                                subtitle: None,
-                                                checked: None,
-                                            },
-                                            ContextMenuItem::Action {
-                                                id: CommandId::OpenRevertDialog(vec![sha.clone()]),
-                                                label: if is_tr {
-                                                    "Geri Al (Revert)...".to_string()
+                                                None,
+                                                false,
+                                            ),
+                                            ContextMenuItem::action(
+                                                CommandId::OpenRevertDialog(vec![sha.clone()]),
+                                                if is_tr {
+                                                    "Geri Al (Revert)..."
                                                 } else {
-                                                    "Revert Commit...".to_string()
+                                                    "Revert Commit..."
                                                 },
-                                                shortcut: None,
-                                                danger: false,
-                                                enabled: true,
-                                                subtitle: None,
-                                                checked: None,
-                                            },
+                                                None,
+                                                false,
+                                            ),
                                             ContextMenuItem::Separator,
                                             ContextMenuItem::Header(if is_tr {
                                                 "GEÇMİŞİ DÜZENLE".to_string()
                                             } else {
                                                 "REWRITE HISTORY".to_string()
                                             }),
-                                            ContextMenuItem::Action {
-                                                id: CommandId::OpenInteractiveRebaseDialog(
-                                                    sha.clone(),
-                                                ),
-                                                label: if is_tr {
-                                                    "Etkileşimli Rebase (Rebase -i)...".to_string()
+                                            ContextMenuItem::action(
+                                                CommandId::OpenInteractiveRebaseDialog(sha.clone()),
+                                                if is_tr {
+                                                    "Etkileşimli Rebase (Rebase -i)..."
                                                 } else {
-                                                    "Interactive Rebase (Rebase -i)...".to_string()
+                                                    "Interactive Rebase (Rebase -i)..."
                                                 },
-                                                shortcut: None,
-                                                danger: false,
-                                                enabled: true,
-                                                subtitle: None,
-                                                checked: None,
-                                            },
-                                            ContextMenuItem::Action {
-                                                id: CommandId::OpenResetDialog(sha),
-                                                label: if is_tr {
-                                                    "Bu Commit'e Sıfırla (Reset)...".to_string()
+                                                None,
+                                                false,
+                                            ),
+                                            ContextMenuItem::action(
+                                                CommandId::OpenResetDialog(sha),
+                                                if is_tr {
+                                                    "Bu Commit'e Sıfırla (Reset)..."
                                                 } else {
-                                                    "Reset Branch to Here...".to_string()
+                                                    "Reset Branch to Here..."
                                                 },
-                                                shortcut: None,
-                                                danger: true,
-                                                enabled: true,
-                                                subtitle: None,
-                                                checked: None,
-                                            },
+                                                None,
+                                                true,
+                                            ),
                                         ];
                                         let x: f32 = ev.position.x.into();
                                         let y: f32 = ev.position.y.into();
@@ -1403,9 +1400,7 @@ impl CockpitWorkspace {
                                     .text_color(palette.subtle.gpui())
                                     .hover(|s| s.text_color(palette.text.gpui()))
                                     .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, _, cx| {
                                             this.history.inspector_details_expanded =
                                                 !this.history.inspector_details_expanded;
                                             cx.notify();
@@ -1447,14 +1442,7 @@ impl CockpitWorkspace {
                                                             strings.inspector_parents
                                                         )),
                                                 )
-                                                .child(
-                                                    div()
-                                                        .font_family(
-                                                            crate::theme::active_code_font(),
-                                                        )
-                                                        .text_color(palette.muted.gpui())
-                                                        .child(parents_text),
-                                                ),
+                                                .child(parents_row),
                                         )
                                         .when(has_containing, |c| {
                                             c.child(
@@ -1564,6 +1552,7 @@ impl CockpitWorkspace {
                         .flex_1()
                         .min_h_0()
                         .p(px(6.0))
+                        .flex()
                         .overflow_hidden()
                         .child(if displayed_files_count == 0 {
                             div()
@@ -1577,7 +1566,14 @@ impl CockpitWorkspace {
                                 })
                                 .into_any_element()
                         } else {
-                            files_vlist.into_any_element()
+                            self.wrap_virtual_list_scrollbar(
+                                "inspector-files-scrollbar",
+                                &self.history.inspector_files_list_state,
+                                files_vlist,
+                                38.0,
+                                cx,
+                            )
+                            .into_any_element()
                         }),
                 );
 

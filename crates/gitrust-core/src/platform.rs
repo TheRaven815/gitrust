@@ -346,17 +346,24 @@ pub fn resolve_new_target_inside_root(repo_root: &Path, rel_path: &str) -> CoreR
 
 /// Safely checks (without following symlinks/junctions) whether `dir` itself or any nested
 /// subdirectory contains a `.git` entry (preventing destructive `remove_dir_all` on nested repos).
+///
+/// Fails closed: if the directory tree exceeds the traversal budget (`2_048` directories), returns
+/// `true` so callers never destructively delete or move an unverified subtree.
 pub fn contains_nested_git(dir: &Path) -> bool {
     const MAX_DIRS_TO_CHECK: usize = 2_048;
+    contains_nested_git_with_limit(dir, MAX_DIRS_TO_CHECK)
+}
+
+fn contains_nested_git_with_limit(dir: &Path, max_dirs: usize) -> bool {
     let mut queue = std::collections::VecDeque::new();
     queue.push_back(dir.to_path_buf());
     let mut visited = 0usize;
 
     while let Some(current) = queue.pop_front() {
-        if visited >= MAX_DIRS_TO_CHECK {
-            // Fail closed: if an untracked tree is huge, check immediate `.git` and assume unsafe
-            // only if we already found one; otherwise stop scanning cleanly.
-            break;
+        if visited >= max_dirs {
+            // Fail closed: we could not finish verifying the full subtree, so treat it as
+            // potentially containing a nested repository rather than allowing destructive ops.
+            return true;
         }
         visited += 1;
 
@@ -387,6 +394,44 @@ pub fn contains_nested_git(dir: &Path) -> bool {
     }
 
     false
+}
+
+/// Directories skipped during nested repository scans and project file searches
+/// to avoid slow or redundant traversals through build artifacts and dependencies.
+pub const IGNORED_SCAN_DIRS: &[&str] = &[
+    ".git",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "__pycache__",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".cargo",
+    "vendor",
+    "bower_components",
+    "out",
+    "bin",
+    "obj",
+    "coverage",
+    "Pods",
+    "DerivedData",
+    "CMakeFiles",
+    "site-packages",
+    "__pypackages__",
+    "dist-newstyle",
+    "bazel-out",
+    "_build",
+];
+
+/// Returns `true` if `name` matches any directory in [`IGNORED_SCAN_DIRS`] (ASCII case-insensitive).
+#[must_use]
+pub fn is_ignored_dir_name(name: &str) -> bool {
+    IGNORED_SCAN_DIRS
+        .iter()
+        .any(|ignored| name.eq_ignore_ascii_case(ignored))
 }
 
 /// Supported external terminal presets for opening a repository directory safely.
@@ -1177,12 +1222,25 @@ fn command_exists_in_dirs(dirs: &[PathBuf], binary: impl AsRef<OsStr>) -> bool {
     dirs.iter().any(|dir| dir.join(bin).is_file())
 }
 
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
 /// Checks whether an executable name exists on the current `PATH` without spawning a subprocess.
 pub fn command_exists_in_path(binary: impl AsRef<OsStr>) -> bool {
     let bin = binary.as_ref();
     for dir in std::env::split_paths(crate::git_env::enriched_path()) {
         let candidate = dir.join(bin);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return true;
         }
     }
@@ -1353,6 +1411,13 @@ mod tests {
 
         assert!(!contains_nested_git(&root.join("clean_dir")));
         assert!(contains_nested_git(&root.join("nested_dir")));
+
+        // Exceeding the traversal budget must fail closed (`true`) rather than silently
+        // allowing destructive operations on an unverified directory tree.
+        std::fs::create_dir_all(root.join("clean_dir/sub/a")).expect("mkdir a");
+        std::fs::create_dir_all(root.join("clean_dir/sub/b")).expect("mkdir b");
+        assert!(contains_nested_git_with_limit(&root.join("clean_dir"), 2));
+        assert!(!contains_nested_git_with_limit(&root.join("clean_dir"), 10));
 
         let _ = std::fs::remove_dir_all(&root);
     }

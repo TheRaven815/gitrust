@@ -232,6 +232,18 @@ impl FileChangeStatus {
         }
     }
 
+    #[cfg(feature = "gui")]
+    pub fn status_color(self, palette: &crate::theme::ThemePalette) -> gpui::Rgba {
+        match self {
+            Self::Added => palette.success.gpui(),
+            Self::Deleted | Self::Conflicted => palette.danger.gpui(),
+            Self::Untracked => palette.warning.gpui(),
+            Self::Modified | Self::Renamed | Self::Copied | Self::TypeChanged => {
+                palette.remote.gpui()
+            }
+        }
+    }
+
     pub const fn from_core(kind: FileStatusKind) -> Self {
         match kind {
             FileStatusKind::Modified => Self::Modified,

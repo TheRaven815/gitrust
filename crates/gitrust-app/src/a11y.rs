@@ -78,10 +78,21 @@ impl A11yMeta {
         let label = self.label(locale);
         let hint = self.hint(locale);
         match self.shortcut {
-            Some(sc) => format!("[{role}] {label} — {hint} ({sc})"),
+            Some(sc) => {
+                let formatted = format_a11y_shortcut(sc);
+                format!("[{role}] {label} — {hint} ({formatted})")
+            }
             None => format!("[{role}] {label} — {hint}"),
         }
     }
+}
+
+fn format_a11y_shortcut(spec: &str) -> String {
+    if let Some((start, end)) = spec.split_once("..") {
+        let formatted_start = crate::keymap::format_keystroke_for_platform(start);
+        return format!("{formatted_start}..{end}");
+    }
+    crate::keymap::format_keystroke_for_platform(spec)
 }
 
 /// Ordered keyboard focus landmarks traversed by `Tab` / `Shift+Tab`.
@@ -121,7 +132,7 @@ impl FocusZone {
                 label_tr: "Depo Değiştirici",
                 hint_en: "Press Enter to open repository picker",
                 hint_tr: "Depo seçiciyi açmak için Enter'a basın",
-                shortcut: Some("Ctrl+O"),
+                shortcut: Some("secondary-o"),
             },
             Self::TopBarBranchPicker => A11yMeta {
                 role: A11yRole::Button,
@@ -129,7 +140,7 @@ impl FocusZone {
                 label_tr: "Branch Değiştirici",
                 hint_en: "Press Enter to switch or filter branches",
                 hint_tr: "Branch değiştirmek veya filtrelemek için Enter'a basın",
-                shortcut: Some("Ctrl+T"),
+                shortcut: Some("secondary-t"),
             },
             Self::TopBarSyncControls => A11yMeta {
                 role: A11yRole::Toolbar,
@@ -137,7 +148,7 @@ impl FocusZone {
                 label_tr: "Uzak Senkronizasyon Araç Çubuğu",
                 hint_en: "Press Enter to fetch active repository",
                 hint_tr: "Aktif depoyu fetch etmek için Enter'a basın",
-                shortcut: Some("Ctrl+Shift+K"),
+                shortcut: None,
             },
             Self::ActivityRail => A11yMeta {
                 role: A11yRole::Navigation,
@@ -153,7 +164,7 @@ impl FocusZone {
                 label_tr: "Kenar Çubuğu Sekmeleri",
                 hint_en: "Press Enter to cycle Repos, Changes, Worktrees, Stash, PRs",
                 hint_tr: "Depolar, Değişiklik, Worktree, Stash, PR sekmeleri için Enter'a basın",
-                shortcut: Some("Ctrl+1..5"),
+                shortcut: Some("secondary-1..5"),
             },
             Self::SidebarList => A11yMeta {
                 role: A11yRole::Tree,
@@ -161,7 +172,7 @@ impl FocusZone {
                 label_tr: "Kenar Çubuğu Gezgini",
                 hint_en: "Use arrow keys to navigate items, Enter to open",
                 hint_tr: "Öğeler arasında gezinmek için ok tuşlarını, açmak için Enter'ı kullanın",
-                shortcut: Some("Ctrl+\\"),
+                shortcut: Some("secondary-\\"),
             },
             Self::CenterTabStrip => A11yMeta {
                 role: A11yRole::TabList,
@@ -169,7 +180,7 @@ impl FocusZone {
                 label_tr: "Çalışma Alanı Sekmeleri",
                 hint_en: "Press Enter to cycle Log, Changes, Diff, Files, Conflicts, Compare",
                 hint_tr: "Geçmiş, Değişiklik, Diff, Dosyalar, Çakışma ve Karşılaştır için Enter",
-                shortcut: Some("Ctrl+L"),
+                shortcut: Some("secondary-l"),
             },
             Self::CenterMainPane => A11yMeta {
                 role: A11yRole::Region,
@@ -177,7 +188,7 @@ impl FocusZone {
                 label_tr: "Ana Çalışma Alanı Paneli",
                 hint_en: "Commit history, diff viewer, conflict resolver, and editor",
                 hint_tr: "Commit geçmişi, diff görüntüleyici, çakışma çözücü ve editör",
-                shortcut: Some("Ctrl+K"),
+                shortcut: Some("secondary-k"),
             },
             Self::InspectorPanel => A11yMeta {
                 role: A11yRole::Region,
@@ -189,6 +200,14 @@ impl FocusZone {
             },
         }
     }
+}
+
+/// Effective visibility of optional cockpit panels for focus-ring traversal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FocusPanelVisibility {
+    pub sidebar_visible: bool,
+    pub center_tabs_visible: bool,
+    pub inspector_visible: bool,
 }
 
 /// Tracks active keyboard focus landmark and visible focus-ring state.
@@ -212,7 +231,16 @@ impl FocusOrderState {
 
     /// Advances focus to the next visible landmark (`Tab`).
     pub fn step_next(&mut self, sidebar_visible: bool, inspector_visible: bool) -> FocusZone {
-        let zones = visible_zones(sidebar_visible, inspector_visible);
+        self.step_next_for(FocusPanelVisibility {
+            sidebar_visible,
+            center_tabs_visible: true,
+            inspector_visible,
+        })
+    }
+
+    /// Advances focus to the next visible landmark (`Tab`) using full panel visibility flags.
+    pub fn step_next_for(&mut self, visibility: FocusPanelVisibility) -> FocusZone {
+        let zones = visible_zones_for(visibility);
         let next = match self
             .active_zone
             .and_then(|z| zones.iter().position(|&c| c == z))
@@ -227,7 +255,16 @@ impl FocusOrderState {
 
     /// Moves focus to the previous visible landmark (`Shift+Tab`).
     pub fn step_prev(&mut self, sidebar_visible: bool, inspector_visible: bool) -> FocusZone {
-        let zones = visible_zones(sidebar_visible, inspector_visible);
+        self.step_prev_for(FocusPanelVisibility {
+            sidebar_visible,
+            center_tabs_visible: true,
+            inspector_visible,
+        })
+    }
+
+    /// Moves focus to the previous visible landmark (`Shift+Tab`) using full panel visibility flags.
+    pub fn step_prev_for(&mut self, visibility: FocusPanelVisibility) -> FocusZone {
+        let zones = visible_zones_for(visibility);
         let prev = match self
             .active_zone
             .and_then(|z| zones.iter().position(|&c| c == z))
@@ -241,16 +278,26 @@ impl FocusOrderState {
     }
 }
 
-fn visible_zones(sidebar_visible: bool, inspector_visible: bool) -> Vec<FocusZone> {
+fn visible_zones_for(visibility: FocusPanelVisibility) -> Vec<FocusZone> {
     FocusZone::ALL
         .iter()
         .copied()
         .filter(|zone| match zone {
-            FocusZone::SidebarTabs | FocusZone::SidebarList => sidebar_visible,
-            FocusZone::InspectorPanel => inspector_visible,
+            FocusZone::SidebarTabs | FocusZone::SidebarList => visibility.sidebar_visible,
+            FocusZone::CenterTabStrip => visibility.center_tabs_visible,
+            FocusZone::InspectorPanel => visibility.inspector_visible,
             _ => true,
         })
         .collect()
+}
+
+#[cfg(test)]
+fn visible_zones(sidebar_visible: bool, inspector_visible: bool) -> Vec<FocusZone> {
+    visible_zones_for(FocusPanelVisibility {
+        sidebar_visible,
+        center_tabs_visible: true,
+        inspector_visible,
+    })
 }
 
 #[cfg(test)]
@@ -332,5 +379,43 @@ mod tests {
         assert_eq!(visible_zones(true, false).len(), 8);
         assert_eq!(visible_zones(false, true).len(), 7);
         assert_eq!(visible_zones(false, false).len(), 6);
+
+        let settings_vis = FocusPanelVisibility {
+            sidebar_visible: false,
+            center_tabs_visible: false,
+            inspector_visible: false,
+        };
+        let mut state = FocusOrderState::default();
+        let mut visited = Vec::new();
+        for _ in 0..5 {
+            visited.push(state.step_next_for(settings_vis));
+        }
+        assert_eq!(visited.len(), 5);
+        assert!(!visited.contains(&FocusZone::SidebarTabs));
+        assert!(!visited.contains(&FocusZone::SidebarList));
+        assert!(!visited.contains(&FocusZone::CenterTabStrip));
+        assert!(!visited.contains(&FocusZone::InspectorPanel));
+        assert_eq!(
+            state.step_next_for(settings_vis),
+            FocusZone::TopBarRepoPicker
+        );
+    }
+
+    #[test]
+    fn sync_controls_a11y_does_not_misreport_push_shortcut_and_formats_platform_keys() {
+        let sync = FocusZone::TopBarSyncControls.a11y();
+        assert_eq!(sync.shortcut, None);
+        assert!(!sync.announcement(Locale::En).contains("Shift+K"));
+
+        let repo_ann = FocusZone::TopBarRepoPicker.a11y().announcement(Locale::En);
+        let expected_key = crate::keymap::format_keystroke_for_platform("secondary-o");
+        assert!(repo_ann.contains(&expected_key), "got: {repo_ann}");
+
+        let tabs_ann = FocusZone::SidebarTabs.a11y().announcement(Locale::Tr);
+        let expected_tab_start = crate::keymap::format_keystroke_for_platform("secondary-1");
+        assert!(
+            tabs_ann.contains(&format!("{expected_tab_start}..5")),
+            "got: {tabs_ann}"
+        );
     }
 }

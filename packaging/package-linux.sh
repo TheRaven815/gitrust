@@ -15,9 +15,14 @@ OUT_DIR="${4:-dist}"
 CLEAN_VERSION="${VERSION#v}"
 CLEAN_VERSION="${CLEAN_VERSION#V}"
 DEB_ARCH="amd64"
-if [[ "${ARCH}" == "arm64" ]]; then
+APPIMAGE_ARCH="x86_64"
+if [[ "${ARCH}" == "arm64" || "${ARCH}" == "aarch64" ]]; then
   DEB_ARCH="arm64"
+  APPIMAGE_ARCH="aarch64"
+elif [[ "${ARCH}" != "x64" && "${ARCH}" != "x86_64" ]]; then
+  APPIMAGE_ARCH="${ARCH}"
 fi
+LOGO_PNG="${ROOT_DIR}/crates/gitrust-app/assets/gitrust-logo.png"
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
@@ -61,10 +66,15 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   rm -rf "${DEB_STAGE}"
   mkdir -p "${DEB_STAGE}/DEBIAN" \
            "${DEB_STAGE}/usr/bin" \
-           "${DEB_STAGE}/usr/share/applications"
+           "${DEB_STAGE}/usr/share/applications" \
+           "${DEB_STAGE}/usr/share/icons/hicolor/256x256/apps"
 
   cp "${BIN_PATH}" "${DEB_STAGE}/usr/bin/gitrust"
   chmod 755 "${DEB_STAGE}/usr/bin/gitrust"
+  if [[ -f "${LOGO_PNG}" ]]; then
+    cp "${LOGO_PNG}" "${DEB_STAGE}/usr/share/icons/hicolor/256x256/apps/gitrust.png"
+    chmod 644 "${DEB_STAGE}/usr/share/icons/hicolor/256x256/apps/gitrust.png"
+  fi
 
   cat > "${DEB_STAGE}/DEBIAN/control" <<EOF
 Package: gitrust
@@ -72,7 +82,9 @@ Version: ${CLEAN_VERSION}
 Section: devel
 Priority: optional
 Architecture: ${DEB_ARCH}
-Maintainer: GitRust Contributors <dev@example.com>
+Depends: git, libc6, libfontconfig1, libfreetype6, libxkbcommon0, libwayland-client0 | libx11-6, libvulkan1
+Homepage: https://github.com/TheRaven815/gitrust
+Maintainer: GitRust Maintainers <gitrust@users.noreply.github.com>
 Description: GPU-accelerated native Rust desktop Git client (Wayland & X11)
 EOF
 
@@ -81,6 +93,7 @@ EOF
 Name=GitRust
 Comment=GPU-accelerated native Rust desktop Git client
 Exec=/usr/bin/gitrust
+Icon=gitrust
 Terminal=false
 Type=Application
 Categories=Development;RevisionControl;
@@ -115,17 +128,24 @@ Type=Application
 Categories=Development;RevisionControl;
 EOF
 
-# Minimal vector icon so AppImage builds cleanly without external assets
-cat > "${APPDIR}/gitrust.svg" <<'EOF'
+# Copy the real GitRust icon for AppImage (with SVG fallback only if PNG is unavailable)
+if [[ -f "${LOGO_PNG}" ]]; then
+  mkdir -p "${APPDIR}/usr/share/icons/hicolor/256x256/apps"
+  cp "${LOGO_PNG}" "${APPDIR}/gitrust.png"
+  cp "${LOGO_PNG}" "${APPDIR}/.DirIcon"
+  cp "${LOGO_PNG}" "${APPDIR}/usr/share/icons/hicolor/256x256/apps/gitrust.png"
+else
+  cat > "${APPDIR}/gitrust.svg" <<'EOF'
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <rect width="64" height="64" rx="14" fill="#10B981"/>
   <text x="32" y="42" text-anchor="middle" font-family="monospace" font-weight="bold" font-size="28" fill="#041E15">GR</text>
 </svg>
 EOF
+fi
 
 if command -v appimagetool >/dev/null 2>&1; then
   APPIMAGE_PATH="${ABS_OUT}/gitrust-${CLEAN_VERSION}-linux-${ARCH}.AppImage"
-  ARCH="$(uname -m)" appimagetool "${APPDIR}" "${APPIMAGE_PATH}"
+  ARCH="${APPIMAGE_ARCH}" appimagetool "${APPDIR}" "${APPIMAGE_PATH}"
   write_sha256 "${APPIMAGE_PATH}"
 else
   echo "[GitRust] appimagetool not installed; AppDir prepared cleanly (tar.gz & deb generated)."

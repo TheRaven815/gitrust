@@ -8,15 +8,15 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::conflicts::{
-    REBASE_MSG_DIR_NAME, cleanup_rebase_msg_dir, detect_in_progress_op, rebase_editor_command,
-    shell_quote_path,
+    REBASE_MSG_DIR_NAME, cleanup_rebase_msg_dir, detect_in_progress_op_with_dirs,
+    rebase_editor_command, shell_quote_path,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
 use crate::history::{CommitRecord, parse_nul_git_log};
 use crate::runtime::repo_write_lock;
 use crate::status::read_working_tree_status;
-use crate::worktree::resolve_git_dirs;
+use crate::worktree::{ResolvedGitDirs, resolve_git_dirs};
 
 /// Merge strategy selected in the Merge dialog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,18 +149,37 @@ pub struct ResetPreview {
 
 /// Computes a safe preview of merging `source_ref` into the current `HEAD`.
 pub fn preview_merge(repo_root: &Path, source_ref: &str) -> CoreResult<MergePreview> {
+    let dirs = resolve_git_dirs(repo_root)?;
+    preview_merge_with_context(&dirs, source_ref, None, None)
+}
+
+pub(crate) fn preview_merge_with_context(
+    dirs: &ResolvedGitDirs,
+    source_ref: &str,
+    known_target_branch: Option<&str>,
+    known_dirty_working_files: Option<usize>,
+) -> CoreResult<MergePreview> {
     let source = source_ref.trim();
     if source.is_empty() {
         return Err(CoreError::invalid_input("merge source ref cannot be empty"));
     }
 
-    let target_branch = GitCommand::in_repo(repo_root)
-        .args(["symbolic-ref", "--short", "HEAD"])
-        .run_stdout_string()
-        .map_or_else(|_| "HEAD".to_string(), |s| s.trim().to_string());
+    let git = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only();
+
+    let target_branch = match known_target_branch {
+        Some(branch) => branch.to_string(),
+        None => git
+            .clone()
+            .args(["symbolic-ref", "--short", "HEAD"])
+            .run_stdout_string()
+            .map_or_else(|_| "HEAD".to_string(), |s| s.trim().to_string()),
+    };
 
     let range = format!("HEAD..{source}");
-    let log_out = GitCommand::in_repo(repo_root)
+    let log_out = git
+        .clone()
         .args([
             "log",
             "--max-count=100",
@@ -174,13 +193,15 @@ pub fn preview_merge(repo_root: &Path, source_ref: &str) -> CoreResult<MergePrev
     let can_fast_forward = if already_up_to_date {
         true
     } else {
-        GitCommand::in_repo(repo_root)
-            .args(["merge-base", "--is-ancestor", "HEAD", source])
+        git.args(["merge-base", "--is-ancestor", "HEAD", source])
             .output()
             .is_ok_and(|o| o.success())
     };
 
-    let dirty_working_files = read_working_tree_status(repo_root).map_or(0, |st| st.entries.len());
+    let dirty_working_files = match known_dirty_working_files {
+        Some(count) => count,
+        None => read_working_tree_status(&dirs.worktree_root).map_or(0, |st| st.entries.len()),
+    };
 
     Ok(MergePreview {
         source_ref: source.to_string(),
@@ -253,7 +274,7 @@ pub fn execute_merge(
         return Ok(AdvancedOpOutcome::Completed { summary });
     }
 
-    if let Ok(Some(op)) = detect_in_progress_op(&dirs.worktree_root)
+    if let Ok(Some(op)) = detect_in_progress_op_with_dirs(&dirs)
         && !op.conflicted_files.is_empty()
     {
         return Ok(AdvancedOpOutcome::Conflicts {
@@ -362,7 +383,7 @@ pub fn execute_rebase(
             summary: format!("Rebased current branch onto {onto}"),
         });
     }
-    if let Ok(Some(op)) = detect_in_progress_op(&dirs.worktree_root)
+    if let Ok(Some(op)) = detect_in_progress_op_with_dirs(&dirs)
         && (!op.conflicted_files.is_empty() || op.kind.is_rebase())
     {
         return Ok(AdvancedOpOutcome::Conflicts {
@@ -410,7 +431,7 @@ pub fn checkout_and_rebase(
             summary: format!("Checked out `{br}` and rebased onto `{onto}`"),
         });
     }
-    if let Ok(Some(op)) = detect_in_progress_op(&dirs.worktree_root)
+    if let Ok(Some(op)) = detect_in_progress_op_with_dirs(&dirs)
         && (!op.conflicted_files.is_empty() || op.kind.is_rebase())
     {
         return Ok(AdvancedOpOutcome::Conflicts {
@@ -698,7 +719,7 @@ pub fn execute_interactive_rebase(
         });
     }
 
-    if let Ok(Some(op)) = detect_in_progress_op(&dirs.worktree_root)
+    if let Ok(Some(op)) = detect_in_progress_op_with_dirs(&dirs)
         && (!op.conflicted_files.is_empty() || op.kind.is_rebase())
     {
         // Keep `<git_dir>/gitrust-rebase-msgs` intact until continue/skip completes or abort!
@@ -810,6 +831,7 @@ pub fn execute_cherry_pick(
     if let Some(parent) = opts.mainline_parent.filter(|&p| p >= 1) {
         cmd = cmd.args(["-m", &parent.to_string()]);
     }
+    let mut trimmed_shas: Vec<&str> = Vec::with_capacity(shas.len());
     for sha in shas {
         let trimmed = sha.trim();
         if trimmed.is_empty() || trimmed.starts_with('-') {
@@ -817,20 +839,40 @@ pub fn execute_cherry_pick(
                 "invalid commit SHA `{sha}` for cherry-pick"
             )));
         }
-        // Guard batch cherry-pick against merge commits when no explicit mainline `-m` is selected.
-        if shas.len() > 1 && opts.mainline_parent.is_none() {
-            let parents_out = GitCommand::in_repo(&dirs.worktree_root)
-                .anchored_git_dir(&dirs.git_dir)
-                .read_only()
-                .args(["rev-list", "--parents", "-n", "1", trimmed])
-                .output()?;
-            if parents_out.success() && parents_out.stdout_lossy().split_whitespace().count() > 2 {
-                return Err(CoreError::invalid_input(format!(
-                    "batch cherry-pick includes merge commit `{}` — cherry-pick merge commits individually with a mainline parent (-m)",
-                    &trimmed[..7.min(trimmed.len())]
-                )));
+        trimmed_shas.push(trimmed);
+    }
+
+    // Guard batch cherry-pick against merge commits in a single `rev-list --no-walk --stdin` call
+    // when no explicit mainline `-m` is selected.
+    if trimmed_shas.len() > 1 && opts.mainline_parent.is_none() {
+        let mut stdin_buf = String::new();
+        for sha in &trimmed_shas {
+            stdin_buf.push_str(sha);
+            stdin_buf.push('\n');
+        }
+        let parents_out = GitCommand::in_repo(&dirs.worktree_root)
+            .anchored_git_dir(&dirs.git_dir)
+            .read_only()
+            .args(["rev-list", "--no-walk", "--parents", "--stdin"])
+            .stdin_bytes(stdin_buf.into_bytes())
+            .output()?;
+        if parents_out.success() {
+            for line in parents_out.stdout_lossy().lines() {
+                let mut parts = line.split_whitespace();
+                let Some(oid) = parts.next() else {
+                    continue;
+                };
+                if parts.count() > 1 {
+                    return Err(CoreError::invalid_input(format!(
+                        "batch cherry-pick includes merge commit `{}` — cherry-pick merge commits individually with a mainline parent (-m)",
+                        &oid[..7.min(oid.len())]
+                    )));
+                }
             }
         }
+    }
+
+    for trimmed in trimmed_shas {
         cmd = cmd.arg(trimmed);
     }
 
@@ -841,7 +883,7 @@ pub fn execute_cherry_pick(
         });
     }
 
-    if let Ok(Some(op)) = detect_in_progress_op(&dirs.worktree_root)
+    if let Ok(Some(op)) = detect_in_progress_op_with_dirs(&dirs)
         && !op.conflicted_files.is_empty()
     {
         return Ok(AdvancedOpOutcome::Conflicts {
@@ -899,7 +941,7 @@ pub fn execute_revert(
         });
     }
 
-    if let Ok(Some(op)) = detect_in_progress_op(&dirs.worktree_root)
+    if let Ok(Some(op)) = detect_in_progress_op_with_dirs(&dirs)
         && !op.conflicted_files.is_empty()
     {
         return Ok(AdvancedOpOutcome::Conflicts {

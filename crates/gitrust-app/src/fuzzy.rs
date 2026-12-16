@@ -18,34 +18,69 @@ pub struct FuzzyMatch {
 /// - Consecutive matched characters (streaks)
 /// - Word-boundary hits (after `/`, `\`, `-`, `_`, `.`, `:`, space, or camelCase transitions)
 /// - Shorter candidates when scores otherwise tie
+pub(crate) struct PreparedQuery {
+    chars: Vec<char>,
+    lower: String,
+}
+
+impl PreparedQuery {
+    pub(crate) fn new(query: &str) -> Self {
+        let chars: Vec<char> = query
+            .trim()
+            .chars()
+            .filter(|&ch| ch != '\u{0307}')
+            .map(fold_char)
+            .collect();
+        let lower: String = chars.iter().collect();
+        Self { chars, lower }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.chars.is_empty()
+    }
+
+    pub(crate) fn match_candidate(&self, candidate: &str) -> Option<FuzzyMatch> {
+        if self.is_empty() {
+            return Some(FuzzyMatch {
+                score: 0,
+                matched_indices: Vec::new(),
+            });
+        }
+        fuzzy_match_prepared(self, candidate)
+    }
+}
+
+#[inline]
+fn fold_char(ch: char) -> char {
+    match ch {
+        // Unicode `char::to_lowercase('İ')` expands to `'i' + '\u{0307}'`; fold directly to `'i'`
+        // so both query and candidate keep 1-to-1 character alignment.
+        'İ' => 'i',
+        _ => ch.to_lowercase().next().unwrap_or(ch),
+    }
+}
+
 pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
+    let prepared = PreparedQuery::new(query);
+    if prepared.is_empty() {
         return Some(FuzzyMatch {
             score: 0,
             matched_indices: Vec::new(),
         });
     }
+    fuzzy_match_prepared(&prepared, candidate)
+}
 
-    let q_chars: Vec<char> = trimmed.chars().flat_map(char::to_lowercase).collect();
-    if q_chars.is_empty() {
-        return Some(FuzzyMatch {
-            score: 0,
-            matched_indices: Vec::new(),
-        });
-    }
-
+fn fuzzy_match_prepared(query: &PreparedQuery, candidate: &str) -> Option<FuzzyMatch> {
+    let q_chars = &query.chars;
     let c_raw: Vec<char> = candidate.chars().collect();
-    let c_lower: Vec<char> = c_raw
-        .iter()
-        .map(|ch| ch.to_lowercase().next().unwrap_or(*ch))
-        .collect();
+    let c_lower: Vec<char> = c_raw.iter().copied().map(fold_char).collect();
 
     // Fast subsequence verification & greedy boundary-aware alignment.
     let mut matched_indices = Vec::with_capacity(q_chars.len());
     let mut c_idx = 0_usize;
 
-    for &qc in &q_chars {
+    for &qc in q_chars {
         let mut best_pos = None;
         let mut best_bonus = i32::MIN;
 
@@ -107,13 +142,17 @@ pub fn fuzzy_match(query: &str, candidate: &str) -> Option<FuzzyMatch> {
     }
 
     // Exact substring bonus.
-    let c_lower_str: String = c_lower.iter().collect();
-    let q_lower_str: String = q_chars.iter().collect();
+    let c_lower_str: String = c_lower
+        .iter()
+        .copied()
+        .filter(|&ch| ch != '\u{0307}')
+        .collect();
+    let q_lower_str = query.lower.as_str();
     if c_lower_str == q_lower_str {
         score += 120;
-    } else if c_lower_str.starts_with(&q_lower_str) {
+    } else if c_lower_str.starts_with(q_lower_str) {
         score += 60;
-    } else if c_lower_str.contains(&q_lower_str) {
+    } else if c_lower_str.contains(q_lower_str) {
         score += 32;
     }
 
@@ -134,15 +173,30 @@ pub fn rank_fuzzy<'a, T, F>(query: &str, items: &'a [T], text_of: F) -> Vec<(usi
 where
     F: Fn(&'a T) -> &'a str,
 {
+    let prepared = PreparedQuery::new(query);
+    if prepared.is_empty() {
+        return (0..items.len())
+            .map(|idx| {
+                (
+                    idx,
+                    FuzzyMatch {
+                        score: 0,
+                        matched_indices: Vec::new(),
+                    },
+                )
+            })
+            .collect();
+    }
+
     let mut matches: Vec<(usize, FuzzyMatch)> = items
         .iter()
         .enumerate()
-        .filter_map(|(idx, item)| fuzzy_match(query, text_of(item)).map(|m| (idx, m)))
+        .filter_map(|(idx, item)| {
+            fuzzy_match_prepared(&prepared, text_of(item)).map(|m| (idx, m))
+        })
         .collect();
 
-    if !query.trim().is_empty() {
-        matches.sort_by(|a, b| b.1.score.cmp(&a.1.score).then_with(|| a.0.cmp(&b.0)));
-    }
+    matches.sort_by(|a, b| b.1.score.cmp(&a.1.score).then_with(|| a.0.cmp(&b.0)));
     matches
 }
 
@@ -220,5 +274,26 @@ mod tests {
 
         let tr = fuzzy_match("çğöü", "ÇĞÖÜ-proje").expect("turkish unicode match");
         assert_eq!(tr.matched_indices.len(), 4);
+    }
+
+    #[test]
+    fn matches_turkish_dotted_capital_i_in_query_and_candidate() {
+        let exact = fuzzy_match("İptal", "İptal").expect("İptal should match İptal");
+        assert_eq!(exact.matched_indices, vec![0, 1, 2, 3, 4]);
+
+        let lower_cand = fuzzy_match("İptal", "iptal").expect("İptal should match iptal");
+        assert_eq!(lower_cand.matched_indices, vec![0, 1, 2, 3, 4]);
+        assert_eq!(exact.score, lower_cand.score);
+
+        let lower_query = fuzzy_match("işlem", "İşlemler").expect("işlem should match İşlemler");
+        assert_eq!(lower_query.matched_indices, vec![0, 1, 2, 3, 4]);
+
+        let nfd_query = fuzzy_match("i\u{0307}ptal", "İptal").expect("NFD i+dot should match İptal");
+        assert_eq!(nfd_query.matched_indices, vec![0, 1, 2, 3, 4]);
+
+        let ranked = rank_fuzzy("İşlem", &["Dosya", "İşlemler", "Git İşlemleri"], |s| s);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].0, 1);
+        assert_eq!(ranked[1].0, 2);
     }
 }

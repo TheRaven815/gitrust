@@ -148,63 +148,10 @@ impl UiIcon {
         }
     }
 
-    /// Resolves the semantic file-type SVG icon for a repository path.
+    /// Resolves the semantic file-type SVG icon for a repository path via the unified
+    /// zero-allocation classifier in [`crate::icons::icon_for_path`].
     pub fn for_file_path(path: &str) -> Self {
-        let p = std::path::Path::new(path);
-        let file_name = p
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(path)
-            .to_ascii_lowercase();
-
-        match file_name.as_str() {
-            "cargo.toml" => return Self::FileRust,
-            "cargo.lock" => return Self::FileLock,
-            "dockerfile"
-            | "containerfile"
-            | "docker-compose.yml"
-            | "docker-compose.yaml"
-            | "compose.yml"
-            | "compose.yaml" => return Self::FileDocker,
-            "readme.md" | "readme" | "changelog.md" | "roadmap.md" => return Self::FileMarkdown,
-            _ => {}
-        }
-
-        let ext = p
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-
-        match ext.as_str() {
-            "rs" => return Self::FileRust,
-            "ts" | "mts" | "cts" | "tsx" | "js" | "mjs" | "cjs" | "jsx" => {
-                return Self::FileScript;
-            }
-            "py" | "pyi" | "pyw" => return Self::FilePython,
-            "css" | "scss" | "sass" | "less" => return Self::FileStyle,
-            "json" | "jsonc" | "json5" => return Self::FileJson,
-            "md" | "mdx" | "markdown" => return Self::FileMarkdown,
-            _ => {}
-        }
-
-        let spec = crate::icons::icon_for_path(path);
-        match spec.shape {
-            crate::icons::IconShape::Code => Self::FileCode,
-            crate::icons::IconShape::Config => Self::FileConfig,
-            crate::icons::IconShape::Markup => Self::FileMarkup,
-            crate::icons::IconShape::Data => Self::FileDatabase,
-            crate::icons::IconShape::Image => Self::FileImage,
-            crate::icons::IconShape::Archive => Self::FileArchive,
-            crate::icons::IconShape::Document if spec.badge == "FL" => Self::File,
-            crate::icons::IconShape::Document => Self::FileDocument,
-            crate::icons::IconShape::Terminal => Self::FileTerminal,
-            crate::icons::IconShape::Lock => Self::FileLock,
-            crate::icons::IconShape::Git => Self::FileGit,
-            crate::icons::IconShape::FolderClosed => Self::Folder,
-            crate::icons::IconShape::FolderOpen => Self::FolderOpen,
-            crate::icons::IconShape::Binary => Self::FileBinary,
-        }
+        crate::icons::icon_for_path(path).ui_icon
     }
 }
 

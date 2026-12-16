@@ -13,8 +13,42 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  verify:
+    name: Verify (fmt, clippy, tests)
+    if: github.ref_type == 'tag'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (workspace, all targets, locked)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Headless check & test (--no-default-features, locked)
+        shell: pwsh
+        run: |
+          cargo check --locked -p gitrust-app --no-default-features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --workspace --no-default-features
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Full workspace test suite (locked)
+        run: cargo test --locked --workspace
+
+      - name: Release performance budget tests (locked)
+        run: cargo test --locked --release -p gitrust-core --test integration perf_budgets
+
   release-windows:
     name: Windows x64 Release
+    needs: verify
     if: github.ref_type == 'tag'
     runs-on: windows-latest
     steps:
@@ -66,5 +100,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: dist/*

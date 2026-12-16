@@ -83,6 +83,18 @@ impl CockpitWorkspace {
         let status_bar_pull = self.status_bar.clone();
         let status_bar_push = self.status_bar.clone();
         let status_bar_more = self.status_bar.clone();
+        let has_repo = !self.repos.is_empty();
+        let sc_repo = crate::keymap::format_keystroke_for_platform("secondary-o");
+        let sc_branch = crate::keymap::format_keystroke_for_platform("secondary-t");
+        let sc_push = crate::keymap::format_keystroke_for_platform("secondary-shift-k");
+        let sc_palette = crate::keymap::format_keystroke_for_platform("secondary-shift-p");
+        let sc_sidebar = crate::keymap::format_keystroke_for_platform("secondary-\\");
+        let sc_branches_col = crate::keymap::format_keystroke_for_platform("secondary-b");
+        let no_repo_hint = if locale == gitrust_core::Locale::Tr {
+            "Önce bir depo ekleyin veya açın"
+        } else {
+            "Add or open a repository first"
+        };
 
         let mut left_group = div()
             .flex()
@@ -124,12 +136,11 @@ impl CockpitWorkspace {
                     .gap(px(5.0))
                     .cursor_pointer()
                     .on_hover(move |hovered, _, cx| {
-                        let hint = hovered.then(|| strings.repo_picker_hint.to_string());
+                        let hint = hovered
+                            .then(|| format!("{} ({sc_repo})", strings.repo_picker_hint));
                         status_bar_repo.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                             this.open_quick_picker(QuickPickerKind::RepoPicker, window, cx);
                         }),
                     )
@@ -160,12 +171,15 @@ impl CockpitWorkspace {
                     .bg(palette.select_soft.gpui())
                     .border_1()
                     .border_color(palette.active_border.gpui())
+                    .max_w(px(170.0))
                     .flex()
                     .items_center()
                     .gap(px(5.0))
                     .child(
                         div()
                             .id("top-worktree-open")
+                            .max_w(px(130.0))
+                            .truncate()
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.rail_tab = crate::workspace::model::ActivityRailTab::Git;
@@ -181,6 +195,7 @@ impl CockpitWorkspace {
                     .child(
                         div()
                             .id("top-worktree-exit")
+                            .flex_shrink_0()
                             .cursor_pointer()
                             .px(px(2.0))
                             .on_hover(move |hovered, _, cx| {
@@ -223,12 +238,11 @@ impl CockpitWorkspace {
                     .gap(px(5.0))
                     .cursor_pointer()
                     .on_hover(move |hovered, _, cx| {
-                        let hint = hovered.then(|| strings.branch_picker_hint.to_string());
+                        let hint = hovered
+                            .then(|| format!("{} ({sc_branch})", strings.branch_picker_hint));
                         status_bar_branch.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                             this.open_quick_picker(QuickPickerKind::BranchPicker, window, cx);
                         }),
                     )
@@ -274,26 +288,33 @@ impl CockpitWorkspace {
                     .bg(palette.card.gpui())
                     .border_1()
                     .border_color(palette.border.gpui())
-                    .hover(|s| {
-                        s.bg(palette.hover.gpui())
-                            .border_color(palette.border_strong.gpui())
-                    })
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .cursor_pointer()
                     .text_xs()
                     .text_color(palette.text.gpui())
+                    .when(!has_repo, |el| el.opacity(0.45))
+                    .when(has_repo, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| {
+                                s.bg(palette.hover.gpui())
+                                    .border_color(palette.border_strong.gpui())
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                    this.execute_command(CommandId::FetchActive, window, cx);
+                                }),
+                            )
+                    })
                     .on_hover(move |hovered, _, cx| {
-                        let hint = hovered.then(|| format!("git fetch --prune ({})", strings.fetch_label));
+                        let hint = hovered.then(|| {
+                            if has_repo {
+                                format!("git fetch --prune ({})", strings.fetch_label)
+                            } else {
+                                no_repo_hint.to_string()
+                            }
+                        });
                         status_bar_fetch.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.execute_command(CommandId::FetchActive, window, cx);
-                        }),
-                    )
                     .child(render_ui_icon(
                         UiIcon::Refresh,
                         12.0,
@@ -310,42 +331,53 @@ impl CockpitWorkspace {
                     .rounded(px(5.0))
                     .bg(palette.card.gpui())
                     .border_1()
-                    .border_color(if behind > 0 {
+                    .border_color(if has_repo && behind > 0 {
                         palette.remote.gpui()
                     } else {
                         palette.border.gpui()
                     })
-                    .hover(|s| {
-                        s.bg(palette.hover.gpui())
-                            .border_color(palette.border_strong.gpui())
-                    })
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .cursor_pointer()
                     .text_xs()
                     .text_color(palette.text.gpui())
+                    .when(!has_repo, |el| el.opacity(0.45))
+                    .when(has_repo, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| {
+                                s.bg(palette.hover.gpui())
+                                    .border_color(palette.border_strong.gpui())
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                    this.execute_command(
+                                        CommandId::OpenPullStrategyDialog,
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                    })
                     .on_hover(move |hovered, _, cx| {
-                        let hint = hovered.then(|| format!("git pull --ff-only (↓{behind})"));
+                        let hint = hovered.then(|| {
+                            if has_repo {
+                                format!("git pull --ff-only (↓{behind})")
+                            } else {
+                                no_repo_hint.to_string()
+                            }
+                        });
                         status_bar_pull.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.execute_command(CommandId::OpenPullStrategyDialog, window, cx);
-                        }),
-                    )
                     .child(render_ui_icon(
                         UiIcon::ArrowDown,
                         12.0,
-                        if behind > 0 {
+                        if has_repo && behind > 0 {
                             palette.remote.gpui()
                         } else {
                             palette.muted.gpui()
                         },
                     ))
                     .child(pull_label)
-                    .when(behind > 0, |el| {
+                    .when(has_repo && behind > 0, |el| {
                         el.child(
                             div()
                                 .px(px(4.0))
@@ -366,48 +398,59 @@ impl CockpitWorkspace {
                     .px(px(8.0))
                     .h(px(24.0))
                     .rounded(px(5.0))
-                    .bg(if ahead > 0 {
+                    .bg(if has_repo && ahead > 0 {
                         palette.select_soft.gpui()
                     } else {
                         palette.card.gpui()
                     })
                     .border_1()
-                    .border_color(if ahead > 0 {
+                    .border_color(if has_repo && ahead > 0 {
                         palette.active_border.gpui()
                     } else {
                         palette.border.gpui()
                     })
-                    .hover(|s| {
-                        s.bg(palette.hover.gpui())
-                            .border_color(palette.border_strong.gpui())
-                    })
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .cursor_pointer()
                     .text_xs()
                     .text_color(palette.text.gpui())
+                    .when(!has_repo, |el| el.opacity(0.45))
+                    .when(has_repo, |el| {
+                        el.cursor_pointer()
+                            .hover(|s| {
+                                s.bg(palette.hover.gpui())
+                                    .border_color(palette.border_strong.gpui())
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                    this.execute_command(
+                                        CommandId::OpenSmartPushDialog(None),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                    })
                     .on_hover(move |hovered, _, cx| {
-                        let hint = hovered.then(|| format!("{} (Ctrl+Shift+K, ↑{ahead})", strings.push_label));
+                        let hint = hovered.then(|| {
+                            if has_repo {
+                                format!("{} ({sc_push}, ↑{ahead})", strings.push_label)
+                            } else {
+                                no_repo_hint.to_string()
+                            }
+                        });
                         status_bar_push.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.execute_command(CommandId::OpenSmartPushDialog(None), window, cx);
-                        }),
-                    )
                     .child(render_ui_icon(
                         UiIcon::ArrowUp,
                         12.0,
-                        if ahead > 0 {
+                        if has_repo && ahead > 0 {
                             palette.primary.gpui()
                         } else {
                             palette.muted.gpui()
                         },
                     ))
                     .child(push_label)
-                    .when(ahead > 0, |el| {
+                    .when(has_repo && ahead > 0, |el| {
                         el.child(
                             div()
                                 .px(px(4.0))
@@ -439,9 +482,7 @@ impl CockpitWorkspace {
                         .cursor_pointer()
                         .text_xs()
                         .text_color(palette.danger.gpui())
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                                 this.execute_command(CommandId::CancelActiveSync, window, cx);
                             }),
                         )
@@ -472,9 +513,13 @@ impl CockpitWorkspace {
                     .cursor_pointer()
                     .text_xs()
                     .text_color(palette.muted.gpui())
-                    .on_hover(move |hovered, _, cx| {
-                        let hint = hovered.then(|| strings.more_actions_hint.to_string());
-                        status_bar_more.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
+                    .on_hover({
+                        let sc_palette_hover = sc_palette.clone();
+                        move |hovered, _, cx| {
+                            let hint = hovered
+                                .then(|| format!("{} ({sc_palette_hover})", strings.more_actions_hint));
+                            status_bar_more.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
+                        }
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -485,242 +530,266 @@ impl CockpitWorkspace {
                                 (x - 270.0).max(12.0),
                                 36.0,
                                 vec![
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenCommandPalette,
-                                        label: strings.command_palette_title.to_string(),
-                                        shortcut: Some("Ctrl+Shift+P".to_string()),
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
+                                    ContextMenuItem::action(
+                                        CommandId::OpenCommandPalette,
+                                        strings.command_palette_title,
+                                        Some(sc_palette.clone()),
+                                        false,
+                                    ),
                                     ContextMenuItem::Separator,
                                     ContextMenuItem::Header(if is_tr {
                                         "GİT İŞLEMLERİ".to_string()
                                     } else {
                                         "GIT ACTIONS".to_string()
                                     }),
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenMergeDialog(None),
-                                        label: if is_tr {
-                                            "Branch Birleştir (Merge)...".to_string()
+                                    ContextMenuItem::action(
+                                        CommandId::OpenMergeDialog(None),
+                                        if is_tr {
+                                            "Branch Birleştir (Merge)..."
                                         } else {
-                                            "Merge Branch...".to_string()
+                                            "Merge Branch..."
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenCompareTab {
+                                        None,
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::OpenCompareTab {
                                             left: "HEAD~1".to_string(),
                                             right: "HEAD".to_string(),
                                         },
-                                        label: if is_tr {
-                                            "Revizyon Karşılaştır (Compare)".to_string()
+                                        if is_tr {
+                                            "Revizyon Karşılaştır (Compare)"
                                         } else {
-                                            "Compare Revisions".to_string()
+                                            "Compare Revisions"
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenSaveStashDialog,
-                                        label: if is_tr {
-                                            "Stash Kaydet...".to_string()
+                                        None,
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::OpenSaveStashDialog,
+                                        if is_tr {
+                                            "Stash Kaydet..."
                                         } else {
-                                            "Save Stash...".to_string()
+                                            "Save Stash..."
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenShelveFilesDialog,
-                                        label: if is_tr {
-                                            "Patch Shelf'e Rafa Kaldır...".to_string()
+                                        None,
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::OpenShelveFilesDialog,
+                                        if is_tr {
+                                            "Patch Shelf'e Rafa Kaldır..."
                                         } else {
-                                            "Shelve Selected Files...".to_string()
+                                            "Shelve Selected Files..."
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenRepoManageTab,
-                                        label: if is_tr {
-                                            "Uzak Sunucular, LFS ve Submodule".to_string()
+                                        None,
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::OpenRepoManageTab,
+                                        if is_tr {
+                                            "Uzak Sunucular, LFS ve Submodule"
                                         } else {
-                                            "Remotes, Git LFS & Submodules".to_string()
+                                            "Remotes, Git LFS & Submodules"
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
+                                        None,
+                                        false,
+                                    ),
                                     ContextMenuItem::Separator,
                                     ContextMenuItem::Header(if is_tr {
                                         "GÖRÜNÜM".to_string()
                                     } else {
                                         "VIEW".to_string()
                                     }),
-                                    ContextMenuItem::Action {
-                                        id: CommandId::ToggleSidebar,
-                                        label: if is_tr {
-                                            "Sol Kenar Çubuğunu Aç/Kapat".to_string()
+                                    ContextMenuItem::action(
+                                        CommandId::ToggleSidebar,
+                                        if is_tr {
+                                            "Sol Kenar Çubuğunu Aç/Kapat"
                                         } else {
-                                            "Toggle Left Sidebar".to_string()
+                                            "Toggle Left Sidebar"
                                         },
-                                        shortcut: Some("Ctrl+\\".to_string()),
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::ToggleDetachedBranches,
-                                        label: if is_tr {
-                                            "Ayrı Branch Sütunu Aç/Kapat".to_string()
+                                        Some(sc_sidebar.clone()),
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::ToggleDetachedBranches,
+                                        if is_tr {
+                                            "Ayrı Branch Sütunu Aç/Kapat"
                                         } else {
-                                            "Toggle Detached Branches Column".to_string()
+                                            "Toggle Detached Branches Column"
                                         },
-                                        shortcut: Some("Ctrl+B".to_string()),
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::CycleTheme,
-                                        label: if is_tr {
-                                            "Tema Değiştir".to_string()
+                                        Some(sc_branches_col.clone()),
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::CycleTheme,
+                                        if is_tr {
+                                            "Tema Değiştir"
                                         } else {
-                                            "Cycle Theme".to_string()
+                                            "Cycle Theme"
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::ToggleLocale,
-                                        label: if is_tr {
-                                            "Dil Değiştir (TR / EN)".to_string()
+                                        None,
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::ToggleLocale,
+                                        if is_tr {
+                                            "Dil Değiştir (TR / EN)"
                                         } else {
-                                            "Switch Language (EN / TR)".to_string()
+                                            "Switch Language (EN / TR)"
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
+                                        None,
+                                        false,
+                                    ),
                                     ContextMenuItem::Separator,
                                     ContextMenuItem::Header(if is_tr {
                                         "DEPO".to_string()
                                     } else {
                                         "REPOSITORY".to_string()
                                     }),
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenAddRepoDialog,
-                                        label: if is_tr {
-                                            "Yerel Depo Ekle...".to_string()
+                                    ContextMenuItem::action(
+                                        CommandId::OpenAddRepoDialog,
+                                        if is_tr {
+                                            "Yerel Depo Ekle..."
                                         } else {
-                                            "Add Local Repository...".to_string()
+                                            "Add Local Repository..."
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenCloneRepoDialog,
-                                        label: if is_tr {
-                                            "URL'den Klonla...".to_string()
+                                        None,
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::OpenCloneRepoDialog,
+                                        if is_tr {
+                                            "URL'den Klonla..."
                                         } else {
-                                            "Clone from URL...".to_string()
+                                            "Clone from URL..."
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenInitRepoDialog,
-                                        label: if is_tr {
-                                            "Yeni Depo Başlat (git init)...".to_string()
+                                        None,
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::OpenInitRepoDialog,
+                                        if is_tr {
+                                            "Yeni Depo Başlat (git init)..."
                                         } else {
-                                            "Initialize New Repo (git init)...".to_string()
+                                            "Initialize New Repo (git init)..."
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::RevealRepoInExplorer,
-                                        label: if is_tr {
-                                            "Dosya Gezgininde Göster".to_string()
+                                        None,
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::RevealRepoInExplorer,
+                                        if is_tr {
+                                            "Dosya Gezgininde Göster"
                                         } else {
-                                            "Reveal in File Manager".to_string()
+                                            "Reveal in File Manager"
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenRepoInTerminal,
-                                        label: if is_tr {
-                                            "Terminalde Aç".to_string()
+                                        None,
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::OpenRepoInTerminal,
+                                        if is_tr {
+                                            "Terminalde Aç"
                                         } else {
-                                            "Open in Terminal".to_string()
+                                            "Open in Terminal"
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenRepoInEditor,
-                                        label: if is_tr {
-                                            "Harici Editörde Aç".to_string()
+                                        None,
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::OpenRepoInEditor,
+                                        if is_tr {
+                                            "Harici Editörde Aç"
                                         } else {
-                                            "Open in External Editor".to_string()
+                                            "Open in External Editor"
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::CopyRepoPath,
-                                        label: if is_tr {
-                                            "Depo Yolunu Kopyala".to_string()
+                                        None,
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::CopyRepoPath,
+                                        if is_tr {
+                                            "Depo Yolunu Kopyala"
                                         } else {
-                                            "Copy Repository Path".to_string()
+                                            "Copy Repository Path"
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
+                                        None,
+                                        false,
+                                    ),
                                     ContextMenuItem::Separator,
                                     ContextMenuItem::Header("GITHUB".to_string()),
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenGitHubAuthDialog,
-                                        label: if is_tr {
-                                            "GitHub Giriş / Hesaplar...".to_string()
+                                    ContextMenuItem::action(
+                                        CommandId::OpenGitHubAuthDialog,
+                                        if is_tr {
+                                            "GitHub Giriş / Hesaplar..."
                                         } else {
-                                            "GitHub Sign In / Accounts...".to_string()
+                                            "GitHub Sign In / Accounts..."
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenCloneFromGitHubDialog,
-                                        label: if is_tr {
-                                            "GitHub'dan Klonla...".to_string()
+                                        None,
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::OpenCloneFromGitHubDialog,
+                                        if is_tr {
+                                            "GitHub'dan Klonla..."
                                         } else {
-                                            "Clone from GitHub...".to_string()
+                                            "Clone from GitHub..."
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenPublishGitHubDialog,
-                                        label: if is_tr {
-                                            "GitHub'a Yayınla...".to_string()
+                                        None,
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::OpenPublishGitHubDialog,
+                                        if is_tr {
+                                            "GitHub'a Yayınla..."
                                         } else {
-                                            "Publish to GitHub...".to_string()
+                                            "Publish to GitHub..."
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::OpenCreatePrDialog,
-                                        label: if is_tr {
-                                            "Pull Request Oluştur...".to_string()
+                                        None,
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::OpenCreatePrDialog,
+                                        if is_tr {
+                                            "Pull Request Oluştur..."
                                         } else {
-                                            "Create Pull Request...".to_string()
+                                            "Create Pull Request..."
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
-                                    ContextMenuItem::Action {
-                                        id: CommandId::ViewRepoOnGitHub,
-                                        label: if is_tr {
-                                            "GitHub'da Görüntüle ↗".to_string()
+                                        None,
+                                        false,
+                                    ),
+                                    ContextMenuItem::action(
+                                        CommandId::ViewRepoOnGitHub,
+                                        if is_tr {
+                                            "GitHub'da Görüntüle ↗"
                                         } else {
-                                            "View on GitHub ↗".to_string()
+                                            "View on GitHub ↗"
                                         },
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
+                                        None,
+                                        false,
+                                    ),
                                     ContextMenuItem::Separator,
-                                    ContextMenuItem::Action {
-                                        id: CommandId::CheckForUpdates,
-                                        label: crate::workspace::updater_ui::update_menu_label(
+                                    ContextMenuItem::action(
+                                        CommandId::CheckForUpdates,
+                                        crate::workspace::updater_ui::update_menu_label(
                                             &this.updater.state,
                                             locale,
                                         ),
-                                        shortcut: None,
-                                        danger: false, enabled: true, subtitle: None, checked: None, },
+                                        None,
+                                        false,
+                                    ),
                                     ContextMenuItem::Separator,
-                                    ContextMenuItem::Action {
-                                        id: CommandId::DiscardChangesConfirm,
-                                        label: if is_tr {
-                                            "Değişiklikleri Geri Al...".to_string()
+                                    ContextMenuItem::action(
+                                        CommandId::DiscardChangesConfirm,
+                                        if is_tr {
+                                            "Değişiklikleri Geri Al..."
                                         } else {
-                                            "Discard Local Changes...".to_string()
+                                            "Discard Local Changes..."
                                         },
-                                        shortcut: None,
-                                        danger: true, enabled: true, subtitle: None, checked: None, },
+                                        None,
+                                        true,
+                                    ),
                                 ],
                                 cx,
                             );

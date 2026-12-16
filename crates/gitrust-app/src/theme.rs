@@ -331,7 +331,28 @@ pub const HIGH_CONTRAST_DARK_PALETTE: ThemePalette = ThemePalette {
     danger: ColorToken::rgb(0xFF_7A_93),
     remote: ColorToken::rgb(0x7D_C4_FF),
 
-    diff: DARK_PALETTE.diff,
+    diff: DiffPalette {
+        mod_line_bg: ColorToken::rgba(0x7D_C4_FF, 0x20),
+        mod_word_bg: ColorToken::rgba(0x7D_C4_FF, 0x46),
+        mod_gutter: ColorToken::rgb(0x7D_C4_FF),
+        mod_ruler: ColorToken::rgba(0x7D_C4_FF, 0xE6),
+
+        add_line_bg: ColorToken::rgba(0x4A_DE_80, 0x20),
+        add_word_bg: ColorToken::rgba(0x4A_DE_80, 0x46),
+        add_gutter: ColorToken::rgb(0x4A_DE_80),
+        add_ruler: ColorToken::rgba(0x4A_DE_80, 0xE6),
+
+        del_line_bg: ColorToken::rgba(0xFF_7A_93, 0x24),
+        del_word_bg: ColorToken::rgba(0xFF_7A_93, 0x4C),
+        del_gutter: ColorToken::rgb(0xFF_7A_93),
+        del_ruler: ColorToken::rgba(0xFF_7A_93, 0xE6),
+
+        gutter_bg: ColorToken::rgb(0x0A_0A_0D),
+        gutter_text: ColorToken::rgb(0xD0_D4_DC),
+        hunk_bg: ColorToken::rgb(0x16_18_22),
+        hunk_text: ColorToken::rgb(0xE6_E9_F0),
+        ruler_bg: ColorToken::rgb(0x0C_0C_10),
+    },
     graph_lanes: DARK_PALETTE.graph_lanes,
     avatar_colors: DARK_PALETTE.avatar_colors,
 };
@@ -365,7 +386,28 @@ pub const HIGH_CONTRAST_LIGHT_PALETTE: ThemePalette = ThemePalette {
     danger: ColorToken::rgb(0x9F_12_39),
     remote: ColorToken::rgb(0x1D_4E_D8),
 
-    diff: LIGHT_PALETTE.diff,
+    diff: DiffPalette {
+        mod_line_bg: ColorToken::rgba(0x1D_4E_D8, 0x1A),
+        mod_word_bg: ColorToken::rgba(0x1D_4E_D8, 0x3C),
+        mod_gutter: ColorToken::rgb(0x1D_4E_D8),
+        mod_ruler: ColorToken::rgba(0x1D_4E_D8, 0xE0),
+
+        add_line_bg: ColorToken::rgba(0x06_5F_46, 0x1A),
+        add_word_bg: ColorToken::rgba(0x06_5F_46, 0x3E),
+        add_gutter: ColorToken::rgb(0x06_5F_46),
+        add_ruler: ColorToken::rgba(0x06_5F_46, 0xE0),
+
+        del_line_bg: ColorToken::rgba(0x9F_12_39, 0x1A),
+        del_word_bg: ColorToken::rgba(0x9F_12_39, 0x3E),
+        del_gutter: ColorToken::rgb(0x9F_12_39),
+        del_ruler: ColorToken::rgba(0x9F_12_39, 0xE0),
+
+        gutter_bg: ColorToken::rgb(0xF4_F5_F8),
+        gutter_text: ColorToken::rgb(0x2B_2E_36),
+        hunk_bg: ColorToken::rgb(0xE6_E8_F0),
+        hunk_text: ColorToken::rgb(0x11_13_18),
+        ruler_bg: ColorToken::rgb(0xE8_E9_EE),
+    },
     graph_lanes: LIGHT_PALETTE.graph_lanes,
     avatar_colors: LIGHT_PALETTE.avatar_colors,
 };
@@ -995,5 +1037,30 @@ mod tests {
         assert_eq!(a.components(), (0xFF, 0x88, 0x00, 0xFF));
         assert!((a.contrast_ratio(b) - b.contrast_ratio(a)).abs() < 0.0001);
         assert!((a.contrast_ratio(a) - 1.0).abs() < 0.0001);
+    }
+
+    #[test]
+    fn high_contrast_diff_gutter_meets_wcag_aa() {
+        let dark_gutter = HIGH_CONTRAST_DARK_PALETTE
+            .diff
+            .gutter_text
+            .contrast_ratio(HIGH_CONTRAST_DARK_PALETTE.diff.gutter_bg);
+        let dark_hunk = HIGH_CONTRAST_DARK_PALETTE
+            .diff
+            .hunk_text
+            .contrast_ratio(HIGH_CONTRAST_DARK_PALETTE.diff.hunk_bg);
+        let light_gutter = HIGH_CONTRAST_LIGHT_PALETTE
+            .diff
+            .gutter_text
+            .contrast_ratio(HIGH_CONTRAST_LIGHT_PALETTE.diff.gutter_bg);
+        let light_hunk = HIGH_CONTRAST_LIGHT_PALETTE
+            .diff
+            .hunk_text
+            .contrast_ratio(HIGH_CONTRAST_LIGHT_PALETTE.diff.hunk_bg);
+
+        assert!(dark_gutter >= 7.0, "HC dark gutter contrast too low: {dark_gutter:.2}");
+        assert!(dark_hunk >= 7.0, "HC dark hunk contrast too low: {dark_hunk:.2}");
+        assert!(light_gutter >= 7.0, "HC light gutter contrast too low: {light_gutter:.2}");
+        assert!(light_hunk >= 7.0, "HC light hunk contrast too low: {light_hunk:.2}");
     }
 }

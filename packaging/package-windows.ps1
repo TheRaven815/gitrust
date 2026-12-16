@@ -39,6 +39,52 @@ try {
         throw "Release binary not found at $BinPath"
     }
 
+    function Find-MtExe {
+        $cmd = Get-Command mt.exe -ErrorAction SilentlyContinue
+        if ($cmd) { return $cmd.Source }
+
+        $kitsRoot = Join-Path "${env:ProgramFiles(x86)}" "Windows Kits\10\bin"
+        if (Test-Path $kitsRoot) {
+            $found = Get-ChildItem -Path $kitsRoot -Recurse -Filter "mt.exe" -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match "\\x64\\mt\.exe$" } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1
+            if ($found) { return $found.FullName }
+        }
+        return $null
+    }
+
+    # Embed our version-synced app.manifest (with longPathAware + SegmentHeap + PerMonitorV2)
+    # into the GUI executable, overriding gpui.lib's default manifest that omits longPathAware.
+    $MtExe = Find-MtExe
+    $AppManifestSrc = Join-Path $RootDir "crates\gitrust-app\app.manifest"
+    if ($MtExe -and (Test-Path $AppManifestSrc)) {
+        $QuadVer = ($CleanVersion -split '[-+]')[0]
+        $Parts = @($QuadVer -split '\.')
+        while ($Parts.Count -lt 4) { $Parts += "0" }
+        $ManifestQuad = ($Parts[0..3] -join '.')
+        $ManifestXml = Get-Content -Raw $AppManifestSrc
+        $ManifestXml = [regex]::Replace(
+            $ManifestXml,
+            '(?s)(<assemblyIdentity\b[^>]*?\bversion=")[^"]+(")',
+            "`${1}$ManifestQuad`${2}",
+            1
+        )
+        $TempManifest = Join-Path $env:TEMP "gitrust-release-$PID.manifest"
+        try {
+            Set-Content -Path $TempManifest -Value $ManifestXml -Encoding UTF8
+            & $MtExe -nologo -manifest $TempManifest "-outputresource:$BinPath;#1"
+            if ($LASTEXITCODE -ne 0) {
+                throw "mt.exe failed to embed app.manifest into $BinPath"
+            }
+            Write-Host "[GitRust] Embedded synced app.manifest (v$ManifestQuad, longPathAware=true) via mt.exe"
+        } finally {
+            Remove-Item -LiteralPath $TempManifest -Force -ErrorAction SilentlyContinue
+        }
+    } else {
+        Write-Warning "[GitRust] mt.exe or app.manifest not found; skipping GUI manifest override."
+    }
+
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     $ResolvedOut = (Resolve-Path $OutDir).Path
 
@@ -153,20 +199,74 @@ try {
     Compress-Archive -Path (Join-Path $StageDir "*") -DestinationPath $ZipPath -CompressionLevel Optimal
     Write-Sha256Sidecar $ZipPath
 
+    function ConvertTo-WixVersion([string]$SemVer) {
+        if ($SemVer -notmatch '^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+            throw "Cannot derive numeric WiX ProductVersion from '$SemVer' (expected major.minor.patch[-prerelease])"
+        }
+        $major = [int]$Matches[1]
+        $minor = [int]$Matches[2]
+        $patch = [int]$Matches[3]
+        if ($major -gt 255 -or $minor -gt 255 -or $patch -gt 65535) {
+            throw "WiX ProductVersion components out of MSI range (major<=255, minor<=255, patch<=65535): $SemVer"
+        }
+        return "$major.$minor.$patch"
+    }
+
+    function Write-WixRuntimeFragment([string]$StagePath, [string]$OutFragmentPath) {
+        $extraFiles = Get-ChildItem -Path $StagePath -File |
+            Where-Object { $_.Name -ne "gitrust.exe" } |
+            Sort-Object Name
+
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.AppendLine('<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">')
+        [void]$sb.AppendLine('  <Fragment>')
+        [void]$sb.AppendLine('    <ComponentGroup Id="BundledRuntimeComponents" Directory="INSTALLFOLDER">')
+        $idx = 0
+        foreach ($file in $extraFiles) {
+            $idx++
+            $safeToken = ($file.Name -replace '[^A-Za-z0-9_]', '_')
+            $compId = "RuntimeComp_${idx}_${safeToken}"
+            $fileId = "RuntimeFile_${idx}_${safeToken}"
+            if ($compId.Length -gt 68) { $compId = $compId.Substring(0, 68) }
+            if ($fileId.Length -gt 68) { $fileId = $fileId.Substring(0, 68) }
+            $escapedSource = [System.Security.SecurityElement]::Escape($file.FullName)
+            $escapedRegName = [System.Security.SecurityElement]::Escape($file.Name)
+            [void]$sb.AppendLine("      <Component Id=`"$compId`" Guid=`"*`">")
+            [void]$sb.AppendLine("        <File Id=`"$fileId`" Source=`"$escapedSource`" />")
+            [void]$sb.AppendLine("        <RegistryValue Root=`"HKCU`" Key=`"Software\GitRust\Runtime`" Name=`"$escapedRegName`" Type=`"integer`" Value=`"1`" KeyPath=`"yes`" />")
+            [void]$sb.AppendLine('      </Component>')
+        }
+        [void]$sb.AppendLine('    </ComponentGroup>')
+        [void]$sb.AppendLine('  </Fragment>')
+        [void]$sb.AppendLine('</Wix>')
+        Set-Content -Path $OutFragmentPath -Value $sb.ToString() -Encoding UTF8
+    }
+
     # 2. MSI via WiX Toolset v4 (if installed)
     $IconPath = Join-Path $RootDir "crates\gitrust-app\assets\gitrust.ico"
     $WixCmd = Get-Command wix -ErrorAction SilentlyContinue
     if ($WixCmd) {
         $MsiPath = Join-Path $ResolvedOut "gitrust-$CleanVersion-windows-$Arch.msi"
         $WixArch = if ($Arch -eq "arm64") { "arm64" } else { "x64" }
-        & wix build (Join-Path $PSScriptRoot "windows\gitrust.wxs") `
-            -arch $WixArch `
-            -d "ProductVersion=$CleanVersion" `
-            -d "BinaryPath=$(Join-Path $StageDir 'gitrust.exe')" `
-            -d "IconPath=$IconPath" `
-            -o $MsiPath
-        if ($LASTEXITCODE -eq 0 -and (Test-Path $MsiPath)) {
+        $WixVersion = ConvertTo-WixVersion $CleanVersion
+        $WixRuntimeFragment = Join-Path $ResolvedOut "runtime-components-$Arch.wxs"
+        Write-WixRuntimeFragment -StagePath $StageDir -OutFragmentPath $WixRuntimeFragment
+        try {
+            & wix build `
+                (Join-Path $PSScriptRoot "windows\gitrust.wxs") `
+                $WixRuntimeFragment `
+                -arch $WixArch `
+                -d "ProductVersion=$WixVersion" `
+                -d "BinaryPath=$(Join-Path $StageDir 'gitrust.exe')" `
+                -d "IconPath=$IconPath" `
+                -o $MsiPath
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $MsiPath)) {
+                throw "WiX MSI build failed with exit code $LASTEXITCODE"
+            }
             Write-Sha256Sidecar $MsiPath
+        }
+        finally {
+            if (Test-Path $WixRuntimeFragment) { Remove-Item -Force $WixRuntimeFragment }
         }
     } else {
         Write-Host "[GitRust] WiX v4 not found; skipping MSI generation (portable ZIP created)."
@@ -180,12 +280,14 @@ try {
             "/DVERSION=$CleanVersion" `
             "/DARCH=$Arch" `
             "/DBINARY_PATH=$(Join-Path $StageDir 'gitrust.exe')" `
+            "/DSTAGE_DIR=$StageDir" `
             "/DICON_PATH=$IconPath" `
             "/DOUT_FILE=$NsisOut" `
             (Join-Path $PSScriptRoot "windows\installer.nsi")
-        if ($LASTEXITCODE -eq 0 -and (Test-Path $NsisOut)) {
-            Write-Sha256Sidecar $NsisOut
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $NsisOut)) {
+            throw "NSIS installer build failed with exit code $LASTEXITCODE"
         }
+        Write-Sha256Sidecar $NsisOut
     } else {
         Write-Host "[GitRust] NSIS (makensis) not found; skipping NSIS installer."
     }

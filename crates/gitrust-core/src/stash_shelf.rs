@@ -2,6 +2,7 @@
 //! original Git objects + `stash branch`) and Independent Patch Shelf stored under
 //! `<git-common-dir>/gitrust-shelf/` without ever touching `refs/stash`.
 
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -9,10 +10,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::conflicts::detect_in_progress_op;
+use crate::conflicts::detect_in_progress_op_with_dirs;
 use crate::diff::{ComputedDiff, DiffOptions, parse_unified_diff};
 use crate::error::{CoreError, CoreResult};
-use crate::git_cli::GitCommand;
+use crate::git_cli::{GitCommand, empty_tree_oid};
 use crate::platform::{
     resolve_nofollow_leaf, validate_safe_single_segment, validate_worktree_relative_path,
 };
@@ -20,8 +21,6 @@ use crate::runtime::repo_write_lock;
 use crate::security::redact_sensitive_text;
 use crate::status::{FileStatusKind, StatusEntry, encode_nul_paths, read_working_tree_status};
 use crate::worktree::{ResolvedGitDirs, resolve_git_dirs};
-
-const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
 /// Detailed Git stash record from `git stash list`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +120,7 @@ pub fn save_stash(
 /// neither `<common_dir>/refs/stash` nor a `refs/stash` entry in `packed-refs` exists.
 pub fn has_any_stash_fast(repo_root: &Path) -> CoreResult<bool> {
     let dirs = resolve_git_dirs(repo_root)?;
-    if crate::conflicts::is_reftable_repo(&dirs.git_dir) {
+    if crate::conflicts::is_reftable_repo_with_dirs(&dirs) {
         return Ok(true);
     }
     if dirs.common_dir.join("refs").join("stash").is_file() {
@@ -314,6 +313,7 @@ fn resolve_stash_oid(
 
 /// Checks for local working-tree obstructions (existing untracked/ignored files or directory/file
 /// collisions) before applying or popping a stash.
+#[allow(clippy::too_many_lines)]
 pub fn check_stash_obstructions(
     repo_root: &Path,
     stash_ref_or_oid: &str,
@@ -356,6 +356,7 @@ pub fn check_stash_obstructions(
         }
     }
 
+    let mut existing_files: Vec<(String, bool)> = Vec::new();
     for (rel, from_untracked_layer) in candidate_paths {
         let abs = dirs.worktree_root.join(&rel);
         // Directory/File collision: incoming file path is currently a directory on disk
@@ -390,22 +391,59 @@ pub fn check_stash_obstructions(
             continue;
         }
 
-        // Existing local untracked or ignored file would be clobbered
+        // Collect existing local files for batched tracked/ignored checks below.
         if abs.is_file() {
-            let tracked = GitCommand::in_repo(&dirs.worktree_root)
+            existing_files.push((rel, from_untracked_layer));
+        }
+    }
+
+    if !existing_files.is_empty() {
+        let mut tracked_set: HashSet<String> = HashSet::new();
+        for chunk in existing_files.chunks(200) {
+            let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
                 .anchored_git_dir(&dirs.git_dir)
                 .read_only()
-                .args(["ls-files", "--error-unmatch", "--", &rel])
+                .args(["--literal-pathspecs", "ls-files", "-z", "--"]);
+            for (rel, _) in chunk {
+                cmd = cmd.arg(rel);
+            }
+            if let Ok(out) = cmd.output()
+                && out.success()
+            {
+                for slice in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+                    tracked_set.insert(String::from_utf8_lossy(slice).into_owned());
+                }
+            }
+        }
+
+        let untracked_existing: Vec<(String, bool)> = existing_files
+            .into_iter()
+            .filter(|(rel, _)| !tracked_set.contains(rel))
+            .collect();
+
+        if !untracked_existing.is_empty() {
+            let mut ignored_set: HashSet<String> = HashSet::new();
+            let stdin_paths =
+                encode_nul_paths(untracked_existing.iter().map(|(rel, _)| rel.as_str()));
+            if let Ok(out) = GitCommand::in_repo(&dirs.worktree_root)
+                .anchored_git_dir(&dirs.git_dir)
+                .read_only()
+                .args(["check-ignore", "-z", "--stdin"])
+                .stdin_bytes(stdin_paths)
                 .output()
-                .is_ok_and(|o| o.success());
-            if !tracked {
-                let ignored = GitCommand::in_repo(&dirs.worktree_root)
-                    .anchored_git_dir(&dirs.git_dir)
-                    .read_only()
-                    .args(["check-ignore", "-q", "--", &rel])
-                    .output()
-                    .is_ok_and(|o| o.success());
-                let kind = if ignored { "ignored" } else { "untracked" };
+                && out.success()
+            {
+                for slice in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+                    ignored_set.insert(String::from_utf8_lossy(slice).into_owned());
+                }
+            }
+
+            for (rel, from_untracked_layer) in untracked_existing {
+                let kind = if ignored_set.contains(&rel) {
+                    "ignored"
+                } else {
+                    "untracked"
+                };
                 let layer_tag = if from_untracked_layer {
                     "untracked stash layer"
                 } else {
@@ -445,6 +483,45 @@ fn find_stash_reflog_for_oid(
     )))
 }
 
+/// Shared helper for applying (and optionally dropping) a stash entry pinned by OID.
+fn apply_or_pop_stash(
+    repo_root: &Path,
+    stash_ref_or_oid: &str,
+    restore_index: bool,
+    drop_after_apply: bool,
+) -> CoreResult<()> {
+    crate::runtime::with_repo_write_lock(repo_root, |dirs| {
+        let oid = resolve_stash_oid(&dirs.worktree_root, &dirs.git_dir, stash_ref_or_oid)?;
+        let obstructions = check_stash_obstructions(&dirs.worktree_root, &oid)?;
+        if !obstructions.is_empty() {
+            let detail = obstructions
+                .iter()
+                .take(5)
+                .map(|o| format!("`{}` ({})", o.path, o.reason))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let verb = if drop_after_apply { "pop" } else { "apply" };
+            return Err(CoreError::invalid_input(format!(
+                "cannot {verb} stash due to local working-tree obstruction(s): {detail}"
+            )));
+        }
+
+        let mut cmd = dirs.git_command().args(["stash", "apply"]);
+        if restore_index {
+            cmd = cmd.arg("--index");
+        }
+        cmd.arg(&oid).run_checked()?;
+
+        if drop_after_apply {
+            let reflog_ref = find_stash_reflog_for_oid(&dirs.worktree_root, &dirs.git_dir, &oid)?;
+            dirs.git_command()
+                .args(["stash", "drop", &reflog_ref])
+                .run_checked()?;
+        }
+        Ok(())
+    })
+}
+
 /// Applies a stash entry pinned by OID with an explicit `restore_index` (`--index`) toggle.
 /// Performs an obstruction pre-check and NEVER silently retries without `--index` on failure.
 pub fn apply_stash_with_options(
@@ -452,34 +529,7 @@ pub fn apply_stash_with_options(
     stash_ref_or_oid: &str,
     restore_index: bool,
 ) -> CoreResult<()> {
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    let oid = resolve_stash_oid(&dirs.worktree_root, &dirs.git_dir, stash_ref_or_oid)?;
-    let obstructions = check_stash_obstructions(&dirs.worktree_root, &oid)?;
-    if !obstructions.is_empty() {
-        let detail = obstructions
-            .iter()
-            .take(5)
-            .map(|o| format!("`{}` ({})", o.path, o.reason))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(CoreError::invalid_input(format!(
-            "cannot apply stash due to local working-tree obstruction(s): {detail}"
-        )));
-    }
-
-    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["stash", "apply"]);
-    if restore_index {
-        cmd = cmd.arg("--index");
-    }
-    cmd.arg(&oid).run_checked()?;
-    Ok(())
+    apply_or_pop_stash(repo_root, stash_ref_or_oid, restore_index, false)
 }
 
 /// Applies a stash entry (defaults to `restore_index = false`; use [`apply_stash_with_options`]
@@ -496,40 +546,7 @@ pub fn pop_stash_with_options(
     stash_ref_or_oid: &str,
     restore_index: bool,
 ) -> CoreResult<()> {
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    let oid = resolve_stash_oid(&dirs.worktree_root, &dirs.git_dir, stash_ref_or_oid)?;
-    let obstructions = check_stash_obstructions(&dirs.worktree_root, &oid)?;
-    if !obstructions.is_empty() {
-        let detail = obstructions
-            .iter()
-            .take(5)
-            .map(|o| format!("`{}` ({})", o.path, o.reason))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(CoreError::invalid_input(format!(
-            "cannot pop stash due to local working-tree obstruction(s): {detail}"
-        )));
-    }
-
-    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["stash", "apply"]);
-    if restore_index {
-        cmd = cmd.arg("--index");
-    }
-    cmd.arg(&oid).run_checked()?;
-
-    let reflog_ref = find_stash_reflog_for_oid(&dirs.worktree_root, &dirs.git_dir, &oid)?;
-    GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["stash", "drop", &reflog_ref])
-        .run_checked()?;
-    Ok(())
+    apply_or_pop_stash(repo_root, stash_ref_or_oid, restore_index, true)
 }
 
 /// Pops a stash entry (defaults to `restore_index = false`; use [`pop_stash_with_options`]
@@ -541,23 +558,18 @@ pub fn pop_stash(repo_root: &Path, stash_ref_or_oid: &str) -> CoreResult<()> {
 /// Drops a stash entry permanently by verifying its commit OID against the current reflog under
 /// the repository write lock (preventing positional `stash@{N}` index-shift accidents).
 pub fn drop_stash(repo_root: &Path, stash_ref_or_oid: &str) -> CoreResult<()> {
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    let reflog_ref = if is_hex_oid(stash_ref_or_oid.trim()) {
-        find_stash_reflog_for_oid(&dirs.worktree_root, &dirs.git_dir, stash_ref_or_oid.trim())?
-    } else {
-        let oid = resolve_stash_oid(&dirs.worktree_root, &dirs.git_dir, stash_ref_or_oid)?;
-        find_stash_reflog_for_oid(&dirs.worktree_root, &dirs.git_dir, &oid)?
-    };
-    GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["stash", "drop", &reflog_ref])
-        .run_checked()?;
-    Ok(())
+    crate::runtime::with_repo_write_lock(repo_root, |dirs| {
+        let reflog_ref = if is_hex_oid(stash_ref_or_oid.trim()) {
+            find_stash_reflog_for_oid(&dirs.worktree_root, &dirs.git_dir, stash_ref_or_oid.trim())?
+        } else {
+            let oid = resolve_stash_oid(&dirs.worktree_root, &dirs.git_dir, stash_ref_or_oid)?;
+            find_stash_reflog_for_oid(&dirs.worktree_root, &dirs.git_dir, &oid)?
+        };
+        dirs.git_command()
+            .args(["stash", "drop", &reflog_ref])
+            .run_checked()?;
+        Ok(())
+    })
 }
 
 /// Recovers a stash onto a brand new branch created from the stash's original base commit
@@ -635,7 +647,11 @@ pub fn shelve_selected_files(
         .args(["rev-parse", "--verify", "HEAD"])
         .output()?
         .success();
-    let diff_base = if has_head { "HEAD" } else { EMPTY_TREE_OID };
+    let diff_base = if has_head {
+        "HEAD".to_string()
+    } else {
+        empty_tree_oid(&dirs.worktree_root, &dirs.git_dir)?
+    };
 
     let branch = GitCommand::in_repo(&dirs.worktree_root)
         .anchored_git_dir(&dirs.git_dir)
@@ -687,7 +703,7 @@ pub fn shelve_selected_files(
             let mut diff_cmd = GitCommand::in_repo(&dirs.worktree_root)
                 .anchored_git_dir(&dirs.git_dir)
                 .read_only()
-                .args(["diff", "--binary", diff_base, "--"]);
+                .args(["diff", "--binary", diff_base.as_str(), "--"]);
             if let Some(orig) = status_entry.and_then(|e| e.orig_path.as_deref()) {
                 diff_cmd = diff_cmd.arg(orig);
                 tracked_diff_paths.push(orig.to_string());
@@ -729,7 +745,7 @@ pub fn shelve_selected_files(
         let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
             .anchored_git_dir(&dirs.git_dir)
             .read_only()
-            .args(["diff", "--binary", diff_base, "--"]);
+            .args(["diff", "--binary", diff_base.as_str(), "--"]);
         for p in &tracked_diff_paths {
             cmd = cmd.arg(p);
         }
@@ -889,7 +905,7 @@ fn apply_shelf_patch_file(dirs: &ResolvedGitDirs, patch_path: &Path) -> CoreResu
     let three_way = GitCommand::in_repo(&dirs.worktree_root)
         .anchored_git_dir(&dirs.git_dir)
         .args(["apply", "--3way"])
-        .arg(patch_path)
+        .path_arg(patch_path)
         .output()?;
     if three_way.success() {
         return Ok(());
@@ -902,7 +918,7 @@ fn apply_shelf_patch_file(dirs: &ResolvedGitDirs, patch_path: &Path) -> CoreResu
         .args(["ls-files", "-u"])
         .output()
         .map_or_else(|_| String::new(), |o| o.stdout_lossy());
-    let in_progress_conflict = detect_in_progress_op(&dirs.worktree_root)
+    let in_progress_conflict = detect_in_progress_op_with_dirs(dirs)
         .ok()
         .flatten()
         .is_some_and(|op| !op.conflicted_files.is_empty());
@@ -926,7 +942,7 @@ fn apply_shelf_patch_file(dirs: &ResolvedGitDirs, patch_path: &Path) -> CoreResu
         GitCommand::in_repo(&dirs.worktree_root)
             .anchored_git_dir(&dirs.git_dir)
             .args(["apply"])
-            .arg(patch_path)
+            .path_arg(patch_path)
             .run_checked()?;
         return Ok(());
     }

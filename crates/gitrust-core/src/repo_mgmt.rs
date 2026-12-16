@@ -6,9 +6,8 @@ use std::path::Path;
 
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
-use crate::runtime::repo_write_lock;
+use crate::runtime::with_repo_write_lock;
 use crate::security::redact_url_secrets;
-use crate::worktree::resolve_git_dirs;
 
 /// Configured Git remote with independent fetch and push URLs.
 ///
@@ -120,30 +119,24 @@ pub fn add_remote(
         ));
     }
 
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["remote", "add", "--", name, fetch_url])
-        .run_checked()?;
-
-    if let Some(push) = push_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && *s != fetch_url)
-    {
-        if push.starts_with('-') {
-            return Err(CoreError::invalid_input("push URL cannot start with '-'"));
-        }
-        GitCommand::in_repo(&dirs.worktree_root)
-            .anchored_git_dir(&dirs.git_dir)
-            .args(["remote", "set-url", "--push", "--", name, push])
+    with_repo_write_lock(repo_root, |dirs| {
+        dirs.git_command()
+            .args(["remote", "add", "--", name, fetch_url])
             .run_checked()?;
-    }
-    Ok(())
+
+        if let Some(push) = push_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != fetch_url)
+        {
+            if push.starts_with('-') {
+                return Err(CoreError::invalid_input("push URL cannot start with '-'"));
+            }
+            dirs.git_command()
+                .args(["remote", "set-url", "--push", "--", name, push])
+                .run_checked()?;
+        }
+        Ok(())
+    })
 }
 
 /// Updates an existing remote's fetch URL and optional separate push URL.
@@ -165,29 +158,38 @@ pub fn set_remote_urls(
         ));
     }
 
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    with_repo_write_lock(repo_root, |dirs| {
+        dirs.git_command()
+            .args(["remote", "set-url", "--", name, fetch_url])
+            .run_checked()?;
 
-    GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["remote", "set-url", "--", name, fetch_url])
-        .run_checked()?;
-
-    let effective_push = push_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fetch_url);
-    if effective_push.starts_with('-') {
-        return Err(CoreError::invalid_input("push URL cannot start with '-'"));
-    }
-    GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["remote", "set-url", "--push", "--", name, effective_push])
-        .run_checked()?;
-    Ok(())
+        let custom_push = push_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != fetch_url);
+        if let Some(push) = custom_push {
+            if push.starts_with('-') {
+                return Err(CoreError::invalid_input("push URL cannot start with '-'"));
+            }
+            dirs.git_command()
+                .args(["remote", "set-url", "--push", "--", name, push])
+                .run_checked()?;
+        } else {
+            // Remove any stale `remote.<name>.pushurl` override so push follows the fetch URL.
+            let push_key = format!("remote.{name}.pushurl");
+            let out = dirs
+                .git_command()
+                .args(["config", "--unset-all", "--", &push_key])
+                .output()?;
+            if !out.success() && out.exit_code != Some(5) {
+                return Err(CoreError::GitCommandFailed {
+                    command: format!("git config --unset-all -- {push_key}"),
+                    exit_code: out.exit_code,
+                    stderr: out.stderr_lossy().trim().to_string(),
+                });
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Renames an existing remote (`git remote rename <old> <new>`).
@@ -199,17 +201,12 @@ pub fn rename_remote(repo_root: &Path, old_name: &str, new_name: &str) -> CoreRe
             "remote names cannot be empty or start with '-'",
         ));
     }
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["remote", "rename", "--", old, new])
-        .run_checked()?;
-    Ok(())
+    with_repo_write_lock(repo_root, |dirs| {
+        dirs.git_command()
+            .args(["remote", "rename", "--", old, new])
+            .run_checked()?;
+        Ok(())
+    })
 }
 
 /// Removes a remote (`git remote remove <name>`).
@@ -220,17 +217,12 @@ pub fn remove_remote(repo_root: &Path, name: &str) -> CoreResult<()> {
             "remote name cannot be empty or start with '-'",
         ));
     }
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["remote", "remove", "--", name])
-        .run_checked()?;
-    Ok(())
+    with_repo_write_lock(repo_root, |dirs| {
+        dirs.git_command()
+            .args(["remote", "remove", "--", name])
+            .run_checked()?;
+        Ok(())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -287,43 +279,29 @@ pub fn inspect_lfs_status(repo_root: &Path) -> LfsStatus {
 
 /// Executes `git lfs pull`.
 pub fn lfs_pull(repo_root: &Path) -> CoreResult<String> {
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .network_timeouts()
-        .args(["lfs", "pull"])
-        .run_stdout_string()
+    with_repo_write_lock(repo_root, |dirs| {
+        dirs.git_command()
+            .network_timeouts()
+            .args(["lfs", "pull"])
+            .run_stdout_string()
+    })
 }
 
 /// Executes `git lfs fetch`.
 pub fn lfs_fetch(repo_root: &Path) -> CoreResult<String> {
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .network_timeouts()
-        .args(["lfs", "fetch"])
-        .run_stdout_string()
+    with_repo_write_lock(repo_root, |dirs| {
+        dirs.git_command()
+            .network_timeouts()
+            .args(["lfs", "fetch"])
+            .run_stdout_string()
+    })
 }
 
 /// Executes `git lfs prune`.
 pub fn lfs_prune(repo_root: &Path) -> CoreResult<String> {
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["lfs", "prune"])
-        .run_stdout_string()
+    with_repo_write_lock(repo_root, |dirs| {
+        dirs.git_command().args(["lfs", "prune"]).run_stdout_string()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -356,14 +334,24 @@ pub fn parse_submodule_status(stdout: &str) -> Vec<SubmoduleInfo> {
             _ => SubmoduleState::UpToDate,
         };
         let rest = line[prefix.len_utf8()..].trim();
-        let mut parts = rest.splitn(3, ' ');
-        let Some(sha) = parts.next() else { continue };
-        let Some(path) = parts.next() else { continue };
-        let describe = parts
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string);
+        let Some((sha, after_sha)) = rest.split_once(' ') else {
+            continue;
+        };
+        let after_sha = after_sha.trim();
+        if after_sha.is_empty() {
+            continue;
+        }
+        let (path, describe) = if state != SubmoduleState::Uninitialized
+            && after_sha.ends_with(')')
+            && let Some((p, desc_body)) = after_sha.rsplit_once(" (")
+        {
+            (p.trim_end(), Some(format!("({desc_body}")))
+        } else {
+            (after_sha, None)
+        };
+        if path.is_empty() {
+            continue;
+        }
         items.push(SubmoduleInfo {
             path: path.to_string(),
             sha: sha.to_string(),
@@ -377,40 +365,28 @@ pub fn parse_submodule_status(stdout: &str) -> Vec<SubmoduleInfo> {
 
 /// Executes `git submodule init`.
 pub fn submodule_init(repo_root: &Path) -> CoreResult<String> {
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["submodule", "init"])
-        .run_stdout_string()
+    with_repo_write_lock(repo_root, |dirs| {
+        dirs.git_command()
+            .args(["submodule", "init"])
+            .run_stdout_string()
+    })
 }
 
 /// Executes `git submodule update --init --recursive`.
 pub fn submodule_update_recursive(repo_root: &Path) -> CoreResult<String> {
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .network_timeouts()
-        .args(["submodule", "update", "--init", "--recursive"])
-        .run_stdout_string()
+    with_repo_write_lock(repo_root, |dirs| {
+        dirs.git_command()
+            .network_timeouts()
+            .args(["submodule", "update", "--init", "--recursive"])
+            .run_stdout_string()
+    })
 }
 
 /// Executes `git submodule sync --recursive`.
 pub fn submodule_sync(repo_root: &Path) -> CoreResult<String> {
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["submodule", "sync", "--recursive"])
-        .run_stdout_string()
+    with_repo_write_lock(repo_root, |dirs| {
+        dirs.git_command()
+            .args(["submodule", "sync", "--recursive"])
+            .run_stdout_string()
+    })
 }

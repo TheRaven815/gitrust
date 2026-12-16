@@ -148,6 +148,13 @@ pub struct ResolvedGitDirs {
     pub is_linked_worktree: bool,
 }
 
+impl ResolvedGitDirs {
+    /// Builds a [`GitCommand`] anchored to this repository's worktree root and `git_dir`.
+    pub(crate) fn git_command(&self) -> GitCommand {
+        GitCommand::in_repo(&self.worktree_root).anchored_git_dir(&self.git_dir)
+    }
+}
+
 /// Resolves `worktree_root`, `git_dir`, and shared `common_dir` directly from the filesystem
 /// without spawning a `git` subprocess.
 ///
@@ -320,7 +327,8 @@ pub(crate) fn read_loose_oid(dirs: &ResolvedGitDirs, name: &str) -> Option<Strin
         .ok()?;
     let value = output.trim();
     if name == "HEAD"
-        && let Some(reference) = value.strip_prefix("ref: ")
+        && let Some(reference) = value.strip_prefix("ref: ").map(str::trim)
+        && reference.starts_with("refs/")
     {
         return read_loose_oid(dirs, reference);
     }
@@ -435,5 +443,26 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&linked_wt);
         let _ = std::fs::remove_dir_all(&main_repo);
+    }
+
+    #[test]
+    fn read_loose_oid_guards_against_self_referential_head() {
+        let repo = create_temp_repo("loose_oid_cycle");
+        let dirs = resolve_git_dirs_fast(&repo).expect("resolve dirs");
+
+        // Normal `ref: refs/heads/main` resolves to a 40-char hex OID.
+        let valid_oid = read_loose_oid(&dirs, "HEAD");
+        assert!(
+            valid_oid
+                .as_deref()
+                .is_some_and(|oid| matches!(oid.len(), 40 | 64)),
+            "expected valid HEAD oid, got {valid_oid:?}"
+        );
+
+        // Corrupt self-referential `HEAD` must return `None` instead of overflowing the stack.
+        std::fs::write(dirs.git_dir.join("HEAD"), "ref: HEAD\n").expect("write corrupt HEAD");
+        assert_eq!(read_loose_oid(&dirs, "HEAD"), None);
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }

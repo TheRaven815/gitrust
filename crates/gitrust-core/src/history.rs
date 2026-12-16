@@ -4,14 +4,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::CoreResult;
-use crate::git_cli::GitCommand;
+use crate::git_cli::{GitCommand, GitOutput};
 use crate::i18n::Locale;
 use crate::status::FileStatusKind;
-use crate::worktree::resolve_git_dirs;
+use crate::worktree::{ResolvedGitDirs, resolve_git_dirs};
 
 /// Default page size for initial history load and infinite-scroll pagination.
 pub const DEFAULT_HISTORY_PAGE_SIZE: usize = 200;
@@ -168,17 +167,71 @@ pub struct CommitDetail {
 /// Loads a paginated slice of commits via fast NUL-delimited `git log` and computes lane graph
 /// geometry in a single pass.
 pub fn load_commit_history(repo_root: &Path, query: &HistoryQuery) -> CoreResult<HistoryPage> {
+    let (commits, has_more, next_skip) = load_commit_history_raw(repo_root, query)?;
+    let graph_rows = compute_commit_graph(&commits);
+
+    Ok(HistoryPage {
+        commits,
+        graph_rows,
+        has_more,
+        next_skip,
+    })
+}
+
+/// Loads a paginated slice of commits without computing single-page lane graph geometry.
+///
+/// Callers that append to an existing history page should use this and compute the continuous
+/// graph once over the combined commit sequence off the UI thread.
+pub fn load_commit_history_raw(
+    repo_root: &Path,
+    query: &HistoryQuery,
+) -> CoreResult<(Vec<CommitRecord>, bool, usize)> {
     let dirs = resolve_git_dirs(repo_root)?;
+    let mut out = run_commit_history_log(&dirs, query)?;
+    if !out.success()
+        && let Some(sha) = &query.sha_prefix
+    {
+        // If a hex-looking token (e.g. `deadbeef` or an issue number like `1234`) does not
+        // resolve to a commit in this repository, fall back to a message keyword search.
+        let mut fallback = query.clone();
+        fallback.sha_prefix = None;
+        fallback.keyword = Some(match &query.keyword {
+            Some(existing) => format!("{existing} {sha}"),
+            None => sha.clone(),
+        });
+        out = run_commit_history_log(&dirs, &fallback)?;
+    }
+    if !out.success() {
+        // Unborn repo or no matching ref/SHA returns empty list gracefully.
+        return Ok((Vec::new(), false, query.skip));
+    }
+
+    let mut commits = parse_nul_git_log(&out.stdout_lossy());
+    let has_more = commits.len() > query.limit;
+    if has_more {
+        commits.truncate(query.limit);
+    }
+    hydrate_exact_commit_refs(&dirs.worktree_root, &dirs.git_dir, &mut commits);
+    let next_skip = query.skip + commits.len();
+
+    Ok((commits, has_more, next_skip))
+}
+
+fn run_commit_history_log(dirs: &ResolvedGitDirs, query: &HistoryQuery) -> CoreResult<GitOutput> {
     let fetch_count = query.limit.max(1) + 1;
 
+    // Omit `%D` from `--format` (keep empty NUL slot for `parse_nul_git_log` compatibility)
+    // because `hydrate_exact_commit_refs` replaces ref decorations with exact `for-each-ref`
+    // namespaces immediately after.
     let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
-        .env("GIT_OPTIONAL_LOCKS", "0")
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only()
         .args([
             "log",
             "--topo-order",
             &format!("--max-count={fetch_count}"),
             &format!("--skip={}", query.skip),
-            "--format=%H%x00%P%x00%an%x00%as%x00%at%x00%D%x00%s%x1e",
+            "--format=%H%x00%P%x00%an%x00%as%x00%at%x00%x00%s%x1e",
         ]);
 
     if let Some(branch) = &query.branch {
@@ -210,82 +263,71 @@ pub fn load_commit_history(repo_root: &Path, query: &HistoryQuery) -> CoreResult
         cmd = cmd.arg("--regexp-ignore-case");
         cmd = cmd.arg(format!("--grep={keyword}"));
     }
-    if let Some(sha) = &query.sha_prefix {
+    if let Some(sha) = &query.sha_prefix
+        && !sha.starts_with('-')
+    {
         cmd = cmd.arg(sha);
     }
     if let Some(path_filter) = &query.path_filter {
         cmd = cmd.args(["--", path_filter]);
     }
 
-    let out = cmd.output()?;
-    if !out.success() {
-        // Unborn repo or no matching ref/SHA returns empty list gracefully.
-        return Ok(HistoryPage {
-            commits: Vec::new(),
-            graph_rows: Vec::new(),
-            has_more: false,
-            next_skip: query.skip,
-        });
-    }
-
-    let mut commits = parse_nul_git_log(&out.stdout_lossy());
-    let has_more = commits.len() > query.limit;
-    if has_more {
-        commits.truncate(query.limit);
-    }
-    hydrate_exact_commit_refs(&dirs.worktree_root, &dirs.git_dir, &mut commits);
-    let next_skip = query.skip + commits.len();
-    let graph_rows = compute_commit_graph(&commits);
-
-    Ok(HistoryPage {
-        commits,
-        graph_rows,
-        has_more,
-        next_skip,
-    })
+    cmd.output()
 }
 
 /// Replaces heuristic `%D` ref classification with exact `git for-each-ref` namespaces
 /// (`refs/heads/*` -> `LocalBranch`, `refs/remotes/*` -> `RemoteBranch`, `refs/tags/*` -> `Tag`,
 /// peeling annotated tags via `%(*objectname)`), so local branches containing `/` (e.g. `feat/login`)
 /// are never misclassified as remote branches.
+#[allow(clippy::too_many_lines)]
 fn hydrate_exact_commit_refs(worktree_root: &Path, git_dir: &Path, commits: &mut [CommitRecord]) {
     if commits.is_empty() {
         return;
     }
 
-    let head_oid = GitCommand::in_repo(worktree_root)
-        .anchored_git_dir(git_dir)
-        .read_only()
-        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
-        .output()
-        .ok()
-        .filter(crate::git_cli::GitOutput::success)
-        .map(|o| o.stdout_lossy().trim().to_string())
-        .filter(|s| !s.is_empty());
+    let (head_oid, head_branch, ref_out) = std::thread::scope(|scope| {
+        let head_oid_handle = scope.spawn(|| {
+            GitCommand::in_repo(worktree_root)
+                .anchored_git_dir(git_dir)
+                .read_only()
+                .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+                .output()
+                .ok()
+                .filter(crate::git_cli::GitOutput::success)
+                .map(|o| o.stdout_lossy().trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+        let head_branch_handle = scope.spawn(|| {
+            GitCommand::in_repo(worktree_root)
+                .anchored_git_dir(git_dir)
+                .read_only()
+                .args(["symbolic-ref", "--short", "--quiet", "HEAD"])
+                .output()
+                .ok()
+                .filter(crate::git_cli::GitOutput::success)
+                .map(|o| o.stdout_lossy().trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+        let ref_out = GitCommand::in_repo(worktree_root)
+            .anchored_git_dir(git_dir)
+            .read_only()
+            .args([
+                "for-each-ref",
+                "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)",
+                "refs/heads",
+                "refs/remotes",
+                "refs/tags",
+            ])
+            .output()
+            .ok();
+        (
+            head_oid_handle.join().ok().flatten(),
+            head_branch_handle.join().ok().flatten(),
+            ref_out,
+        )
+    });
 
-    let head_branch = GitCommand::in_repo(worktree_root)
-        .anchored_git_dir(git_dir)
-        .read_only()
-        .args(["symbolic-ref", "--short", "--quiet", "HEAD"])
-        .output()
-        .ok()
-        .filter(crate::git_cli::GitOutput::success)
-        .map(|o| o.stdout_lossy().trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let Ok(ref_out) = GitCommand::in_repo(worktree_root)
-        .anchored_git_dir(git_dir)
-        .read_only()
-        .args([
-            "for-each-ref",
-            "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)",
-            "refs/heads",
-            "refs/remotes",
-            "refs/tags",
-        ])
-        .output()
-    else {
+    let Some(ref_out) = ref_out else {
         return;
     };
     if !ref_out.success() {
@@ -417,39 +459,51 @@ fn parse_ref_decorations(raw: &str) -> (Vec<(CommitRefKind, String)>, bool) {
 
 /// Computes deterministic lane indices, pass-through rails, and cubic-bezier branch/merge edges
 /// for rendering a smooth vector commit graph.
-#[allow(clippy::too_many_lines)]
 pub fn compute_commit_graph(commits: &[CommitRecord]) -> Vec<GraphRowLayout> {
-    // Each active lane holds `(expected_commit_sha, color_idx)`.
-    let mut active_lanes: Vec<Option<(String, usize)>> = Vec::new();
-    let mut next_color: usize = 0;
-    let mut rows = Vec::with_capacity(commits.len());
+    compute_commit_graph_iter(commits)
+}
 
-    for commit in commits {
+/// Computes deterministic lane indices over any commit iterator, borrowing `&'a str` SHAs
+/// without per-row heap allocations.
+#[allow(clippy::too_many_lines)]
+pub fn compute_commit_graph_iter<'a, I>(commits: I) -> Vec<GraphRowLayout>
+where
+    I: IntoIterator<Item = &'a CommitRecord>,
+{
+    let iter = commits.into_iter();
+    let (lower, _) = iter.size_hint();
+    // Each active lane holds `(expected_commit_sha, color_idx)` borrowed from the input records.
+    let mut active_lanes: Vec<Option<(&'a str, usize)>> = Vec::new();
+    let mut next_color: usize = 0;
+    let mut rows = Vec::with_capacity(lower);
+
+    for commit in iter {
+        let commit_sha = commit.sha.as_str();
         // Find existing lane expecting this commit SHA, or allocate first free slot.
         let incoming_lane = active_lanes
             .iter()
-            .position(|slot| slot.as_ref().is_some_and(|(sha, _)| sha == &commit.sha));
+            .position(|slot| slot.is_some_and(|(sha, _)| sha == commit_sha));
         let lane = if let Some(pos) = incoming_lane {
             pos
         } else if let Some(free) = active_lanes.iter().position(Option::is_none) {
             let color = next_color;
             next_color = next_color.wrapping_add(1);
-            active_lanes[free] = Some((commit.sha.clone(), color));
+            active_lanes[free] = Some((commit_sha, color));
             free
         } else {
             let color = next_color;
             next_color = next_color.wrapping_add(1);
-            active_lanes.push(Some((commit.sha.clone(), color)));
+            active_lanes.push(Some((commit_sha, color)));
             active_lanes.len() - 1
         };
 
-        let color_idx = active_lanes[lane].as_ref().map_or(0, |(_, c)| *c);
+        let color_idx = active_lanes[lane].map_or(0, |(_, c)| c);
 
         // Collapse any secondary lanes also converging onto this same commit SHA.
         let mut outgoing_edges = Vec::new();
         for (other_lane, slot) in active_lanes.iter_mut().enumerate() {
-            if other_lane != lane && slot.as_ref().is_some_and(|(sha, _)| sha == &commit.sha) {
-                let other_color = slot.as_ref().map_or(0, |(_, c)| *c);
+            if other_lane != lane && slot.is_some_and(|(sha, _)| sha == commit_sha) {
+                let other_color = slot.map_or(0, |(_, c)| c);
                 outgoing_edges.push(GraphEdge {
                     from_lane: other_lane,
                     to_lane: lane,
@@ -468,7 +522,7 @@ pub fn compute_commit_graph(commits: &[CommitRecord]) -> Vec<GraphRowLayout> {
                 if idx == lane {
                     None
                 } else {
-                    slot.as_ref().map(|(_, c)| (idx, *c))
+                    slot.map(|(_, c)| (idx, c))
                 }
             })
             .collect();
@@ -478,12 +532,12 @@ pub fn compute_commit_graph(commits: &[CommitRecord]) -> Vec<GraphRowLayout> {
             active_lanes[lane] = None;
         } else {
             // First parent continues down the same lane unless another lane already tracks it.
-            let first_parent = &commit.parents[0];
+            let first_parent = commit.parents[0].as_str();
             if let Some(existing) = active_lanes
                 .iter()
                 .enumerate()
                 .find(|(idx, slot)| {
-                    *idx != lane && slot.as_ref().is_some_and(|(s, _)| s == first_parent)
+                    *idx != lane && slot.is_some_and(|(s, _)| s == first_parent)
                 })
                 .map(|(idx, _)| idx)
             {
@@ -495,7 +549,7 @@ pub fn compute_commit_graph(commits: &[CommitRecord]) -> Vec<GraphRowLayout> {
                     is_merge: false,
                 });
             } else {
-                active_lanes[lane] = Some((first_parent.clone(), color_idx));
+                active_lanes[lane] = Some((first_parent, color_idx));
                 outgoing_edges.push(GraphEdge {
                     from_lane: lane,
                     to_lane: lane,
@@ -505,26 +559,24 @@ pub fn compute_commit_graph(commits: &[CommitRecord]) -> Vec<GraphRowLayout> {
             }
 
             // Additional merge parents branch out to existing or newly allocated lanes.
-            for parent_sha in commit.parents.iter().skip(1) {
+            for parent_sha in commit.parents.iter().skip(1).map(String::as_str) {
                 let target_lane = if let Some(pos) = active_lanes
                     .iter()
-                    .position(|slot| slot.as_ref().is_some_and(|(s, _)| s == parent_sha))
+                    .position(|slot| slot.is_some_and(|(s, _)| s == parent_sha))
                 {
                     pos
                 } else if let Some(free) = active_lanes.iter().position(Option::is_none) {
                     let c = next_color;
                     next_color = next_color.wrapping_add(1);
-                    active_lanes[free] = Some((parent_sha.clone(), c));
+                    active_lanes[free] = Some((parent_sha, c));
                     free
                 } else {
                     let c = next_color;
                     next_color = next_color.wrapping_add(1);
-                    active_lanes.push(Some((parent_sha.clone(), c)));
+                    active_lanes.push(Some((parent_sha, c)));
                     active_lanes.len() - 1
                 };
-                let edge_color = active_lanes[target_lane]
-                    .as_ref()
-                    .map_or(color_idx, |(_, c)| *c);
+                let edge_color = active_lanes[target_lane].map_or(color_idx, |(_, c)| c);
                 outgoing_edges.push(GraphEdge {
                     from_lane: lane,
                     to_lane: target_lane,
@@ -574,21 +626,12 @@ pub fn split_conventional_prefix(summary: &str) -> (Option<&str>, &str) {
     (None, summary)
 }
 
-/// Returns the local system UTC offset in seconds using SQLite's OS-backed `localtime` modifier
-/// (zero `unsafe`, cross-platform).
-fn local_utc_offset_secs() -> i64 {
-    static OFFSET: OnceLock<i64> = OnceLock::new();
-    *OFFSET.get_or_init(|| {
-        rusqlite::Connection::open_in_memory()
-            .and_then(|conn| {
-                conn.query_row(
-                    "SELECT CAST(strftime('%s', datetime('now', 'localtime')) AS INTEGER) - CAST(strftime('%s', 'now') AS INTEGER)",
-                    [],
-                    |row| row.get::<_, i64>(0),
-                )
-            })
-            .unwrap_or(0)
-    })
+/// Returns the system's local UTC offset in seconds for the given Unix timestamp using the OS
+/// timezone database (`jiff`), reflecting DST transitions dynamically without caching stale offsets.
+fn local_utc_offset_secs_at(unix_secs: i64) -> i64 {
+    let tz = jiff::tz::TimeZone::system();
+    let ts = jiff::Timestamp::from_second(unix_secs).unwrap_or_else(|_| jiff::Timestamp::now());
+    i64::from(tz.to_offset(ts).seconds())
 }
 
 /// Formats a commit Unix timestamp into a localized tiered relative label (`Az önce`, `5 dk önce`,
@@ -602,7 +645,7 @@ pub fn format_relative_timestamp(
     format_relative_timestamp_with_offset(
         unix_secs,
         now_secs,
-        local_utc_offset_secs(),
+        local_utc_offset_secs_at(now_secs),
         iso_date,
         locale,
     )
@@ -1012,7 +1055,11 @@ pub(crate) fn parse_multi_commit_raw_numstat_z(raw: &[u8]) -> Vec<CommitFileChan
 }
 
 fn looks_like_sha_prefix(s: &str) -> bool {
-    (4..=40).contains(&s.len()) && s.chars().all(|c| c.is_ascii_hexdigit())
+    let len = s.len();
+    if !(4..=64).contains(&len) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    len >= 7 || s.bytes().any(|b| b.is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -1183,6 +1230,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn commit_detail_and_multi_summary_preserve_renames_and_non_ascii_stats() {
         let dir = std::env::temp_dir().join(format!(
             "gitrust_history_rename_stats_{}",
@@ -1209,7 +1257,11 @@ mod tests {
             .run_checked()
             .expect("quotepath");
 
-        let original_lines = (1..=12).map(|i| format!("line-{i}\n")).collect::<String>();
+        let original_lines = (1..=12).fold(String::new(), |mut acc, i| {
+            use std::fmt::Write as _;
+            let _ = writeln!(acc, "line-{i}");
+            acc
+        });
         std::fs::write(dir.join("dir/eski_dosya.txt"), &original_lines).expect("write old");
         std::fs::write(dir.join("türkçe/çalışma.txt"), "bir\niki\nüç\n").expect("write tr");
         GitCommand::in_repo(&dir)
@@ -1344,6 +1396,91 @@ mod tests {
             .find(|f| f.path == "türkçe/çalışma.txt")
             .expect("multi unicode");
         assert_eq!((m_unicode.additions, m_unicode.deletions), (3, 0));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha_prefix_heuristic_avoids_english_hex_words_and_falls_back_to_keyword_search() {
+        for word in ["added", "dead", "face", "feed", "cafe", "beef", "facade"] {
+            let q = HistoryQuery::parse_search_bar(word);
+            assert_eq!(q.sha_prefix, None, "{word} must not be treated as SHA");
+            assert_eq!(q.keyword.as_deref(), Some(word));
+        }
+        for sha_like in ["1234", "a1b2", "8f4c9a1", "deadbeef"] {
+            let q = HistoryQuery::parse_search_bar(sha_like);
+            assert_eq!(q.sha_prefix.as_deref(), Some(sha_like));
+            assert_eq!(q.keyword, None);
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "gitrust_hist_sha_fallback_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        GitCommand::in_repo(&dir)
+            .args(["init", "-b", "main"])
+            .run_checked()
+            .expect("init");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.email", "test@gitrust.dev"])
+            .run_checked()
+            .expect("email");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.name", "GitRust Test"])
+            .run_checked()
+            .expect("name");
+
+        std::fs::write(dir.join("a.txt"), "1\n").expect("write a");
+        GitCommand::in_repo(&dir)
+            .args(["add", "."])
+            .run_checked()
+            .expect("add a");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "feat: added cafe feed"])
+            .run_checked()
+            .expect("commit a");
+
+        std::fs::write(dir.join("b.txt"), "2\n").expect("write b");
+        GitCommand::in_repo(&dir)
+            .args(["add", "."])
+            .run_checked()
+            .expect("add b");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "fix: handle deadbeef sentinel"])
+            .run_checked()
+            .expect("commit b");
+
+        let head_sha = GitCommand::in_repo(&dir)
+            .args(["rev-parse", "HEAD"])
+            .run_stdout_string()
+            .expect("rev-parse")
+            .trim()
+            .to_string();
+
+        // Short English hex word searches commit messages directly.
+        let added_page =
+            load_commit_history(&dir, &HistoryQuery::parse_search_bar("added")).expect("added");
+        assert_eq!(added_page.commits.len(), 1);
+        assert_eq!(added_page.commits[0].summary, "feat: added cafe feed");
+
+        // 8-char hex word that isn't a real commit SHA falls back to keyword grep.
+        let deadbeef_page = load_commit_history(&dir, &HistoryQuery::parse_search_bar("deadbeef"))
+            .expect("deadbeef fallback");
+        assert_eq!(deadbeef_page.commits.len(), 1);
+        assert_eq!(
+            deadbeef_page.commits[0].summary,
+            "fix: handle deadbeef sentinel"
+        );
+
+        // Real 7-char commit SHA prefix resolves directly.
+        let sha_page =
+            load_commit_history(&dir, &HistoryQuery::parse_search_bar(&head_sha[..7]))
+                .expect("real sha");
+        assert!(!sha_page.commits.is_empty());
+        assert_eq!(sha_page.commits[0].sha, head_sha);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

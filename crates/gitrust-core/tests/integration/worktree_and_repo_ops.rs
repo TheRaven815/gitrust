@@ -5,7 +5,7 @@
 use gitrust_core::{
     CloneOptions, CompareTarget, DiffOptions, HistoryQuery, HistoryScope, RegistryHandle,
     RepoHealth, add_local_repo, add_remote, check_repo_health, clone_repository, compare_revisions,
-    create_worktree, infer_repo_dir_name, init_repository, list_project_files, list_remotes,
+    create_worktree, infer_repo_dir_name, init_repository, list_remotes,
     list_worktrees_detailed, load_commit_detail, load_commit_history, load_file_blame,
     load_file_gutter_diff, load_file_history, lock_worktree, parse_submodule_status,
     parse_worktree_porcelain, read_project_file, remove_remote, remove_worktree, rename_remote,
@@ -154,6 +154,15 @@ fn remote_management_crud_and_secret_redaction_work() {
 
     set_remote_urls(&repo, "upstream", "https://example.com/org/new.git", None)
         .expect("set remote urls");
+    // Unsetting push_url (`None`) must remove `remote.upstream.pushurl` rather than writing a hardcoded pushurl.
+    let pushurl_cfg = gitrust_core::GitCommand::in_repo(&repo)
+        .args(["config", "--get", "remote.upstream.pushurl"])
+        .output()
+        .expect("check pushurl config");
+    assert!(
+        !pushurl_cfg.success(),
+        "remote.upstream.pushurl should be unset when push_url is None"
+    );
     rename_remote(&repo, "upstream", "origin").expect("rename remote");
     let after_rename = list_remotes(&repo).expect("list after rename");
     assert_eq!(after_rename[0].name, "origin");
@@ -168,8 +177,8 @@ fn parse_submodule_status_classifies_all_four_states() {
     let sample = "\
  1111111111111111111111111111111111111111 libs/clean (v1.0.0)
 -2222222222222222222222222222222222222222 libs/uninit
-+3333333333333333333333333333333333333333 libs/dirty (heads/main)
-U4444444444444444444444444444444444444444 libs/conflict
++3333333333333333333333333333333333333333 libs/dirty module (heads/main)
+U4444444444444444444444444444444444444444 libs/conflict dir
 ";
     let parsed = parse_submodule_status(sample);
     assert_eq!(parsed.len(), 4);
@@ -180,7 +189,11 @@ U4444444444444444444444444444444444444444 libs/conflict
         parsed[2].state,
         gitrust_core::SubmoduleState::ModifiedCommit
     );
+    assert_eq!(parsed[2].path, "libs/dirty module");
+    assert_eq!(parsed[2].describe.as_deref(), Some("(heads/main)"));
     assert_eq!(parsed[3].state, gitrust_core::SubmoduleState::MergeConflict);
+    assert_eq!(parsed[3].path, "libs/conflict dir");
+    assert_eq!(parsed[3].describe, None);
 }
 
 #[test]
@@ -249,8 +262,16 @@ fn project_files_tree_read_write_and_inline_gutter_diff_work() {
     init_fresh_repo(&repo);
     commit_file(&repo, "src/lib.rs", "line 1\nline 2\nline 3\n", "init");
 
-    let tree = list_project_files(&repo, 500).expect("list project files");
-    assert!(tree.iter().any(|e| e.rel_path == "src/lib.rs" && !e.is_dir));
+    let root_entries = gitrust_core::project_files::list_project_dir_children(&repo, "")
+        .expect("list root project dir");
+    assert!(root_entries.iter().any(|e| e.rel_path == "src" && e.is_dir));
+    let src_entries = gitrust_core::project_files::list_project_dir_children(&repo, "src")
+        .expect("list src project dir");
+    assert!(
+        src_entries
+            .iter()
+            .any(|e| e.rel_path == "src/lib.rs" && !e.is_dir)
+    );
 
     write_project_file(
         &repo,

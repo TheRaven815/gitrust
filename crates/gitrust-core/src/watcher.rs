@@ -388,15 +388,18 @@ impl FocusRefreshGuard {
 
     /// Probes `repo_root` on focus return and compares against the cached [`RepoStateStamp`].
     pub fn check_on_focus(&self, repo_root: &Path) -> CoreResult<FocusRefreshDecision> {
+        // WSL UNC paths cannot be cheaply fingerprinted via Windows metadata; always trigger
+        // a refresh on focus return so external changes made in WSL terminals are observed.
         if crate::wsl::for_repo(repo_root).is_some() {
-            return Ok(FocusRefreshDecision::UnchangedSkip);
+            return Ok(FocusRefreshDecision::RefreshNeeded);
         }
         let dirs = resolve_git_dirs(repo_root)?;
         let key = normalize_prefix_key(&dirs.worktree_root);
         match RepoStateStamp::probe(&dirs)? {
             StampProbe::UnsupportedReftable => Ok(FocusRefreshDecision::ReftableFallbackRefresh),
-            StampProbe::UnsupportedWsl => Ok(FocusRefreshDecision::UnchangedSkip),
-            StampProbe::ComplexConfig => Ok(FocusRefreshDecision::RefreshNeeded),
+            StampProbe::UnsupportedWsl | StampProbe::ComplexConfig => {
+                Ok(FocusRefreshDecision::RefreshNeeded)
+            }
             StampProbe::Ready(stamp) => {
                 let mut map = self
                     .stamps

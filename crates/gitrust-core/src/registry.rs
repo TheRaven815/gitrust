@@ -2,6 +2,7 @@
 //! `synchronous=NORMAL`, `foreign_keys=ON`, `temp_store=MEMORY`, `STRICT` tables, schema
 //! migrations, and lossless `BLOB` OS path encoding).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use crate::error::{CoreError, CoreResult};
 use crate::platform::strip_verbatim_prefix;
 use crate::worktree::{PathRevision, SyncCounts, WorktreeId};
+
+const MAX_FETCH_HISTORY_PER_WORKTREE: i64 = 200;
 
 /// Current SQLite registry schema version.
 pub const CURRENT_SCHEMA_VERSION: u32 = 2;
@@ -985,8 +988,9 @@ fn actor_loop(conn: &mut Connection, rx: &Receiver<RegistryOp>) {
                         handle_reorder_group_worktrees(tx, group, &members)?;
                     } else {
                         let mut ids = load_ungrouped_order(tx)?;
+                        let mut seen: HashSet<WorktreeId> = ids.iter().copied().collect();
                         for record in handle_list_worktrees(tx)? {
-                            if !ids.contains(&record.id) {
+                            if seen.insert(record.id) {
                                 ids.push(record.id);
                             }
                         }
@@ -1420,26 +1424,54 @@ fn handle_record_fetch(
             return Ok(());
         }
     }
-    conn.execute(
-        "INSERT INTO fetch_history (worktree_id, started_at, finished_at, succeeded, summary)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
-        params![id.0, started_at, finished_at, i64::from(succeeded), summary],
-    )
-    .map_err(|e| CoreError::persistence("inserting fetch history", e.to_string()))?;
+    let mut insert_stmt = conn
+        .prepare_cached(
+            "INSERT INTO fetch_history (worktree_id, started_at, finished_at, succeeded, summary)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .map_err(|e| CoreError::persistence("preparing fetch history insert", e.to_string()))?;
+    insert_stmt
+        .execute(params![
+            id.0,
+            started_at,
+            finished_at,
+            i64::from(succeeded),
+            summary
+        ])
+        .map_err(|e| CoreError::persistence("inserting fetch history", e.to_string()))?;
+
+    let mut prune_stmt = conn
+        .prepare_cached(
+            "DELETE FROM fetch_history
+             WHERE worktree_id = ?1
+               AND id NOT IN (
+                   SELECT id FROM fetch_history
+                   WHERE worktree_id = ?1
+                   ORDER BY finished_at DESC, id DESC
+                   LIMIT ?2
+               )",
+        )
+        .map_err(|e| CoreError::persistence("preparing fetch history prune", e.to_string()))?;
+    prune_stmt
+        .execute(params![id.0, MAX_FETCH_HISTORY_PER_WORKTREE])
+        .map_err(|e| CoreError::persistence("pruning fetch history", e.to_string()))?;
 
     if succeeded {
-        conn.execute(
-            "UPDATE worktrees SET last_fetch_at = ?1 WHERE id = ?2 AND (last_fetch_at IS NULL OR last_fetch_at <= ?1)",
-            params![finished_at, id.0],
-        )
-        .map_err(|e| CoreError::persistence("updating last_fetch_at", e.to_string()))?;
+        let mut update_stmt = conn
+            .prepare_cached(
+                "UPDATE worktrees SET last_fetch_at = ?1 WHERE id = ?2 AND (last_fetch_at IS NULL OR last_fetch_at <= ?1)",
+            )
+            .map_err(|e| CoreError::persistence("preparing last_fetch_at update", e.to_string()))?;
+        update_stmt
+            .execute(params![finished_at, id.0])
+            .map_err(|e| CoreError::persistence("updating last_fetch_at", e.to_string()))?;
     }
     Ok(())
 }
 
 fn handle_list_worktrees(conn: &Connection) -> CoreResult<Vec<WorktreeRecord>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT id, path_blob, common_dir_blob, display_name, path_revision, is_missing,
                     last_opened_at, created_at, last_fetch_at, cached_branch, cached_upstream,
                     cached_ahead, cached_behind, cached_sync_at
@@ -1654,12 +1686,12 @@ fn handle_set_group_collapsed(conn: &Connection, group_id: i64, collapsed: bool)
 }
 
 fn handle_reorder_groups(conn: &Connection, ordered_group_ids: &[i64]) -> CoreResult<()> {
+    let mut stmt = conn
+        .prepare_cached("UPDATE repo_groups SET sort_order = ?1 WHERE id = ?2")
+        .map_err(|e| CoreError::persistence("preparing group reorder", e.to_string()))?;
     for (idx, group_id) in ordered_group_ids.iter().enumerate() {
-        conn.execute(
-            "UPDATE repo_groups SET sort_order = ?1 WHERE id = ?2",
-            params![idx as i64, group_id],
-        )
-        .map_err(|e| CoreError::persistence("reordering repo groups", e.to_string()))?;
+        stmt.execute(params![idx as i64, group_id])
+            .map_err(|e| CoreError::persistence("reordering repo groups", e.to_string()))?;
     }
     Ok(())
 }
@@ -1682,19 +1714,21 @@ fn handle_reorder_group_worktrees(
     group_id: i64,
     ordered_worktree_ids: &[WorktreeId],
 ) -> CoreResult<()> {
-    for (idx, wt_id) in ordered_worktree_ids.iter().enumerate() {
-        conn.execute(
+    let mut stmt = conn
+        .prepare_cached(
             "UPDATE group_memberships SET sort_order = ?1 WHERE group_id = ?2 AND worktree_id = ?3",
-            params![idx as i64, group_id, wt_id.0],
         )
-        .map_err(|e| CoreError::persistence("reordering group worktrees", e.to_string()))?;
+        .map_err(|e| CoreError::persistence("preparing group worktrees reorder", e.to_string()))?;
+    for (idx, wt_id) in ordered_worktree_ids.iter().enumerate() {
+        stmt.execute(params![idx as i64, group_id, wt_id.0])
+            .map_err(|e| CoreError::persistence("reordering group worktrees", e.to_string()))?;
     }
     Ok(())
 }
 
 fn handle_list_all_group_memberships(conn: &Connection) -> CoreResult<Vec<(i64, WorktreeId)>> {
     let mut stmt = conn
-        .prepare(
+        .prepare_cached(
             "SELECT group_id, worktree_id
              FROM group_memberships
              ORDER BY group_id ASC, sort_order ASC, worktree_id ASC",

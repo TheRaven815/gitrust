@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gitrust_core::{
     AdvancedOpOutcome, BatchFetchTarget, CherryPickOptions, CompareTarget, ConflictKind,
-    ConflictResolution, DiffOptions, GitCommand, InProgressOpKind, MarkdownDocBlock, MergeMode,
+    ConflictResolution, DiffOptions, GitCommand, InProgressOpKind, MergeMode,
     NestedScanLimits, OpRecoveryOutcome, RebaseAction, RegistryHandle, ResetMode, StashLayerKind,
     SubmoduleState, WorktreeSyncOutcome, WorktreeSyncStrategy, abort_in_progress_op,
     add_local_repo, add_remote, apply_stash, batch_fetch_repos, branch_from_stash,
@@ -18,9 +18,9 @@ use gitrust_core::{
     load_compare_file_diff, load_file_blame, load_file_gutter_diff, load_file_history,
     load_interactive_rebase_entries, load_multi_commit_file_diff, load_multi_commit_summary,
     load_shelf_file_diff, load_stash_layer_file_diff, load_three_way_conflict, lock_worktree,
-    parse_markdown_document, parse_submodule_status, plan_sync_with_main_worktree, preview_merge,
+    parse_submodule_status, plan_sync_with_main_worktree, preview_merge,
     preview_reset, prune_worktrees, remove_remote, remove_worktree, rename_remote,
-    resolve_conflict, restore_shelf, revert_editor_hunk, save_stash, set_remote_urls,
+    resolve_conflict, restore_shelf, rollback_hunk_in_text, save_stash, set_remote_urls,
     shelve_selected_files, unlock_worktree,
 };
 
@@ -588,32 +588,29 @@ fn multi_commit_history_blame_compare_gutter_markdown_and_repo_mgmt() {
     .expect("compare diff");
     assert!(cdiff.additions >= 1);
 
-    // Inline editor gutter diff + single-hunk revert
-    std::fs::write(
-        repo.join("main.rs"),
-        "fn a() { println!(\"hi\"); }\nfn b() { /* edited */ }\n",
-    )
-    .expect("modify main.rs");
+    // Inline editor gutter diff + single-hunk rollback
+    let edited_src = "fn a() { println!(\"hi\"); }\nfn b() { /* edited */ }\n";
+    std::fs::write(repo.join("main.rs"), edited_src).expect("modify main.rs");
     let gutter = load_file_gutter_diff(&repo, "main.rs").expect("gutter diff");
     assert!(!gutter.hunks.is_empty());
-    revert_editor_hunk(&repo, "main.rs", 0).expect("revert editor hunk");
+    let rolled = rollback_hunk_in_text(edited_src, &gutter.hunks[0]).expect("rollback editor hunk");
+    gitrust_core::write_project_file(&repo, "main.rs", &rolled).expect("write reverted");
     let after_revert = std::fs::read_to_string(repo.join("main.rs")).expect("read back");
     assert!(!after_revert.contains("edited"));
 
-    // Markdown parser via pulldown-cmark
-    let blocks = parse_markdown_document(
+    // Markdown parser via gitrust_core::markdown::parse_document
+    let doc = gitrust_core::markdown::parse_document(
         "# Title\n\nHello **world**\n\n- item 1\n\n```rust\nfn main() {}\n```\n",
+        true,
     );
-    assert!(
-        blocks
-            .iter()
-            .any(|b| matches!(b, MarkdownDocBlock::Heading { level: 1, .. }))
-    );
-    assert!(
-        blocks.iter().any(
-            |b| matches!(b, MarkdownDocBlock::CodeBlock { language, .. } if language == "rust")
-        )
-    );
+    assert!(doc.blocks.iter().any(|b| matches!(
+        b,
+        gitrust_core::markdown::Block::Heading { level: 1, .. }
+    )));
+    assert!(doc.blocks.iter().any(|b| matches!(
+        b,
+        gitrust_core::markdown::Block::Code { language, .. } if language == "rust"
+    )));
 
     // Remotes (separate fetch & push URLs), LFS status & Submodule parser
     add_remote(

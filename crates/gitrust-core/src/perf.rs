@@ -101,18 +101,30 @@ pub fn current_process_rss_bytes() -> Option<u64> {
         if !out.status.success() {
             return None;
         }
-        let line = String::from_utf8_lossy(&out.stdout);
-        // CSV columns: "Image Name","PID","Session Name","Session#","Mem Usage" (e.g. "18,432 K")
-        let last_col = line.trim().rsplit(',').next()?;
-        let digits: String = last_col.chars().filter(char::is_ascii_digit).collect();
-        let kb = digits.parse::<u64>().ok()?;
-        Some(kb * 1024)
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        parse_windows_tasklist_csv_rss_bytes(&stdout)
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn parse_windows_tasklist_csv_rss_bytes(stdout: &str) -> Option<u64> {
+    let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    // CSV columns: "Image Name","PID","Session Name","Session#","Mem Usage" (e.g. "18,432 K").
+    // Split on `","` so locale thousands-separator commas inside `"Mem Usage"` are preserved.
+    let inner = line.strip_prefix('"')?.strip_suffix('"')?;
+    let mut cols = inner.rsplit("\",\"");
+    let mem_col = cols.next()?;
+    if cols.count() < 4 {
+        return None;
+    }
+    let digits: String = mem_col.chars().filter(char::is_ascii_digit).collect();
+    let kb = digits.parse::<u64>().ok()?;
+    kb.checked_mul(1024)
 }
 
 #[cfg(test)]
@@ -126,5 +138,45 @@ mod tests {
             assert!(bytes > 0);
             assert!(mb < 512, "unexpectedly high test process RSS: {mb} MB");
         }
+    }
+
+    #[test]
+    fn windows_tasklist_csv_parser_handles_commas_dots_and_nbsp_separators() {
+        assert_eq!(
+            parse_windows_tasklist_csv_rss_bytes(
+                "\"gitrust.exe\",\"1234\",\"Console\",\"1\",\"18,432 K\"\r\n"
+            ),
+            Some(18_432 * 1024)
+        );
+        assert_eq!(
+            parse_windows_tasklist_csv_rss_bytes(
+                "\"gitrust.exe\",\"1234\",\"Console\",\"1\",\"18,000 K\"\r\n"
+            ),
+            Some(18_000 * 1024)
+        );
+        assert_eq!(
+            parse_windows_tasklist_csv_rss_bytes(
+                "\"gitrust.exe\",\"1234\",\"Console\",\"1\",\"1,234,567 K\"\r\n"
+            ),
+            Some(1_234_567 * 1024)
+        );
+        assert_eq!(
+            parse_windows_tasklist_csv_rss_bytes(
+                "\"gitrust.exe\",\"1234\",\"Console\",\"1\",\"18.432 K\"\r\n"
+            ),
+            Some(18_432 * 1024)
+        );
+        assert_eq!(
+            parse_windows_tasklist_csv_rss_bytes(
+                "\"gitrust.exe\",\"1234\",\"Console\",\"1\",\"18\u{a0}432 Ko\"\r\n"
+            ),
+            Some(18_432 * 1024)
+        );
+        assert_eq!(
+            parse_windows_tasklist_csv_rss_bytes(
+                "INFO: No tasks are running which match the specified criteria.\r\n"
+            ),
+            None
+        );
     }
 }

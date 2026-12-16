@@ -4,37 +4,47 @@
 
 #[cfg(feature = "gui")]
 use gpui::{
-    Bounds, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, ParentElement,
-    PathBuilder, ScrollEvent, StatefulInteractiveElement, Styled, Window, canvas, div, fill, point,
-    prelude::FluentBuilder, px, size,
+    Bounds, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, PathBuilder,
+    StatefulInteractiveElement, Styled, Window, canvas, div, fill, point, prelude::FluentBuilder,
+    px, size,
 };
 
 #[cfg(feature = "gui")]
 use gitrust_core::{Locale, active_locale, split_conventional_prefix};
 
 #[cfg(feature = "gui")]
+use crate::components::overlays::{CommandId, ContextMenuItem};
+#[cfg(feature = "gui")]
 use crate::components::ui_icons::{UiIcon, render_ui_icon};
 #[cfg(feature = "gui")]
-use crate::components::virtual_list::{
-    build_virtual_list, compute_vertical_scrollbar_thumb, scroll_top_for_thumb_drag,
-};
+use crate::components::virtual_list::build_virtual_list;
 #[cfg(feature = "gui")]
 use crate::theme::{active_palette, author_avatar_color, author_initials};
 #[cfg(feature = "gui")]
+use crate::workspace::CockpitWorkspace;
+#[cfg(feature = "gui")]
 use crate::workspace::model::RefKind;
-#[cfg(feature = "gui")]
-use crate::workspace::{CockpitWorkspace, DragTarget};
 
-#[cfg(feature = "gui")]
+#[cfg(any(feature = "gui", test))]
 const LANE_SPACING_PX: f32 = 12.0;
-#[cfg(feature = "gui")]
+#[cfg(any(feature = "gui", test))]
+const MIN_LANE_SPACING_PX: f32 = 9.0;
+#[cfg(any(feature = "gui", test))]
 const GRAPH_LEFT_PAD_PX: f32 = 8.0;
-#[cfg(feature = "gui")]
-pub(crate) const SCROLLBAR_TRACK_PAD_Y: f32 = 2.0;
-#[cfg(feature = "gui")]
-pub(crate) const SCROLLBAR_MIN_THUMB_PX: f32 = 24.0;
-#[cfg(feature = "gui")]
-const SCROLLBAR_WIDTH_PX: f32 = 10.0;
+
+/// Computes `(lane_spacing_px, graph_span_px)` so commit graph nodes (radius 3.4px) never overlap
+/// even when repositories have more than 8 concurrent lanes.
+#[cfg(any(feature = "gui", test))]
+pub(crate) fn compute_graph_lane_metrics(max_lanes: usize) -> (f32, f32) {
+    let lanes = max_lanes.max(1);
+    let lane_spacing = if lanes <= 8 {
+        LANE_SPACING_PX
+    } else {
+        (144.0 / lanes as f32).clamp(MIN_LANE_SPACING_PX, LANE_SPACING_PX)
+    };
+    let graph_span = (lanes.saturating_sub(1) as f32) * lane_spacing + LANE_SPACING_PX;
+    (lane_spacing, graph_span)
+}
 
 #[cfg(feature = "gui")]
 impl CockpitWorkspace {
@@ -62,8 +72,7 @@ impl CockpitWorkspace {
             })
             .max()
             .unwrap_or(1);
-        let graph_span = max_lanes.clamp(1, 8) as f32 * LANE_SPACING_PX;
-        let lane_spacing = graph_span / max_lanes as f32;
+        let (lane_spacing, graph_span) = compute_graph_lane_metrics(max_lanes);
         let active_filter = !self.history.search_input.read(cx).text().trim().is_empty();
 
         let all_branches_scope =
@@ -109,9 +118,7 @@ impl CockpitWorkspace {
                     })
                     .cursor_pointer()
                     .flex_shrink_0()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                             let next = match this.history.scope {
                                 gitrust_core::HistoryScope::Head => {
                                     gitrust_core::HistoryScope::AllBranches
@@ -160,9 +167,7 @@ impl CockpitWorkspace {
                         .text_xs()
                         .text_color(palette.muted.gpui())
                         .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, _, cx| {
                                 this.history
                                     .search_input
                                     .update(cx, crate::text_field::TextField::clear);
@@ -193,10 +198,11 @@ impl CockpitWorkspace {
                                 .text_size(px(10.5))
                                 .font_family(crate::theme::active_code_font())
                                 .text_color(palette.primary.gpui())
-                                .child(format!(
-                                    "{} sel",
-                                    self.history.selected_commit_indices.len()
-                                )),
+                                .child(if locale == Locale::Tr {
+                                    format!("{} seçili", self.history.selected_commit_indices.len())
+                                } else {
+                                    format!("{} sel", self.history.selected_commit_indices.len())
+                                }),
                         )
                     })
                     .child(
@@ -212,9 +218,7 @@ impl CockpitWorkspace {
                             .text_size(px(10.5))
                             .text_color(palette.muted.gpui())
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                     this.execute_command(
                                         crate::components::overlays::CommandId::SelectAllCommits,
                                         window,
@@ -222,7 +226,7 @@ impl CockpitWorkspace {
                                     );
                                 }),
                             )
-                            .child("All"),
+                            .child(if locale == Locale::Tr { "Tümü" } else { "All" }),
                     )
                     .child(
                         div()
@@ -245,8 +249,11 @@ impl CockpitWorkspace {
                     let Some(commit) = this.history.commits.get(idx) else {
                         continue;
                     };
-                    let selected = this.history.log_list_state.selected_index == Some(idx)
-                        || this.history.selected_commit_indices.contains(&idx);
+                    let selected = if this.history.selected_commit_indices.is_empty() {
+                        this.history.log_list_state.selected_index == Some(idx)
+                    } else {
+                        this.history.selected_commit_indices.contains(&idx)
+                    };
                     let avatar_bg = author_avatar_color(palette, &commit.author);
                     let initials = author_initials(&commit.author);
                     let status_bar_hover = this.status_bar.clone();
@@ -441,10 +448,13 @@ impl CockpitWorkspace {
                                         {
                                             this.history.selected_commit_indices.insert(prev);
                                         }
-                                        if !this.history.selected_commit_indices.remove(&idx) {
+                                        if this.history.selected_commit_indices.remove(&idx) {
+                                            this.history.log_list_state.selected_index =
+                                                this.history.selected_commit_indices.iter().next_back().copied();
+                                        } else {
                                             this.history.selected_commit_indices.insert(idx);
+                                            this.history.log_list_state.selected_index = Some(idx);
                                         }
-                                        this.history.log_list_state.selected_index = Some(idx);
                                         this.refresh_multi_commit_summary(cx);
                                     } else {
                                         this.history.selected_commit_indices.clear();
@@ -474,101 +484,99 @@ impl CockpitWorkspace {
                                     let mut cp_shas = rv_shas.clone();
                                     cp_shas.reverse();
                                     let mut ctx_items = vec![
-                                        crate::components::overlays::ContextMenuItem::Action {
-                                            id: crate::components::overlays::CommandId::OpenCreateBranchAtCommit(
-                                                sha_for_ctx.clone(),
-                                            ),
-                                            label: if is_tr {
-                                                "Buradan Yeni Branch Oluştur...".to_string()
+                                        ContextMenuItem::action(
+                                            CommandId::OpenCreateBranchAtCommit(sha_for_ctx.clone()),
+                                            if is_tr {
+                                                "Buradan Yeni Branch Oluştur..."
                                             } else {
-                                                "New Branch from Here...".to_string()
+                                                "New Branch from Here..."
                                             },
-                                            shortcut: None,
-                                            danger: false, enabled: true, subtitle: None, checked: None, },
-                                        crate::components::overlays::ContextMenuItem::Action {
-                                            id: crate::components::overlays::CommandId::OpenCreateTagAtCommit(
-                                                sha_for_ctx.clone(),
-                                            ),
-                                            label: if is_tr {
-                                                "Bu Commit'e Etiket (Tag) Ekle...".to_string()
+                                            None,
+                                            false,
+                                        ),
+                                        ContextMenuItem::action(
+                                            CommandId::OpenCreateTagAtCommit(sha_for_ctx.clone()),
+                                            if is_tr {
+                                                "Bu Commit'e Etiket (Tag) Ekle..."
                                             } else {
-                                                "New Tag at Commit...".to_string()
+                                                "New Tag at Commit..."
                                             },
-                                            shortcut: None,
-                                            danger: false, enabled: true, subtitle: None, checked: None, },
-                                        crate::components::overlays::ContextMenuItem::Separator,
-                                        crate::components::overlays::ContextMenuItem::Action {
-                                            id: crate::components::overlays::CommandId::OpenCherryPickDialog(cp_shas),
-                                            label: if is_tr {
+                                            None,
+                                            false,
+                                        ),
+                                        ContextMenuItem::Separator,
+                                        ContextMenuItem::action(
+                                            CommandId::OpenCherryPickDialog(cp_shas),
+                                            if is_tr {
                                                 format!("Cherry-Pick Uygula ({} commit)...", rv_shas.len())
                                             } else {
                                                 format!("Cherry-Pick ({} commit)...", rv_shas.len())
                                             },
-                                            shortcut: None,
-                                            danger: false,
-                                            enabled: true,
-                                            subtitle: None,
-                                            checked: None,
-                                        },
-                                        crate::components::overlays::ContextMenuItem::Action {
-                                            id: crate::components::overlays::CommandId::OpenRevertDialog(rv_shas.clone()),
-                                            label: if is_tr {
-                                                "Revert (Geri Al)...".to_string()
+                                            None,
+                                            false,
+                                        ),
+                                        ContextMenuItem::action(
+                                            CommandId::OpenRevertDialog(rv_shas.clone()),
+                                            if is_tr {
+                                                "Revert (Geri Al)..."
                                             } else {
-                                                "Revert Commit(s)...".to_string()
+                                                "Revert Commit(s)..."
                                             },
-                                            shortcut: None,
-                                            danger: false, enabled: true, subtitle: None, checked: None, },
+                                            None,
+                                            false,
+                                        ),
                                     ];
                                     if rv_shas.len() == 2 {
-                                        ctx_items.push(crate::components::overlays::ContextMenuItem::Action {
-                                            id: crate::components::overlays::CommandId::OpenCompareTab {
+                                        ctx_items.push(ContextMenuItem::action(
+                                            CommandId::OpenCompareTab {
                                                 left: rv_shas[1].clone(),
                                                 right: rv_shas[0].clone(),
                                             },
-                                            label: if is_tr {
-                                                "Seçili 2 Commit'i Karşılaştır".to_string()
+                                            if is_tr {
+                                                "Seçili 2 Commit'i Karşılaştır"
                                             } else {
-                                                "Compare 2 Selected Commits".to_string()
+                                                "Compare 2 Selected Commits"
                                             },
-                                            shortcut: None,
-                                            danger: false, enabled: true, subtitle: None, checked: None, });
+                                            None,
+                                            false,
+                                        ));
                                     }
                                     ctx_items.extend([
-                                        crate::components::overlays::ContextMenuItem::Separator,
-                                        crate::components::overlays::ContextMenuItem::Action {
-                                            id: crate::components::overlays::CommandId::OpenInteractiveRebaseDialog(
-                                                sha_for_ctx.clone(),
-                                            ),
-                                            label: if is_tr {
-                                                "Bu Commit'ten İnteraktif Rebase...".to_string()
+                                        ContextMenuItem::Separator,
+                                        ContextMenuItem::action(
+                                            CommandId::OpenInteractiveRebaseDialog(sha_for_ctx.clone()),
+                                            if is_tr {
+                                                "Bu Commit'ten İnteraktif Rebase..."
                                             } else {
-                                                "Interactive Rebase from Here...".to_string()
+                                                "Interactive Rebase from Here..."
                                             },
-                                            shortcut: None,
-                                            danger: false, enabled: true, subtitle: None, checked: None, },
-                                        crate::components::overlays::ContextMenuItem::Action {
-                                            id: crate::components::overlays::CommandId::OpenCompareTab {
+                                            None,
+                                            false,
+                                        ),
+                                        ContextMenuItem::action(
+                                            CommandId::OpenCompareTab {
                                                 left: sha_for_ctx.clone(),
                                                 right: "HEAD".to_string(),
                                             },
-                                            label: if is_tr {
-                                                "HEAD ile Karşılaştır".to_string()
+                                            if is_tr {
+                                                "HEAD ile Karşılaştır"
                                             } else {
-                                                "Compare with HEAD".to_string()
+                                                "Compare with HEAD"
                                             },
-                                            shortcut: None,
-                                            danger: false, enabled: true, subtitle: None, checked: None, },
-                                        crate::components::overlays::ContextMenuItem::Separator,
-                                        crate::components::overlays::ContextMenuItem::Action {
-                                            id: crate::components::overlays::CommandId::OpenResetDialog(sha_for_ctx.clone()),
-                                            label: if is_tr {
-                                                "Bu Commit'e Reset (Soft/Mixed/Hard)...".to_string()
+                                            None,
+                                            false,
+                                        ),
+                                        ContextMenuItem::Separator,
+                                        ContextMenuItem::action(
+                                            CommandId::OpenResetDialog(sha_for_ctx.clone()),
+                                            if is_tr {
+                                                "Bu Commit'e Reset (Soft/Mixed/Hard)..."
                                             } else {
-                                                "Reset HEAD to Here (Soft/Mixed/Hard)...".to_string()
+                                                "Reset HEAD to Here (Soft/Mixed/Hard)..."
                                             },
-                                            shortcut: None,
-                                            danger: true, enabled: true, subtitle: None, checked: None, },
+                                            None,
+                                            true,
+                                        ),
                                     ]);
                                     this.open_context_menu(x, y, ctx_items, cx);
                                 }),
@@ -645,9 +653,7 @@ impl CockpitWorkspace {
                 .text_xs()
                 .text_color(palette.primary.gpui())
                 .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, _, cx| {
                         this.reload_commit_history(true, cx);
                     }),
                 )
@@ -682,129 +688,14 @@ impl CockpitWorkspace {
                 .child(empty_msg)
                 .into_any_element()
         } else {
-            let scrollbar_dragging =
-                matches!(self.active_drag, Some((DragTarget::HistoryScrollbar, _)));
-            let scrollbar_hovered = self.history.log_scrollbar_hovered;
-            let scroll_handle_for_paint = self.history.log_list_state.scroll_handle.clone();
-            let thumb_color = if scrollbar_dragging {
-                palette.primary.gpui()
-            } else if scrollbar_hovered {
-                palette.subtle.gpui()
-            } else {
-                palette.border_strong.gpui()
-            };
-            let scrollbar_canvas = canvas(
-                |_, _, _| (),
-                move |bounds: Bounds<gpui::Pixels>, (), window, _cx| {
-                    let state = scroll_handle_for_paint.0.borrow();
-                    let viewport_h = f32::from(state.base_handle.bounds().size.height);
-                    let max_scroll = f32::from(state.base_handle.max_offset().y);
-                    let scroll_top = (-f32::from(state.base_handle.offset().y)).max(0.0);
-                    drop(state);
-
-                    let track_h =
-                        (f32::from(bounds.size.height) - SCROLLBAR_TRACK_PAD_Y * 2.0).max(0.0);
-                    let Some(thumb) = compute_vertical_scrollbar_thumb(
-                        viewport_h,
-                        max_scroll,
-                        scroll_top,
-                        track_h,
-                        SCROLLBAR_MIN_THUMB_PX,
-                    ) else {
-                        return;
-                    };
-
-                    let thumb_w = (f32::from(bounds.size.width) - 4.0).max(4.0);
-                    let thumb_x =
-                        f32::from(bounds.origin.x) + (f32::from(bounds.size.width) - thumb_w) * 0.5;
-                    let thumb_y = f32::from(bounds.origin.y) + SCROLLBAR_TRACK_PAD_Y + thumb.top;
-                    window.paint_quad(
-                        fill(
-                            Bounds::new(
-                                point(px(thumb_x), px(thumb_y)),
-                                size(px(thumb_w), px(thumb.height)),
-                            ),
-                            thumb_color,
-                        )
-                        .corner_radii(px(thumb_w * 0.5)),
-                    );
-                },
+            self.wrap_virtual_list_scrollbar(
+                "commit-log-scrollbar",
+                &self.history.log_list_state,
+                list,
+                26.0,
+                cx,
             )
-            .size_full();
-
-            let scrollbar = div()
-                .id("commit-log-scrollbar")
-                .w(px(SCROLLBAR_WIDTH_PX))
-                .h_full()
-                .flex_shrink_0()
-                .bg(if scrollbar_dragging || scrollbar_hovered {
-                    palette.chrome.gpui()
-                } else {
-                    palette.panel.gpui()
-                })
-                .border_l_1()
-                .border_color(palette.border.gpui())
-                .cursor_pointer()
-                .on_hover(cx.listener(|this, hovered, _, cx| {
-                    if this.history.log_scrollbar_hovered != *hovered {
-                        this.history.log_scrollbar_hovered = *hovered;
-                        cx.notify();
-                    }
-                }))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                        let Some((track_top, thumb)) =
-                            this.history.log_list_state.vertical_scrollbar_metrics(
-                                SCROLLBAR_TRACK_PAD_Y,
-                                SCROLLBAR_MIN_THUMB_PX,
-                            )
-                        else {
-                            return;
-                        };
-                        let pointer_y = f32::from(ev.position.y);
-                        let local_y = pointer_y - track_top;
-                        let hit_thumb = local_y >= thumb.top && local_y <= thumb.top + thumb.height;
-                        let grab_offset = if hit_thumb {
-                            local_y - thumb.top
-                        } else {
-                            let centered = thumb.height * 0.5;
-                            let next_top =
-                                scroll_top_for_thumb_drag(pointer_y, track_top, centered, thumb);
-                            this.history.log_list_state.set_scroll_top(next_top);
-                            centered
-                        };
-                        this.history.log_scrollbar_grab_offset = grab_offset;
-                        this.active_drag = Some((DragTarget::HistoryScrollbar, ev.position));
-                        cx.notify();
-                    }),
-                )
-                .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                    let delta = ev.delta.pixel_delta(px(26.0));
-                    let dy = f32::from(delta.y);
-                    if dy.abs() > 0.1 {
-                        this.history.log_list_state.scroll_by_delta_y(dy);
-                        cx.notify();
-                    }
-                }))
-                .child(scrollbar_canvas);
-
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_row()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .overflow_hidden()
-                        .child(list),
-                )
-                .child(scrollbar)
-                .into_any_element()
+            .into_any_element()
         };
 
         div()
@@ -854,5 +745,27 @@ fn paint_circle(
     pb.close();
     if let Ok(path) = pb.build() {
         window.paint_path(path, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GRAPH_LEFT_PAD_PX, MIN_LANE_SPACING_PX, compute_graph_lane_metrics};
+
+    #[test]
+    fn graph_lane_metrics_prevent_node_overlap_beyond_eight_lanes() {
+        for lanes in [1usize, 4, 8, 12, 16, 24] {
+            let (spacing, span) = compute_graph_lane_metrics(lanes);
+            assert!(
+                spacing >= MIN_LANE_SPACING_PX,
+                "lane spacing {spacing} must stay >= {MIN_LANE_SPACING_PX} for {lanes} lanes"
+            );
+            let graph_w = GRAPH_LEFT_PAD_PX * 2.0 + span;
+            let rightmost_x = GRAPH_LEFT_PAD_PX + (lanes.saturating_sub(1) as f32) * spacing;
+            assert!(
+                rightmost_x + 6.0 <= graph_w,
+                "rightmost node center {rightmost_x} overflows canvas width {graph_w} for {lanes} lanes"
+            );
+        }
     }
 }

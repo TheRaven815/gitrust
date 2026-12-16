@@ -24,7 +24,7 @@ serde_json = "1.0"
 syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
 thiserror = "2.0"
 toml = "0.8"
-ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs", "gzip", "json"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs", "gzip", "json", "socks-proxy"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

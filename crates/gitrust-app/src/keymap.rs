@@ -416,6 +416,11 @@ pub mod gpui_actions {
         }
     }
 
+    /// Keybinding context restricting workspace navigation/rename shortcuts so they never fire
+    /// inside text inputs or while a modal overlay owns focus.
+    const WORKSPACE_ONLY_CTX: Option<&str> =
+        Some("CockpitWorkspace && !TextField && !MultilineTextField && !ModalOverlay");
+
     /// Keystroke and context pairs registered by [`register_keybindings`].
     #[cfg(test)]
     pub(crate) const REGISTERED_GLOBAL_KEYSTROKES: &[(&str, Option<&str>)] = &[
@@ -434,17 +439,17 @@ pub mod gpui_actions {
         ("secondary-5", None),
         ("secondary-enter", None),
         ("secondary-shift-enter", None),
-        ("f2", Some("CockpitWorkspace")),
-        ("left", Some("CockpitWorkspace")),
-        ("right", Some("CockpitWorkspace")),
+        ("f2", WORKSPACE_ONLY_CTX),
+        ("left", WORKSPACE_ONLY_CTX),
+        ("right", WORKSPACE_ONLY_CTX),
         ("secondary-=", None),
         ("secondary-+", None),
         ("secondary--", None),
         ("secondary-0", None),
         ("escape", None),
-        ("tab", Some("CockpitWorkspace")),
-        ("shift-tab", Some("CockpitWorkspace")),
-        ("enter", Some("CockpitWorkspace")),
+        ("tab", WORKSPACE_ONLY_CTX),
+        ("shift-tab", WORKSPACE_ONLY_CTX),
+        ("enter", WORKSPACE_ONLY_CTX),
         ("alt-shift-h", None),
         ("secondary-,", None),
         ("secondary-/", None),
@@ -469,17 +474,17 @@ pub mod gpui_actions {
             load_keybinding("secondary-5", SelectSidebarTab5, None, cx),
             load_keybinding("secondary-enter", CommitStaged, None, cx),
             load_keybinding("secondary-shift-enter", CommitAndPush, None, cx),
-            load_keybinding("f2", RenameSelected, Some("CockpitWorkspace"), cx),
-            load_keybinding("left", NavigatePrev, Some("CockpitWorkspace"), cx),
-            load_keybinding("right", NavigateNext, Some("CockpitWorkspace"), cx),
+            load_keybinding("f2", RenameSelected, WORKSPACE_ONLY_CTX, cx),
+            load_keybinding("left", NavigatePrev, WORKSPACE_ONLY_CTX, cx),
+            load_keybinding("right", NavigateNext, WORKSPACE_ONLY_CTX, cx),
             load_keybinding("secondary-=", ZoomIn, None, cx),
             load_keybinding("secondary-+", ZoomIn, None, cx),
             load_keybinding("secondary--", ZoomOut, None, cx),
             load_keybinding("secondary-0", ZoomReset, None, cx),
             load_keybinding("escape", DismissOverlay, None, cx),
-            load_keybinding("tab", FocusNextZone, Some("CockpitWorkspace"), cx),
-            load_keybinding("shift-tab", FocusPrevZone, Some("CockpitWorkspace"), cx),
-            load_keybinding("enter", ActivateFocusedZone, Some("CockpitWorkspace"), cx),
+            load_keybinding("tab", FocusNextZone, WORKSPACE_ONLY_CTX, cx),
+            load_keybinding("shift-tab", FocusPrevZone, WORKSPACE_ONLY_CTX, cx),
+            load_keybinding("enter", ActivateFocusedZone, WORKSPACE_ONLY_CTX, cx),
             load_keybinding("alt-shift-h", ToggleHighContrast, None, cx),
             load_keybinding("secondary-,", OpenSettings, None, cx),
             load_keybinding("secondary-/", OpenShortcutsDialog, None, cx),

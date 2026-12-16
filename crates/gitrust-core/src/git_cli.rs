@@ -201,10 +201,10 @@ const INHERITED_GIT_ENV_VARS: &[&str] = &[
 /// Default non-interactive SSH command used when the user has not set `GIT_SSH_COMMAND`.
 const DEFAULT_GIT_SSH_COMMAND: &str = "ssh -o BatchMode=yes -o ConnectTimeout=15";
 
-const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+pub(crate) const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
 
-fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(FNV1A_PRIME);
@@ -212,16 +212,67 @@ fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Truncates a UTF-8 byte slice to at most `max_bytes` on a valid UTF-8 char boundary.
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
+    fnv1a_update(FNV1A_OFFSET_BASIS, bytes)
+}
+
+/// Truncates a UTF-8 byte buffer to at most `max_bytes` and strips any incomplete trailing
+/// multi-byte UTF-8 sequence left over from capping a raw byte stream mid-codepoint.
 fn truncate_utf8_cap(bytes: &mut Vec<u8>, max_bytes: usize) {
-    if bytes.len() <= max_bytes {
+    if bytes.len() > max_bytes {
+        bytes.truncate(max_bytes);
+    }
+    trim_trailing_incomplete_utf8(bytes);
+}
+
+/// Drops an incomplete trailing UTF-8 sequence (1–3 bytes) at the end of `bytes`.
+fn trim_trailing_incomplete_utf8(bytes: &mut Vec<u8>) {
+    if bytes.is_empty() {
         return;
     }
-    let mut cut = max_bytes;
-    while cut > 0 && (bytes[cut] & 0b1100_0000) == 0b1000_0000 {
-        cut -= 1;
+    let len = bytes.len();
+    let mut i = len;
+    while i > 0 && len - i < 4 && (bytes[i - 1] & 0b1100_0000) == 0b1000_0000 {
+        i -= 1;
     }
-    bytes.truncate(cut);
+    if i == 0 {
+        return;
+    }
+    let lead_idx = i - 1;
+    let lead = bytes[lead_idx];
+    let expected_len = if lead < 0x80 {
+        1
+    } else if (lead & 0b1110_0000) == 0b1100_0000 {
+        2
+    } else if (lead & 0b1111_0000) == 0b1110_0000 {
+        3
+    } else if (lead & 0b1111_1000) == 0b1111_0000 {
+        4
+    } else {
+        return;
+    };
+    if len - lead_idx < expected_len {
+        bytes.truncate(lead_idx);
+    }
+}
+
+/// Returns the repository's canonical empty-tree object ID (works for both SHA-1 and SHA-256 repos).
+pub(crate) fn empty_tree_oid(worktree_root: &Path, git_dir: &Path) -> CoreResult<String> {
+    let out = GitCommand::in_repo(worktree_root)
+        .anchored_git_dir(git_dir)
+        .read_only()
+        .args(["hash-object", "-t", "tree", "--stdin"])
+        .stdin_bytes(Vec::new())
+        .run_stdout_string()?;
+    let oid = out.trim();
+    if oid.is_empty() {
+        return Err(CoreError::GitCommandFailed {
+            command: "git hash-object -t tree --stdin".to_string(),
+            exit_code: Some(1),
+            stderr: "git hash-object returned empty OID".to_string(),
+        });
+    }
+    Ok(oid.to_string())
 }
 
 /// Drains a reader in 8 KiB chunks while keeping at most `limit_bytes` in memory, updating a
@@ -428,6 +479,22 @@ impl CappedGitOutput {
     }
 }
 
+#[derive(Debug, Clone)]
+enum GitArg {
+    /// Plain text/flag/ref argument passed verbatim without WSL path translation.
+    Literal(OsString),
+    /// Filesystem path argument translated to Linux/WSL form when targeting a WSL repository.
+    Path(OsString),
+}
+
+impl GitArg {
+    fn as_os_str(&self) -> &OsStr {
+        match self {
+            Self::Literal(raw) | Self::Path(raw) => raw.as_os_str(),
+        }
+    }
+}
+
 /// Hardened fluent builder for invoking the native system `git` binary.
 ///
 /// Automatically enforces:
@@ -448,7 +515,7 @@ pub struct GitCommand {
     read_only_locks: bool,
     network_timeouts: bool,
     literal_pathspecs: bool,
-    args: Vec<OsString>,
+    args: Vec<GitArg>,
     extra_envs: Vec<(OsString, OsString)>,
     stdin_payload: Option<Vec<u8>>,
 }
@@ -521,20 +588,41 @@ impl GitCommand {
         self
     }
 
-    /// Appends a single CLI argument.
+    /// Appends a single literal CLI argument (never rewritten as a WSL path).
     pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
-        self.args.push(arg.as_ref().to_os_string());
+        self.args.push(GitArg::Literal(arg.as_ref().to_os_string()));
         self
     }
 
-    /// Appends multiple CLI arguments.
+    /// Appends multiple literal CLI arguments (never rewritten as WSL paths).
     pub fn args<I, S>(mut self, args: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
         for a in args {
-            self.args.push(a.as_ref().to_os_string());
+            self.args.push(GitArg::Literal(a.as_ref().to_os_string()));
+        }
+        self
+    }
+
+    /// Appends a filesystem path argument, translating Windows/UNC paths to Linux form when
+    /// executing inside WSL.
+    pub fn path_arg(mut self, path: impl AsRef<Path>) -> Self {
+        self.args
+            .push(GitArg::Path(path.as_ref().as_os_str().to_os_string()));
+        self
+    }
+
+    /// Appends multiple filesystem path arguments with WSL path translation.
+    pub fn path_args<I, P>(mut self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        for p in paths {
+            self.args
+                .push(GitArg::Path(p.as_ref().as_os_str().to_os_string()));
         }
         self
     }
@@ -586,7 +674,7 @@ impl GitCommand {
         let is_meta_flag = self
             .args
             .first()
-            .and_then(|a| a.to_str())
+            .and_then(|a| a.as_os_str().to_str())
             .is_some_and(|s| matches!(s, "--version" | "-v" | "--help" | "-h"));
 
         if !is_meta_flag {
@@ -610,7 +698,10 @@ impl GitCommand {
                 }
             }
         }
-        cmd.args(self.args.iter().map(|arg| to_arg(arg)));
+        cmd.args(self.args.iter().map(|arg| match arg {
+            GitArg::Literal(raw) => raw.clone(),
+            GitArg::Path(raw) => to_arg(raw),
+        }));
 
         // Non-interactive and deterministic safety environment.
         if self.literal_pathspecs {
@@ -749,14 +840,17 @@ impl GitCommand {
 
         let (stdout, stdout_truncated, stdout_total_bytes, stdout_fingerprint, stderr, stdin_err) =
             thread::scope(|scope| {
-                let stdin_handle = scope.spawn(move || -> std::io::Result<()> {
-                    if let (Some(bytes), Some(mut pipe)) = (payload, stdin_pipe)
-                        && let Err(err) = pipe.write_all(bytes)
-                        && err.kind() != std::io::ErrorKind::BrokenPipe
-                    {
-                        return Err(err);
-                    }
-                    Ok(())
+                let stdin_handle = payload.and_then(|bytes| {
+                    stdin_pipe.map(|mut pipe| {
+                        scope.spawn(move || -> std::io::Result<()> {
+                            if let Err(err) = pipe.write_all(bytes)
+                                && err.kind() != std::io::ErrorKind::BrokenPipe
+                            {
+                                return Err(err);
+                            }
+                            Ok(())
+                        })
+                    })
                 });
 
                 let stderr_handle = scope.spawn(move || -> Vec<u8> {
@@ -778,7 +872,8 @@ impl GitCommand {
                     };
 
                 let stderr_buf = stderr_handle.join().unwrap_or_default();
-                let stdin_res = stdin_handle.join().unwrap_or(Ok(()));
+                let stdin_res = stdin_handle
+                    .map_or(Ok(()), |handle| handle.join().unwrap_or(Ok(())));
                 (
                     stdout_buf,
                     truncated,
@@ -818,15 +913,7 @@ impl GitCommand {
         }
 
         let stderr = out.stderr_lossy();
-        if let Some(max_path_err) = diagnose_windows_max_path(self.repo_dir.as_deref(), &stderr) {
-            return Err(max_path_err);
-        }
-
-        Err(CoreError::GitCommandFailed {
-            command: self.summary_label(),
-            exit_code: out.exit_code,
-            stderr: redact_sensitive_text(stderr.trim()),
-        })
+        Err(self.map_failed_exit(out.exit_code, &stderr))
     }
 
     /// Executes the command and converts non-zero exits into structured [`CoreError`] values
@@ -838,15 +925,7 @@ impl GitCommand {
         }
 
         let stderr = out.stderr_lossy();
-        if let Some(max_path_err) = diagnose_windows_max_path(self.repo_dir.as_deref(), &stderr) {
-            return Err(max_path_err);
-        }
-
-        Err(CoreError::GitCommandFailed {
-            command: self.summary_label(),
-            exit_code: out.exit_code,
-            stderr: redact_sensitive_text(stderr.trim()),
-        })
+        Err(self.map_failed_exit(out.exit_code, &stderr))
     }
 
     /// Runs the command, verifies exit code 0, and returns `stdout` as UTF-8 (lossy).
@@ -985,17 +1064,18 @@ impl GitCommand {
         }
 
         let cleaned_stderr = clean_progress_stderr(&out.stderr);
-        if let Some(max_path_err) =
-            diagnose_windows_max_path(self.repo_dir.as_deref(), &cleaned_stderr)
-        {
-            return Err(max_path_err);
-        }
+        Err(self.map_failed_exit(out.exit_code, &cleaned_stderr))
+    }
 
-        Err(CoreError::GitCommandFailed {
+    fn map_failed_exit(&self, exit_code: Option<i32>, stderr: &str) -> CoreError {
+        if let Some(max_path_err) = diagnose_windows_max_path(self.repo_dir.as_deref(), stderr) {
+            return max_path_err;
+        }
+        CoreError::GitCommandFailed {
             command: self.summary_label(),
-            exit_code: out.exit_code,
-            stderr: redact_sensitive_text(cleaned_stderr.trim()),
-        })
+            exit_code,
+            stderr: redact_sensitive_text(stderr.trim()),
+        }
     }
 
     fn summary_label(&self) -> String {
@@ -1003,7 +1083,7 @@ impl GitCommand {
             .args
             .iter()
             .take(4)
-            .map(|a| redact_sensitive_text(&a.to_string_lossy()))
+            .map(|a| redact_sensitive_text(&a.as_os_str().to_string_lossy()))
             .collect();
         if args_joined.is_empty() {
             "git".to_string()
@@ -1149,7 +1229,7 @@ mod tests {
         assert!(progress_chunk.len() > DEFAULT_MAX_STDERR_BYTES);
         collector.push_chunk(progress_chunk.as_bytes(), |_| progress_count += 1);
         collector.push_chunk(b"fatal: early EOF\nfatal: index-pack failed\n", |_| {
-            progress_count += 1
+            progress_count += 1;
         });
         assert!(progress_count > 1000);
         let captured = collector.finish(|_| {});
@@ -1201,5 +1281,54 @@ mod tests {
             elapsed < Duration::from_secs(5),
             "cancellation hung waiting on descendant process ({elapsed:?})"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wsl_git_command_only_translates_explicit_path_args_not_literal_messages() {
+        let cmd = GitCommand::in_repo(r"\\wsl.localhost\Ubuntu\home\dev\repo")
+            .args(["commit", "-m", r"C:\Users\dev\notes.txt fixed"])
+            .path_arg(r"C:\Users\dev\patch.diff")
+            .path_arg(r"\\wsl.localhost\Ubuntu\home\dev\wt2")
+            .build_std_command();
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.iter().any(|a| a == r"C:\Users\dev\notes.txt fixed"),
+            "literal commit message must not be rewritten to /mnt/c: {args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a == "/mnt/c/Users/dev/patch.diff"),
+            "explicit Windows path_arg must be translated for WSL: {args:?}"
+        );
+        assert!(
+            args.iter().any(|a| a == "/home/dev/wt2"),
+            "explicit WSL UNC path_arg must be translated for WSL: {args:?}"
+        );
+    }
+
+    #[test]
+    fn truncate_utf8_cap_strips_incomplete_trailing_multibyte_sequences() {
+        // 2-byte UTF-8 (`é` = C3 A9) cut at exact cap boundary (len == max_bytes).
+        let mut two = vec![b'a', 0xC3];
+        truncate_utf8_cap(&mut two, 2);
+        assert_eq!(two, b"a");
+
+        // 3-byte UTF-8 (`€` = E2 82 AC) cut after 2 bytes at exact cap.
+        let mut three = vec![b'a', 0xE2, 0x82];
+        truncate_utf8_cap(&mut three, 3);
+        assert_eq!(three, b"a");
+
+        // 4-byte UTF-8 (`😀` = F0 9F 98 80) cut over cap.
+        let mut four = "a😀b".as_bytes().to_vec();
+        truncate_utf8_cap(&mut four, 4);
+        assert_eq!(four, b"a");
+
+        // Complete UTF-8 at exact cap must remain untouched.
+        let mut ok = "a€".as_bytes().to_vec();
+        truncate_utf8_cap(&mut ok, 4);
+        assert_eq!(ok, "a€".as_bytes());
     }
 }

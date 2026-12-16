@@ -1,7 +1,7 @@
 //! Reproducible performance benchmarks and automated budget enforcement tests.
 //!
 //! Run in release mode for strict production budget verification:
-//! `cargo test --release -p gitrust-core --test perf_budgets -- --nocapture`
+//! `cargo test --release -p gitrust-core --test integration perf_budgets -- --nocapture`
 
 use std::fmt::Write as _;
 use std::sync::Arc;

@@ -1,12 +1,9 @@
 //! Multi-commit net analysis (`git log --stdin` + `git diff-tree --stdin`), File History,
-//! line-by-line Git Blame, Revision Compare, Project Files tree + inline gutter diff +
-//! single-hunk revert, and `pulldown-cmark` Markdown rendering AST.
+//! line-by-line Git Blame, Revision Compare, and Project Files inline gutter diff.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
-use std::path::{Path, PathBuf};
-
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use std::path::Path;
 
 use crate::diff::{ComputedDiff, DiffOptions, parse_unified_diff};
 use crate::error::{CoreError, CoreResult};
@@ -15,9 +12,7 @@ use crate::history::{
     CommitFileChange, CommitRecord, parse_multi_commit_raw_numstat_z, parse_nul_git_log,
     parse_raw_numstat_z,
 };
-use crate::platform::{
-    is_reparse_or_symlink_dir, resolve_existing_inside_root, resolve_nofollow_leaf,
-};
+use crate::platform::{resolve_existing_inside_root, resolve_nofollow_leaf};
 use crate::staging::{RawPatchHunk, parse_raw_file_patch};
 
 /// Maximum stdout bytes buffered when running `git blame --porcelain` (16 MiB).
@@ -25,20 +20,6 @@ const MAX_BLAME_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum lines parsed from `git blame` output to guard against huge generated files.
 const MAX_BLAME_LINES: usize = 15_000;
-
-/// Ignored directories when listing workspace project files.
-const IGNORED_PROJECT_DIRS: &[&str] = &[
-    ".git",
-    "target",
-    "node_modules",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".next",
-    ".nuxt",
-    "dist",
-    "build",
-];
 
 /// Combined net summary across multiple selected commits computed via single-process stdin
 /// pipelines (`git log --stdin` + `git diff-tree --stdin`).
@@ -126,17 +107,6 @@ pub struct FileGutterDiff {
     /// 1-based line number -> gutter marker.
     pub line_markers: BTreeMap<usize, (GutterMarkerKind, usize)>,
     pub hunks: Vec<EditorGutterHunk>,
-}
-
-/// Structured Markdown block parsed via `pulldown-cmark` for native preview rendering.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MarkdownDocBlock {
-    Heading { level: u8, text: String },
-    Paragraph(String),
-    CodeBlock { language: String, code: String },
-    ListItem { ordered: bool, text: String },
-    BlockQuote(String),
-    HorizontalRule,
 }
 
 /// Loads the net tree change for a contiguous first-parent selection, or aggregate statistics
@@ -558,94 +528,6 @@ pub fn load_compare_file_diff(
     Ok(parse_unified_diff(file_path, raw.as_bytes(), *opts))
 }
 
-/// Walks the repository directory tree (skipping `.git`, `target`, `node_modules`, and junctions)
-/// to populate the Project Files explorer tab.
-pub fn list_project_files(
-    repo_root: &Path,
-    max_entries: usize,
-) -> CoreResult<Vec<ProjectFileEntry>> {
-    let mut out = Vec::new();
-    walk_project_dir(repo_root, repo_root, 0, max_entries.max(1), &mut out);
-    Ok(out)
-}
-
-fn walk_project_dir(
-    base: &Path,
-    dir: &Path,
-    depth: usize,
-    max_entries: usize,
-    out: &mut Vec<ProjectFileEntry>,
-) {
-    if out.len() >= max_entries || depth > 8 || is_reparse_or_symlink_dir(dir) {
-        return;
-    }
-
-    let Ok(read_dir) = std::fs::read_dir(dir) else {
-        return;
-    };
-
-    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
-    let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
-
-    for entry in read_dir.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if path.is_dir() {
-            if is_reparse_or_symlink_dir(&path)
-                || IGNORED_PROJECT_DIRS
-                    .iter()
-                    .any(|ign| name.eq_ignore_ascii_case(ign))
-            {
-                continue;
-            }
-            dirs.push((name, path));
-        } else if path.is_file() {
-            let size = entry.metadata().map_or(0, |m| m.len());
-            files.push((name, path, size));
-        }
-    }
-
-    dirs.sort_by_key(|a| a.0.to_ascii_lowercase());
-    files.sort_by_key(|a| a.0.to_ascii_lowercase());
-
-    for (name, path) in dirs {
-        if out.len() >= max_entries {
-            return;
-        }
-        let rel = path
-            .strip_prefix(base)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        out.push(ProjectFileEntry {
-            rel_path: rel,
-            name,
-            depth,
-            is_dir: true,
-            size_bytes: 0,
-        });
-        walk_project_dir(base, &path, depth + 1, max_entries, out);
-    }
-
-    for (name, path, size_bytes) in files {
-        if out.len() >= max_entries {
-            return;
-        }
-        let rel = path
-            .strip_prefix(base)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        out.push(ProjectFileEntry {
-            rel_path: rel,
-            name,
-            depth,
-            is_dir: false,
-            size_bytes,
-        });
-    }
-}
-
 /// Reads a UTF-8 project file with path-traversal/symlink-escape checks and a streaming byte cap
 /// (default 2 MiB) so huge files can never trigger OOM before the size check runs.
 pub fn read_project_file(repo_root: &Path, rel_path: &str, max_bytes: usize) -> CoreResult<String> {
@@ -675,14 +557,11 @@ pub fn read_project_file(repo_root: &Path, rel_path: &str, max_bytes: usize) -> 
 /// Saves edited content back to `rel_path` inside `repo_root`, rejecting path traversal, `.git`
 /// writes, and symlink/junction targets.
 pub fn write_project_file(repo_root: &Path, rel_path: &str, content: &str) -> CoreResult<()> {
-    let dirs = crate::worktree::resolve_git_dirs(repo_root)?;
-    let lock = crate::runtime::repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let full = resolve_nofollow_leaf(repo_root, rel_path)?;
-    std::fs::write(&full, content.as_bytes())
-        .map_err(|e| CoreError::io(format!("saving project file '{rel_path}'"), e))
+    crate::runtime::with_repo_write_lock(repo_root, |_| {
+        let full = resolve_nofollow_leaf(repo_root, rel_path)?;
+        std::fs::write(&full, content.as_bytes())
+            .map_err(|e| CoreError::io(format!("saving project file '{rel_path}'"), e))
+    })
 }
 
 /// Computes inline Git gutter change markers (Added / Modified / Deleted) for `rel_path` against
@@ -875,171 +754,10 @@ pub fn rollback_hunk_in_text(text: &str, hunk: &EditorGutterHunk) -> CoreResult<
     Ok(output)
 }
 
-/// Reverts a single unstaged hunk inside `rel_path` directly from the Project File editor gutter,
-/// using the exact `-U0` index-vs-worktree hunk returned by [`load_file_gutter_diff`].
-pub fn revert_editor_hunk(repo_root: &Path, rel_path: &str, hunk_index: usize) -> CoreResult<()> {
-    let dirs = crate::worktree::resolve_git_dirs(repo_root)?;
-    let lock = crate::runtime::repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let gutter = load_file_gutter_diff(&dirs.worktree_root, rel_path)?;
-    let hunk = gutter
-        .hunks
-        .into_iter()
-        .find(|h| h.hunk_index == hunk_index)
-        .ok_or_else(|| {
-            CoreError::invalid_input(format!(
-                "gutter hunk index {hunk_index} out of range for '{rel_path}'"
-            ))
-        })?;
-    let full = resolve_nofollow_leaf(&dirs.worktree_root, rel_path)?;
-    let current = std::fs::read_to_string(&full)
-        .map_err(|e| CoreError::io(format!("reading project file '{rel_path}'"), e))?;
-    let reverted = rollback_hunk_in_text(&current, &hunk)?;
-    std::fs::write(&full, reverted.as_bytes())
-        .map_err(|e| CoreError::io(format!("reverting project file '{rel_path}'"), e))
-}
-
-/// Parses Markdown text into structured [`MarkdownDocBlock`] elements using `pulldown-cmark`.
-#[allow(clippy::too_many_lines)]
-pub fn parse_markdown_document(markdown: &str) -> Vec<MarkdownDocBlock> {
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_TASKLISTS);
-
-    let parser = Parser::new_ext(markdown, options);
-    let mut blocks = Vec::new();
-    let mut cur_text = String::new();
-    let mut heading_level: Option<u8> = None;
-    let mut code_lang: Option<String> = None;
-    let mut in_blockquote = false;
-    let mut in_list_item = false;
-    let mut list_ordered_stack: Vec<bool> = Vec::new();
-
-    for event in parser {
-        match event {
-            Event::Start(Tag::Heading { level, .. }) => {
-                cur_text.clear();
-                heading_level = Some(match level {
-                    HeadingLevel::H1 => 1,
-                    HeadingLevel::H2 => 2,
-                    HeadingLevel::H3 => 3,
-                    HeadingLevel::H4 => 4,
-                    HeadingLevel::H5 => 5,
-                    HeadingLevel::H6 => 6,
-                });
-            }
-            Event::End(TagEnd::Heading(_)) => {
-                if let Some(level) = heading_level.take() {
-                    let trimmed = cur_text.trim().to_string();
-                    if !trimmed.is_empty() {
-                        blocks.push(MarkdownDocBlock::Heading {
-                            level,
-                            text: trimmed,
-                        });
-                    }
-                    cur_text.clear();
-                }
-            }
-            Event::Start(Tag::CodeBlock(kind)) => {
-                cur_text.clear();
-                let lang = match kind {
-                    pulldown_cmark::CodeBlockKind::Fenced(l) => l.to_string(),
-                    pulldown_cmark::CodeBlockKind::Indented => String::new(),
-                };
-                code_lang = Some(lang);
-            }
-            Event::End(TagEnd::CodeBlock) => {
-                if let Some(language) = code_lang.take() {
-                    blocks.push(MarkdownDocBlock::CodeBlock {
-                        language,
-                        code: cur_text.trim_end_matches('\n').to_string(),
-                    });
-                    cur_text.clear();
-                }
-            }
-            Event::Start(Tag::List(start)) => {
-                list_ordered_stack.push(start.is_some());
-            }
-            Event::End(TagEnd::List(_)) => {
-                list_ordered_stack.pop();
-            }
-            Event::Start(Tag::Item) => {
-                cur_text.clear();
-                in_list_item = true;
-            }
-            Event::End(TagEnd::Item) => {
-                in_list_item = false;
-                let trimmed = cur_text.trim().to_string();
-                if !trimmed.is_empty() {
-                    let ordered = list_ordered_stack.last().copied().unwrap_or(false);
-                    blocks.push(MarkdownDocBlock::ListItem {
-                        ordered,
-                        text: trimmed,
-                    });
-                }
-                cur_text.clear();
-            }
-            Event::Start(Tag::BlockQuote(_)) => {
-                cur_text.clear();
-                in_blockquote = true;
-            }
-            Event::End(TagEnd::BlockQuote(_)) => {
-                in_blockquote = false;
-                let trimmed = cur_text.trim().to_string();
-                if !trimmed.is_empty() {
-                    blocks.push(MarkdownDocBlock::BlockQuote(trimmed));
-                }
-                cur_text.clear();
-            }
-            Event::Start(Tag::Paragraph) => {
-                if !in_list_item && !in_blockquote {
-                    cur_text.clear();
-                }
-            }
-            Event::End(TagEnd::Paragraph) => {
-                if !in_list_item && !in_blockquote && heading_level.is_none() && code_lang.is_none()
-                {
-                    let trimmed = cur_text.trim().to_string();
-                    if !trimmed.is_empty() {
-                        blocks.push(MarkdownDocBlock::Paragraph(trimmed));
-                    }
-                    cur_text.clear();
-                } else if !cur_text.is_empty() && !cur_text.ends_with('\n') {
-                    cur_text.push(' ');
-                }
-            }
-            Event::Rule => {
-                blocks.push(MarkdownDocBlock::HorizontalRule);
-            }
-            Event::Text(text) => {
-                cur_text.push_str(&text);
-            }
-            Event::Code(code) => {
-                cur_text.push('`');
-                cur_text.push_str(&code);
-                cur_text.push('`');
-            }
-            Event::SoftBreak => {
-                cur_text.push(' ');
-            }
-            Event::HardBreak => {
-                cur_text.push('\n');
-            }
-            Event::TaskListMarker(checked) => {
-                cur_text.push_str(if checked { "[x] " } else { "[ ] " });
-            }
-            _ => {}
-        }
-    }
-
-    blocks
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn init_temp_repo(label: &str) -> PathBuf {
@@ -1144,8 +862,8 @@ mod tests {
         // Truncated stale buffer must be rejected.
         assert!(rollback_hunk_in_text("l1_staged\r\n", &gutter.hunks[1]).is_err());
 
-        // revert_editor_hunk on disk must match hunk 1 exactly and keep CRLF.
-        revert_editor_hunk(&repo, "crlf.txt", 1).expect("revert hunk 1");
+        // Saving rolled-back buffer via write_project_file must match hunk 1 exactly and keep CRLF.
+        write_project_file(&repo, "crlf.txt", &rolled).expect("save rolled back hunk 1");
         let on_disk = std::fs::read(repo.join("crlf.txt")).expect("read disk");
         assert_eq!(
             on_disk,

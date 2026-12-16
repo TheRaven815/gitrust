@@ -61,6 +61,65 @@ impl FileFingerprint {
             content_hash,
         }
     }
+
+    /// Opens `path` once, reads its contents into memory, and computes the identical bounded
+    /// fingerprint hash without opening or reading the file a second time.
+    fn read_with_text(path: &Path) -> (Self, Option<String>) {
+        let Ok(mut file) = File::open(path) else {
+            return (Self::MISSING, None);
+        };
+        let Ok(meta) = file.metadata() else {
+            return (Self::MISSING, None);
+        };
+        if !meta.is_file() {
+            if meta.is_dir() {
+                let mtime_nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                return (
+                    Self {
+                        exists: true,
+                        len: meta.len(),
+                        mtime_nanos,
+                        content_hash: 0,
+                    },
+                    None,
+                );
+            }
+            return (Self::MISSING, None);
+        }
+        let mtime_nanos = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0).min(64 * 1024));
+        if file.read_to_end(&mut bytes).is_err() {
+            return (
+                Self {
+                    exists: true,
+                    len: meta.len(),
+                    mtime_nanos,
+                    content_hash: 0,
+                },
+                None,
+            );
+        }
+        let len = bytes.len() as u64;
+        let content_hash = hash_bytes_bounded(&bytes);
+        let text = String::from_utf8(bytes).ok();
+        (
+            Self {
+                exists: true,
+                len,
+                mtime_nanos,
+                content_hash,
+            },
+            text,
+        )
+    }
 }
 
 /// Outcome of probing a repository's `.git` metadata state.
@@ -114,8 +173,10 @@ impl RepoStateStamp {
             return Ok(StampProbe::UnsupportedReftable);
         }
 
-        let config_text = std::fs::read_to_string(&config_path).unwrap_or_default();
-        let config_worktree_text = std::fs::read_to_string(&config_worktree_path).ok();
+        let (config, config_text_opt) = FileFingerprint::read_with_text(&config_path);
+        let config_text = config_text_opt.unwrap_or_default();
+        let (config_worktree, config_worktree_text) =
+            FileFingerprint::read_with_text(&config_worktree_path);
         if config_declares_reftable(&config_text) {
             return Ok(StampProbe::UnsupportedReftable);
         }
@@ -145,13 +206,11 @@ impl RepoStateStamp {
         let rebase_merge_dir = dirs.git_dir.join("rebase-merge");
         let rebase_apply_dir = dirs.git_dir.join("rebase-apply");
 
-        let head = FileFingerprint::from_path(&head_path);
+        let (head, head_text_opt) = FileFingerprint::read_with_text(&head_path);
         let index = FileFingerprint::from_path(&index_path);
         let packed_refs = FileFingerprint::from_path(&packed_refs_path);
         let stash_ref = FileFingerprint::from_path(&stash_ref_path);
         let stash_log = FileFingerprint::from_path(&stash_log_path);
-        let config = FileFingerprint::from_path(&config_path);
-        let config_worktree = FileFingerprint::from_path(&config_worktree_path);
         let merge_head = FileFingerprint::from_path(&dirs.git_dir.join("MERGE_HEAD"));
         let cherry_pick_head = FileFingerprint::from_path(&dirs.git_dir.join("CHERRY_PICK_HEAD"));
         let revert_head = FileFingerprint::from_path(&dirs.git_dir.join("REVERT_HEAD"));
@@ -171,7 +230,7 @@ impl RepoStateStamp {
         let sequencer_todo =
             FileFingerprint::from_path(&dirs.git_dir.join("sequencer").join("todo"));
 
-        let head_text = std::fs::read_to_string(&head_path).unwrap_or_default();
+        let head_text = head_text_opt.unwrap_or_default();
         let active_ref_name = parse_symbolic_head(&head_text).filter(|name| safe_ref_path(name));
 
         let active_branch_ref = active_ref_name.as_ref().map(|ref_name| {
@@ -344,10 +403,21 @@ fn strip_config_comment(line: &str) -> &str {
     line
 }
 
+fn hash_bytes_bounded(bytes: &[u8]) -> u64 {
+    let len = bytes.len() as u64;
+    let mut hash = crate::git_cli::fnv1a_update(crate::git_cli::FNV1A_OFFSET_BASIS, &len.to_le_bytes());
+    if len <= MAX_LINEAR_HASH_BYTES {
+        hash = crate::git_cli::fnv1a_update(hash, bytes);
+    } else {
+        hash = crate::git_cli::fnv1a_update(hash, &bytes[..WINDOW_BYTES]);
+        hash = crate::git_cli::fnv1a_update(hash, &bytes[bytes.len() - WINDOW_BYTES..]);
+    }
+    hash
+}
+
 fn hash_file_bounded(path: &Path, len: u64) -> std::io::Result<u64> {
     let mut file = File::open(path)?;
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325; // FNV-1a 64-bit offset basis
-    fnv1a_update(&mut hash, &len.to_le_bytes());
+    let mut hash = crate::git_cli::fnv1a_update(crate::git_cli::FNV1A_OFFSET_BASIS, &len.to_le_bytes());
 
     if len <= MAX_LINEAR_HASH_BYTES {
         let mut buf = [0u8; 8192];
@@ -356,25 +426,18 @@ fn hash_file_bounded(path: &Path, len: u64) -> std::io::Result<u64> {
             if n == 0 {
                 break;
             }
-            fnv1a_update(&mut hash, &buf[..n]);
+            hash = crate::git_cli::fnv1a_update(hash, &buf[..n]);
         }
     } else {
         let mut buf = vec![0u8; WINDOW_BYTES];
         let n_head = file.read(&mut buf)?;
-        fnv1a_update(&mut hash, &buf[..n_head]);
+        hash = crate::git_cli::fnv1a_update(hash, &buf[..n_head]);
 
         file.seek(SeekFrom::End(-(WINDOW_BYTES as i64)))?;
         let n_tail = file.read(&mut buf)?;
-        fnv1a_update(&mut hash, &buf[..n_tail]);
+        hash = crate::git_cli::fnv1a_update(hash, &buf[..n_tail]);
     }
     Ok(hash)
-}
-
-fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
-    for &b in bytes {
-        *hash ^= u64::from(b);
-        *hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
 }
 
 #[cfg(test)]

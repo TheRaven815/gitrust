@@ -1,8 +1,12 @@
 //! In-app GitHub Releases updater controller, background auto-checker, top-bar notification pill,
 //! and bilingual (TR/EN) `AppUpdateDialog` modal.
 
-#[cfg(feature = "gui")]
-use std::sync::mpsc;
+#[cfg(any(feature = "gui", test))]
+use std::future::Future;
+#[cfg(any(feature = "gui", test))]
+use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(any(feature = "gui", test))]
+use std::task::{Poll, Waker};
 #[cfg(feature = "gui")]
 use std::time::Duration;
 
@@ -11,12 +15,15 @@ use gitrust_core::{
     format_update_bytes,
 };
 
+#[cfg(any(feature = "gui", test))]
+use gitrust_core::{CoreResult, UpdateDownloadProgress};
+
 #[cfg(feature = "gui")]
 use gitrust_core::{
-    AUTO_CHECK_INTERVAL_SECS, CURRENT_APP_VERSION, CoreError, CoreResult, DEFAULT_UPDATE_REPO_SLUG,
-    UpdateCheckResult, UpdateDownloadProgress, UpdateInstallAction, active_locale,
-    apply_downloaded_update, check_for_updates, current_unix_secs, default_updates_cache_dir,
-    download_and_prepare_update, open_url_in_browser, releases_page_url, should_auto_check,
+    AUTO_CHECK_INTERVAL_SECS, CURRENT_APP_VERSION, CoreError, DEFAULT_UPDATE_REPO_SLUG,
+    UpdateCheckResult, UpdateInstallAction, active_locale, apply_downloaded_update,
+    check_for_updates, current_unix_secs, default_updates_cache_dir, download_and_prepare_update,
+    releases_page_url, should_auto_check,
 };
 #[cfg(feature = "gui")]
 use gpui::{
@@ -74,6 +81,9 @@ pub enum AppUpdateState {
         release: AppUpdateRelease,
         prepared: PreparedUpdate,
     },
+    Installing {
+        release: AppUpdateRelease,
+    },
     Error {
         message: String,
         release: Option<AppUpdateRelease>,
@@ -111,6 +121,125 @@ pub const fn can_auto_check_in_state(state: &AppUpdateState) -> bool {
     )
 }
 
+#[cfg(any(feature = "gui", test))]
+#[derive(Debug)]
+enum DownloadChannelItem {
+    Progress(UpdateDownloadProgress),
+    Done(Box<CoreResult<PreparedUpdate>>),
+    Disconnected,
+}
+
+#[cfg(any(feature = "gui", test))]
+struct DownloadChannelState {
+    latest_progress: Option<UpdateDownloadProgress>,
+    done: Option<Box<CoreResult<PreparedUpdate>>>,
+    closed: bool,
+    waker: Option<Waker>,
+}
+
+#[cfg(any(feature = "gui", test))]
+struct DownloadSender {
+    state: Arc<Mutex<DownloadChannelState>>,
+}
+
+#[cfg(any(feature = "gui", test))]
+struct DownloadReceiver {
+    state: Arc<Mutex<DownloadChannelState>>,
+}
+
+#[cfg(any(feature = "gui", test))]
+fn download_channel() -> (DownloadSender, DownloadReceiver) {
+    let state = Arc::new(Mutex::new(DownloadChannelState {
+        latest_progress: None,
+        done: None,
+        closed: false,
+        waker: None,
+    }));
+    (
+        DownloadSender {
+            state: Arc::clone(&state),
+        },
+        DownloadReceiver { state },
+    )
+}
+
+#[cfg(any(feature = "gui", test))]
+impl DownloadSender {
+    fn send_progress(&self, progress: UpdateDownloadProgress) {
+        let waker = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.latest_progress = Some(progress);
+            guard.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn send_done(&self, result: CoreResult<PreparedUpdate>) {
+        let waker = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.done = Some(Box::new(result));
+            guard.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+#[cfg(any(feature = "gui", test))]
+impl Drop for DownloadSender {
+    fn drop(&mut self) {
+        let waker = {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.closed = true;
+            guard.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+#[cfg(any(feature = "gui", test))]
+impl DownloadReceiver {
+    fn recv(&self) -> impl Future<Output = DownloadChannelItem> + '_ {
+        std::future::poll_fn(|cx| {
+            let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(done) = guard.done.take() {
+                return Poll::Ready(DownloadChannelItem::Done(done));
+            }
+            if let Some(progress) = guard.latest_progress.take() {
+                return Poll::Ready(DownloadChannelItem::Progress(progress));
+            }
+            if guard.closed {
+                return Poll::Ready(DownloadChannelItem::Disconnected);
+            }
+            guard.waker = Some(cx.waker().clone());
+            Poll::Pending
+        })
+    }
+}
+
+#[cfg(any(feature = "gui", test))]
+fn format_download_spawn_error(err: &std::io::Error, loc: Locale) -> String {
+    if loc == Locale::Tr {
+        format!("Güncelleme indirme iş parçacığı başlatılamadı: {err}")
+    } else {
+        format!("Failed to start update download thread: {err}")
+    }
+}
+
+#[cfg(any(feature = "gui", test))]
+fn format_download_disconnected_error(loc: Locale) -> String {
+    if loc == Locale::Tr {
+        "Güncelleme indirme işlemi beklenmedik şekilde sonlandı. Lütfen tekrar deneyin.".to_string()
+    } else {
+        "The update download terminated unexpectedly. Please try again.".to_string()
+    }
+}
+
 /// Computes a smooth 0.0..=1.0 progress ratio across download + verification + extraction stages.
 pub fn download_stage_progress_ratio(stage: UpdateDownloadStage, percent: Option<u8>) -> f32 {
     match stage {
@@ -120,6 +249,124 @@ pub fn download_stage_progress_ratio(stage: UpdateDownloadStage, percent: Option
         UpdateDownloadStage::VerifyingChecksum => 0.95,
         UpdateDownloadStage::Extracting => 0.98,
         UpdateDownloadStage::VerifyingSignature => 0.99,
+    }
+}
+
+/// Single source of truth for localized `UpdateDownloadStage` status copy across the top-bar
+/// pill, application menu, status summary, and update modal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DownloadStageTextStyle {
+    Pill,
+    Menu,
+    Summary,
+    #[cfg(feature = "gui")]
+    Modal,
+}
+
+fn format_download_stage_text(
+    stage: UpdateDownloadStage,
+    style: DownloadStageTextStyle,
+    version: Option<&SemVer>,
+    transferred: Option<&str>,
+    percent: Option<u8>,
+    is_tr: bool,
+) -> String {
+    let ver = version.map_or_else(String::new, ToString::to_string);
+    let pick = |tr: &'static str, en: &'static str| if is_tr { tr } else { en }.to_string();
+    match (stage, style) {
+        (UpdateDownloadStage::Downloading, DownloadStageTextStyle::Pill) => {
+            percent.map_or_else(|| pick("İndiriliyor", "Updating"), |p| format!("{p}%"))
+        }
+        (UpdateDownloadStage::Downloading, DownloadStageTextStyle::Menu) => percent.map_or_else(
+            || pick("Güncelleme İndiriliyor…", "Downloading Update…"),
+            |p| {
+                if is_tr {
+                    format!("Güncelleme İndiriliyor ({p}%)…")
+                } else {
+                    format!("Downloading Update ({p}%)…")
+                }
+            },
+        ),
+        (UpdateDownloadStage::Downloading, DownloadStageTextStyle::Summary) => {
+            let (pct, bytes) = (percent.unwrap_or(0), transferred.unwrap_or_default());
+            if is_tr {
+                format!("v{ver} indiriliyor ({bytes} · {pct}%)")
+            } else {
+                format!("Downloading v{ver} ({bytes} · {pct}%)")
+            }
+        }
+        #[cfg(feature = "gui")]
+        (UpdateDownloadStage::Downloading, DownloadStageTextStyle::Modal) => {
+            let (pct, bytes) = (percent.unwrap_or(0), transferred.unwrap_or_default());
+            if is_tr {
+                format!("GitRust v{ver} indiriliyor ({bytes} · {pct}%)")
+            } else {
+                format!("Downloading GitRust v{ver} ({bytes} · {pct}%)")
+            }
+        }
+        (UpdateDownloadStage::VerifyingChecksum, DownloadStageTextStyle::Pill) => {
+            pick("Doğrulanıyor", "Verifying")
+        }
+        (UpdateDownloadStage::VerifyingChecksum, DownloadStageTextStyle::Menu) => {
+            pick("SHA-256 Doğrulanıyor…", "Verifying SHA-256…")
+        }
+        (UpdateDownloadStage::VerifyingChecksum, DownloadStageTextStyle::Summary) => {
+            if is_tr {
+                format!("v{ver} SHA-256 bütünlüğü doğrulanıyor...")
+            } else {
+                format!("Verifying SHA-256 digest for v{ver}...")
+            }
+        }
+        #[cfg(feature = "gui")]
+        (UpdateDownloadStage::VerifyingChecksum, DownloadStageTextStyle::Modal) => pick(
+            "Paket SHA-256 bütünlüğü doğrulanıyor…",
+            "Verifying package SHA-256 integrity…",
+        ),
+        (UpdateDownloadStage::Extracting, DownloadStageTextStyle::Pill) => {
+            pick("Açılıyor", "Extracting")
+        }
+        (UpdateDownloadStage::Extracting, DownloadStageTextStyle::Menu) => {
+            pick("Güncelleme Hazırlanıyor…", "Preparing Update…")
+        }
+        (UpdateDownloadStage::Extracting, DownloadStageTextStyle::Summary) => {
+            if is_tr {
+                format!("v{ver} kurulum paketi hazırlanıyor...")
+            } else {
+                format!("Preparing v{ver} package...")
+            }
+        }
+        #[cfg(feature = "gui")]
+        (UpdateDownloadStage::Extracting, DownloadStageTextStyle::Modal) => {
+            pick("Güncelleme paketi hazırlanıyor…", "Preparing update package…")
+        }
+        (UpdateDownloadStage::VerifyingSignature, DownloadStageTextStyle::Pill) => {
+            pick("İmza…", "Signing…")
+        }
+        (UpdateDownloadStage::VerifyingSignature, DownloadStageTextStyle::Menu) => {
+            pick("İmza Doğrulanıyor…", "Verifying Signature…")
+        }
+        (UpdateDownloadStage::VerifyingSignature, DownloadStageTextStyle::Summary) => {
+            if is_tr {
+                format!("v{ver} dijital imzası doğrulanıyor...")
+            } else {
+                format!("Verifying code signature for v{ver}...")
+            }
+        }
+        #[cfg(feature = "gui")]
+        (UpdateDownloadStage::VerifyingSignature, DownloadStageTextStyle::Modal) => {
+            pick("Dijital imza doğrulanıyor…", "Verifying code signature…")
+        }
+    }
+}
+
+fn format_transferred_bytes(downloaded_bytes: u64, total_bytes: Option<u64>) -> String {
+    match total_bytes {
+        Some(total) => format!(
+            "{} / {}",
+            format_update_bytes(downloaded_bytes),
+            format_update_bytes(total)
+        ),
+        None => format_update_bytes(downloaded_bytes),
     }
 }
 
@@ -176,21 +423,14 @@ pub fn update_pill_summary(state: &AppUpdateState, locale: Locale) -> Option<Upd
             ..
         } => {
             let ratio = download_stage_progress_ratio(*stage, *percent);
-            let label = match stage {
-                UpdateDownloadStage::Downloading => percent.map_or_else(
-                    || if is_tr { "İndiriliyor" } else { "Updating" }.to_string(),
-                    |p| format!("{p}%"),
-                ),
-                UpdateDownloadStage::VerifyingChecksum => {
-                    if is_tr { "Doğrulanıyor" } else { "Verifying" }.to_string()
-                }
-                UpdateDownloadStage::Extracting => {
-                    if is_tr { "Açılıyor" } else { "Extracting" }.to_string()
-                }
-                UpdateDownloadStage::VerifyingSignature => {
-                    if is_tr { "İmza…" } else { "Signing…" }.to_string()
-                }
-            };
+            let label = format_download_stage_text(
+                *stage,
+                DownloadStageTextStyle::Pill,
+                Some(&release.version),
+                None,
+                *percent,
+                is_tr,
+            );
             let tooltip = if is_tr {
                 format!(
                     "v{} indiriliyor ({label}) — ayrıntılar için tıklayın",
@@ -238,6 +478,24 @@ pub fn update_pill_summary(state: &AppUpdateState, locale: Locale) -> Option<Upd
                 progress: None,
             })
         }
+        AppUpdateState::Installing { release } => Some(UpdatePillSummary {
+            label: Some(
+                if is_tr {
+                    "Yükleniyor…"
+                } else {
+                    "Installing…"
+                }
+                .to_string(),
+            ),
+            tooltip: if is_tr {
+                format!("GitRust v{} yükleniyor…", release.version)
+            } else {
+                format!("Installing GitRust v{}…", release.version)
+            },
+            tone: UpdatePillTone::Downloading,
+            show_dot: false,
+            progress: None,
+        }),
         AppUpdateState::Error {
             release: Some(release),
             ..
@@ -276,43 +534,14 @@ pub fn update_menu_label(state: &AppUpdateState, locale: Locale) -> String {
                 format!("Update Available (v{})…", release.version)
             }
         }
-        AppUpdateState::Downloading { percent, stage, .. } => match stage {
-            UpdateDownloadStage::Downloading => percent.map_or_else(
-                || {
-                    if is_tr {
-                        "Güncelleme İndiriliyor…"
-                    } else {
-                        "Downloading Update…"
-                    }
-                    .to_string()
-                },
-                |p| {
-                    if is_tr {
-                        format!("Güncelleme İndiriliyor ({p}%)…")
-                    } else {
-                        format!("Downloading Update ({p}%)…")
-                    }
-                },
-            ),
-            UpdateDownloadStage::VerifyingChecksum => if is_tr {
-                "SHA-256 Doğrulanıyor…"
-            } else {
-                "Verifying SHA-256…"
-            }
-            .to_string(),
-            UpdateDownloadStage::Extracting => if is_tr {
-                "Güncelleme Hazırlanıyor…"
-            } else {
-                "Preparing Update…"
-            }
-            .to_string(),
-            UpdateDownloadStage::VerifyingSignature => if is_tr {
-                "İmza Doğrulanıyor…"
-            } else {
-                "Verifying Signature…"
-            }
-            .to_string(),
-        },
+        AppUpdateState::Downloading { percent, stage, .. } => format_download_stage_text(
+            *stage,
+            DownloadStageTextStyle::Menu,
+            None,
+            None,
+            *percent,
+            is_tr,
+        ),
         AppUpdateState::ReadyToInstall { release, prepared } => {
             if prepared.can_in_place_restart() {
                 if is_tr {
@@ -326,6 +555,13 @@ pub fn update_menu_label(state: &AppUpdateState, locale: Locale) -> String {
                 format!("Install Update (v{})…", release.version)
             }
         }
+        AppUpdateState::Installing { release } => {
+            if is_tr {
+                format!("Güncelleme Yükleniyor (v{})…", release.version)
+            } else {
+                format!("Installing Update (v{})…", release.version)
+            }
+        }
         _ => if is_tr {
             "Güncellemeleri Denetle…"
         } else {
@@ -336,6 +572,7 @@ pub fn update_menu_label(state: &AppUpdateState, locale: Locale) -> String {
 }
 
 /// Concise localized status line for the Settings panel Updates card.
+#[allow(clippy::too_many_lines)]
 pub fn update_status_summary(state: &AppUpdateState, locale: Locale) -> Option<String> {
     let is_tr = locale == Locale::Tr;
     match state {
@@ -381,45 +618,15 @@ pub fn update_status_summary(state: &AppUpdateState, locale: Locale) -> Option<S
             stage,
             ..
         } => {
-            let pct = percent.unwrap_or(0);
-            Some(match stage {
-                UpdateDownloadStage::Downloading => {
-                    let transferred = match total_bytes {
-                        Some(total) => format!(
-                            "{} / {}",
-                            format_update_bytes(*downloaded_bytes),
-                            format_update_bytes(*total)
-                        ),
-                        None => format_update_bytes(*downloaded_bytes),
-                    };
-                    if is_tr {
-                        format!("v{} indiriliyor ({transferred} · {pct}%)", release.version)
-                    } else {
-                        format!("Downloading v{} ({transferred} · {pct}%)", release.version)
-                    }
-                }
-                UpdateDownloadStage::VerifyingChecksum => {
-                    if is_tr {
-                        format!("v{} SHA-256 bütünlüğü doğrulanıyor...", release.version)
-                    } else {
-                        format!("Verifying SHA-256 digest for v{}...", release.version)
-                    }
-                }
-                UpdateDownloadStage::Extracting => {
-                    if is_tr {
-                        format!("v{} kurulum paketi hazırlanıyor...", release.version)
-                    } else {
-                        format!("Preparing v{} package...", release.version)
-                    }
-                }
-                UpdateDownloadStage::VerifyingSignature => {
-                    if is_tr {
-                        format!("v{} dijital imzası doğrulanıyor...", release.version)
-                    } else {
-                        format!("Verifying code signature for v{}...", release.version)
-                    }
-                }
-            })
+            let transferred = format_transferred_bytes(*downloaded_bytes, *total_bytes);
+            Some(format_download_stage_text(
+                *stage,
+                DownloadStageTextStyle::Summary,
+                Some(&release.version),
+                Some(&transferred),
+                *percent,
+                is_tr,
+            ))
         }
         AppUpdateState::ReadyToInstall { release, .. } => Some(if is_tr {
             format!(
@@ -431,6 +638,11 @@ pub fn update_status_summary(state: &AppUpdateState, locale: Locale) -> Option<S
                 "v{} downloaded and SHA-256 verified. Ready to install.",
                 release.version
             )
+        }),
+        AppUpdateState::Installing { release } => Some(if is_tr {
+            format!("v{} yükleniyor… Lütfen bekleyin.", release.version)
+        } else {
+            format!("Installing v{}… Please wait.", release.version)
         }),
         AppUpdateState::Error { message, .. } => Some(message.clone()),
     }
@@ -519,7 +731,9 @@ impl CockpitWorkspace {
     pub(crate) fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
         if matches!(
             self.updater.state,
-            AppUpdateState::Checking { .. } | AppUpdateState::Downloading { .. }
+            AppUpdateState::Checking { .. }
+                | AppUpdateState::Downloading { .. }
+                | AppUpdateState::Installing { .. }
         ) {
             return;
         }
@@ -642,11 +856,6 @@ impl CockpitWorkspace {
         release: AppUpdateRelease,
         cx: &mut Context<Self>,
     ) {
-        enum DownloadEvent {
-            Progress(UpdateDownloadProgress),
-            Done(Box<CoreResult<PreparedUpdate>>),
-        }
-
         if matches!(self.updater.state, AppUpdateState::Downloading { .. }) {
             return;
         }
@@ -665,22 +874,15 @@ impl CockpitWorkspace {
             return;
         };
 
+        self.updater.download_generation = self.updater.download_generation.wrapping_add(1);
+        let generation = self.updater.download_generation;
+
         let cancel = CancellationToken::new();
         let total_hint = (asset.size_bytes > 0).then_some(asset.size_bytes);
-        self.updater.state = AppUpdateState::Downloading {
-            release: release.clone(),
-            downloaded_bytes: 0,
-            total_bytes: total_hint,
-            percent: Some(0),
-            stage: UpdateDownloadStage::Downloading,
-            cancel: cancel.clone(),
-        };
-        cx.notify();
-
-        let (tx, rx) = mpsc::channel::<DownloadEvent>();
+        let (tx, rx) = download_channel();
         let rel_for_thread = release.clone();
         let cancel_for_thread = cancel.clone();
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("gitrust-update-download".to_string())
             .spawn(move || {
                 let res = default_updates_cache_dir().and_then(|cache_root| {
@@ -692,112 +894,141 @@ impl CockpitWorkspace {
                         &cache_root,
                         Some(&cancel_for_thread),
                         &mut |progress| {
-                            let _ = tx.send(DownloadEvent::Progress(progress));
+                            tx.send_progress(progress);
                         },
                     )
                 });
-                let _ = tx.send(DownloadEvent::Done(Box::new(res)));
+                tx.send_done(res);
             })
-            .ok();
+        {
+            let msg = format_download_spawn_error(&err, loc);
+            self.updater.state = AppUpdateState::Error {
+                message: msg.clone(),
+                release: Some(release),
+            };
+            self.status_bar.update(cx, |bar, cx| {
+                bar.push_notice(NoticeLevel::Error, msg, cx);
+            });
+            cx.notify();
+            return;
+        }
+
+        self.updater.state = AppUpdateState::Downloading {
+            release: release.clone(),
+            downloaded_bytes: 0,
+            total_bytes: total_hint,
+            percent: Some(0),
+            stage: UpdateDownloadStage::Downloading,
+            cancel: cancel.clone(),
+        };
+        cx.notify();
 
         cx.spawn(async move |this, cx| {
             loop {
-                let mut latest_progress: Option<UpdateDownloadProgress> = None;
-                let mut finished: Option<CoreResult<PreparedUpdate>> = None;
-                let mut disconnected = false;
-
-                loop {
-                    match rx.try_recv() {
-                        Ok(DownloadEvent::Progress(p)) => latest_progress = Some(p),
-                        Ok(DownloadEvent::Done(res)) => {
-                            finished = Some(*res);
-                            break;
-                        }
-                        Err(mpsc::TryRecvError::Empty) => break,
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            disconnected = true;
+                match rx.recv().await {
+                    DownloadChannelItem::Progress(progress) => {
+                        let mut keep_going = false;
+                        let ok = this.update(cx, |ws, cx| {
+                            if ws.updater.download_generation != generation {
+                                return;
+                            }
+                            if let AppUpdateState::Downloading {
+                                downloaded_bytes,
+                                total_bytes,
+                                percent,
+                                stage,
+                                ..
+                            } = &mut ws.updater.state
+                            {
+                                *downloaded_bytes = progress.downloaded_bytes;
+                                *total_bytes = progress.total_bytes;
+                                *percent = progress.percent;
+                                *stage = progress.stage;
+                                keep_going = true;
+                                cx.notify();
+                            }
+                        });
+                        if ok.is_err() || !keep_going {
                             break;
                         }
                     }
-                }
-
-                if let Some(progress) = latest_progress {
-                    let ok = this.update(cx, |ws, cx| {
-                        if let AppUpdateState::Downloading {
-                            downloaded_bytes,
-                            total_bytes,
-                            percent,
-                            stage,
-                            ..
-                        } = &mut ws.updater.state
-                        {
-                            *downloaded_bytes = progress.downloaded_bytes;
-                            *total_bytes = progress.total_bytes;
-                            *percent = progress.percent;
-                            *stage = progress.stage;
-                            cx.notify();
-                        }
-                    });
-                    if ok.is_err() {
-                        break;
-                    }
-                }
-
-                if let Some(result) = finished {
-                    let _ = this.update(cx, |ws, cx| {
-                        let loc = active_locale();
-                        match result {
-                            Ok(prepared) => {
-                                let ver = release.version.clone();
-                                ws.updater.state = AppUpdateState::ReadyToInstall {
-                                    release: release.clone(),
-                                    prepared,
-                                };
-                                let msg = if loc == Locale::Tr {
-                                    format!(
-                                        "GitRust v{ver} indirildi ve SHA-256 doğrulamasından geçti."
-                                    )
-                                } else {
-                                    format!("GitRust v{ver} downloaded and verified via SHA-256.")
-                                };
-                                ws.status_bar.update(cx, |bar, cx| {
-                                    bar.push_notice(NoticeLevel::Success, msg, cx);
-                                });
+                    DownloadChannelItem::Done(result) => {
+                        let _ = this.update(cx, |ws, cx| {
+                            if ws.updater.download_generation != generation {
+                                return;
                             }
-                            Err(CoreError::Cancelled { .. }) => {
-                                ws.updater.state = AppUpdateState::Available {
-                                    release: release.clone(),
-                                };
-                            }
-                            Err(err) => {
-                                if cancel.is_cancelled() {
+                            let loc = active_locale();
+                            match *result {
+                                Ok(prepared) => {
+                                    let ver = release.version.clone();
+                                    ws.updater.state = AppUpdateState::ReadyToInstall {
+                                        release: release.clone(),
+                                        prepared,
+                                    };
+                                    let msg = if loc == Locale::Tr {
+                                        format!(
+                                            "GitRust v{ver} indirildi ve SHA-256 doğrulamasından geçti."
+                                        )
+                                    } else {
+                                        format!(
+                                            "GitRust v{ver} downloaded and verified via SHA-256."
+                                        )
+                                    };
+                                    ws.status_bar.update(cx, |bar, cx| {
+                                        bar.push_notice(NoticeLevel::Success, msg, cx);
+                                    });
+                                }
+                                Err(CoreError::Cancelled { .. }) => {
                                     ws.updater.state = AppUpdateState::Available {
                                         release: release.clone(),
                                     };
-                                } else {
-                                    let msg = err.user_message(loc);
-                                    ws.updater.state = AppUpdateState::Error {
-                                        message: msg.clone(),
-                                        release: Some(release.clone()),
-                                    };
-                                    ws.status_bar.update(cx, |bar, cx| {
-                                        bar.push_notice(NoticeLevel::Error, msg, cx);
-                                    });
+                                }
+                                Err(err) => {
+                                    if cancel.is_cancelled() {
+                                        ws.updater.state = AppUpdateState::Available {
+                                            release: release.clone(),
+                                        };
+                                    } else {
+                                        let msg = err.user_message(loc);
+                                        ws.updater.state = AppUpdateState::Error {
+                                            message: msg.clone(),
+                                            release: Some(release.clone()),
+                                        };
+                                        ws.status_bar.update(cx, |bar, cx| {
+                                            bar.push_notice(NoticeLevel::Error, msg, cx);
+                                        });
+                                    }
                                 }
                             }
-                        }
-                        cx.notify();
-                    });
-                    break;
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    DownloadChannelItem::Disconnected => {
+                        let _ = this.update(cx, |ws, cx| {
+                            if ws.updater.download_generation != generation {
+                                return;
+                            }
+                            let loc = active_locale();
+                            if cancel.is_cancelled() {
+                                ws.updater.state = AppUpdateState::Available {
+                                    release: release.clone(),
+                                };
+                            } else {
+                                let msg = format_download_disconnected_error(loc);
+                                ws.updater.state = AppUpdateState::Error {
+                                    message: msg.clone(),
+                                    release: Some(release.clone()),
+                                };
+                                ws.status_bar.update(cx, |bar, cx| {
+                                    bar.push_notice(NoticeLevel::Error, msg, cx);
+                                });
+                            }
+                            cx.notify();
+                        });
+                        break;
+                    }
                 }
-
-                if disconnected {
-                    break;
-                }
-
-                cx.background_executor()
-                    .timer(Duration::from_millis(60))
-                    .await;
             }
         })
         .detach();
@@ -809,6 +1040,7 @@ impl CockpitWorkspace {
             cancel, release, ..
         } = &self.updater.state
         {
+            self.updater.download_generation = self.updater.download_generation.wrapping_add(1);
             cancel.cancel();
             self.updater.state = AppUpdateState::Available {
                 release: release.clone(),
@@ -824,8 +1056,9 @@ impl CockpitWorkspace {
         let _ = self.prefs_store.update(|p| {
             p.skipped_update_version = Some(ver_owned);
         });
+        self.updater.download_generation = self.updater.download_generation.wrapping_add(1);
         self.updater.state = AppUpdateState::Idle;
-        self.overlay = None;
+        self.clear_overlay();
         let msg = if loc == Locale::Tr {
             format!(
                 "v{version} sürümü atlandı. İstediğiniz zaman Ayarlar'dan yeniden denetleyebilirsiniz."
@@ -846,8 +1079,10 @@ impl CockpitWorkspace {
         };
         let release = release.clone();
         let prepared = prepared.clone();
-        self.overlay = None;
-        self.updater.state = AppUpdateState::Idle;
+        self.clear_overlay();
+        self.updater.state = AppUpdateState::Installing {
+            release: release.clone(),
+        };
         cx.notify();
 
         let _ = self.prefs_store.flush();
@@ -864,6 +1099,7 @@ impl CockpitWorkspace {
                         cx.quit();
                     }
                     Ok(UpdateInstallAction::OpenedInstaller) => {
+                        ws.updater.state = AppUpdateState::Idle;
                         let msg = if loc == Locale::Tr {
                             "Doğrulanmış kurulum paketi açıldı. Kurulumu tamamlamak için yönergeleri izleyin."
                         } else {
@@ -965,9 +1201,7 @@ impl CockpitWorkspace {
                     let hint = hovered.then(|| tooltip.clone());
                     status_bar.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
                 })
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
+                .on_click(cx.listener(|this, _, _, cx| {
                         this.open_update_dialog(cx);
                     }),
                 )
@@ -1100,6 +1334,9 @@ impl CockpitWorkspace {
             AppUpdateState::ReadyToInstall { release, prepared } => {
                 Self::render_update_ready_body(release, prepared, is_tr, cx)
             }
+            AppUpdateState::Installing { release } => {
+                Self::render_update_installing_body(release, is_tr, cx)
+            }
             AppUpdateState::Error { message, release } => {
                 Self::render_update_error_body(message, release.as_ref(), is_tr, cx)
             }
@@ -1118,8 +1355,7 @@ impl CockpitWorkspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.overlay = None;
-                    cx.notify();
+                    this.close_overlay(cx);
                 }),
             )
             .child(
@@ -1137,6 +1373,65 @@ impl CockpitWorkspace {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(header)
                     .child(body),
+            )
+            .into_any_element()
+    }
+
+    fn render_update_installing_body(
+        release: &AppUpdateRelease,
+        is_tr: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = active_palette();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(16.0))
+                    .rounded(px(7.0))
+                    .bg(palette.card.gpui())
+                    .border_1()
+                    .border_color(palette.border.gpui())
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(render_ui_icon(
+                        UiIcon::Download,
+                        14.0,
+                        palette.primary.gpui(),
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.text.gpui())
+                            .child(if is_tr {
+                                format!(
+                                    "GitRust v{} yükleniyor… Kurulum tamamlanırken lütfen bekleyin.",
+                                    release.version
+                                )
+                            } else {
+                                format!(
+                                    "Installing GitRust v{}… Please wait while installation finishes.",
+                                    release.version
+                                )
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .child(update_modal_button(
+                        "upd-installing-hide",
+                        if is_tr { "Arka Plana Al" } else { "Hide" },
+                        false,
+                        cx.listener(|this, _, _, cx| {
+                            this.close_overlay(cx);
+                        }),
+                    )),
             )
             .into_any_element()
     }
@@ -1179,10 +1474,109 @@ impl CockpitWorkspace {
                 if is_tr { "Kapat" } else { "Close" },
                 false,
                 cx.listener(|this, _, _, cx| {
-                    this.overlay = None;
-                    cx.notify();
+                    this.close_overlay(cx);
                 }),
             )))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_update_status_body(
+        recheck_id: &'static str,
+        releases_id: &'static str,
+        done_id: &'static str,
+        border_color: gpui::Rgba,
+        icon: Option<(UiIcon, gpui::Rgba)>,
+        title: &'static str,
+        title_color: gpui::Rgba,
+        title_weight: FontWeight,
+        description: String,
+        is_tr: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let palette = active_palette();
+        let releases_url = releases_page_url(DEFAULT_UPDATE_REPO_SLUG);
+        let heading: AnyElement = if let Some((ui_icon, icon_color)) = icon {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(render_ui_icon(ui_icon, 14.0, icon_color))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(title_weight)
+                        .text_color(title_color)
+                        .child(title),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .text_xs()
+                .font_weight(title_weight)
+                .text_color(title_color)
+                .child(title)
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(14.0))
+                    .rounded(px(7.0))
+                    .bg(palette.card.gpui())
+                    .border_1()
+                    .border_color(border_color)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(heading)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted.gpui())
+                            .child(description),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(update_modal_button(
+                                recheck_id,
+                                if is_tr { "Tekrar Denetle" } else { "Check Again" },
+                                false,
+                                cx.listener(|this, _, _, cx| {
+                                    this.start_update_check(true, cx);
+                                }),
+                            ))
+                            .child(update_modal_button(
+                                releases_id,
+                                "GitHub Releases ↗",
+                                false,
+                                cx.listener(move |_, _, _, cx| {
+                                    Self::open_url_async(releases_url.clone(), cx);
+                                }),
+                            )),
+                    )
+                    .child(update_modal_button(
+                        done_id,
+                        if is_tr { "Tamam" } else { "Done" },
+                        true,
+                        cx.listener(|this, _, _, cx| {
+                            this.close_overlay(cx);
+                        }),
+                    )),
+            )
             .into_any_element()
     }
 
@@ -1192,173 +1586,62 @@ impl CockpitWorkspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let palette = active_palette();
-        let releases_url = releases_page_url(DEFAULT_UPDATE_REPO_SLUG);
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(14.0))
-                    .rounded(px(7.0))
-                    .bg(palette.card.gpui())
-                    .border_1()
-                    .border_color(palette.success.gpui())
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(render_ui_icon(UiIcon::Check, 14.0, palette.success.gpui()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(palette.success.gpui())
-                                    .child(if is_tr {
-                                        "GitRust güncel"
-                                    } else {
-                                        "GitRust is up to date"
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.muted.gpui())
-                            .child(if is_tr {
-                                format!("Kullandığınız v{CURRENT_APP_VERSION} sürümü en son yayınlanan sürüm (v{version}).")
-                            } else {
-                                format!("You are running v{CURRENT_APP_VERSION}, the latest release available (v{version}).")
-                            }),
-                    ),
+        let description = if is_tr {
+            format!(
+                "Kullandığınız v{CURRENT_APP_VERSION} sürümü en son yayınlanan sürüm (v{version})."
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(update_modal_button(
-                                "upd-recheck-uptodate",
-                                if is_tr { "Tekrar Denetle" } else { "Check Again" },
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.start_update_check(true, cx);
-                                }),
-                            ))
-                            .child(update_modal_button(
-                                "upd-open-releases-uptodate",
-                                "GitHub Releases ↗",
-                                false,
-                                cx.listener(move |_, _, _, _| {
-                                    let _ = open_url_in_browser(&releases_url);
-                                }),
-                            )),
-                    )
-                    .child(update_modal_button(
-                        "upd-done-uptodate",
-                        if is_tr { "Tamam" } else { "Done" },
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.overlay = None;
-                            cx.notify();
-                        }),
-                    )),
+        } else {
+            format!(
+                "You are running v{CURRENT_APP_VERSION}, the latest release available (v{version})."
             )
-            .into_any_element()
+        };
+        Self::render_update_status_body(
+            "upd-recheck-uptodate",
+            "upd-open-releases-uptodate",
+            "upd-done-uptodate",
+            palette.success.gpui(),
+            Some((UiIcon::Check, palette.success.gpui())),
+            if is_tr {
+                "GitRust güncel"
+            } else {
+                "GitRust is up to date"
+            },
+            palette.success.gpui(),
+            FontWeight::BOLD,
+            description,
+            is_tr,
+            cx,
+        )
     }
 
     fn render_update_no_releases_body(is_tr: bool, cx: &mut Context<Self>) -> AnyElement {
         let palette = active_palette();
-        let releases_url = releases_page_url(DEFAULT_UPDATE_REPO_SLUG);
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(14.0))
-                    .rounded(px(7.0))
-                    .bg(palette.card.gpui())
-                    .border_1()
-                    .border_color(palette.border.gpui())
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(palette.text.gpui())
-                            .child(if is_tr {
-                                "Henüz yayınlanmış bir sürüm bulunamadı"
-                            } else {
-                                "No published releases found yet"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.muted.gpui())
-                            .child(if is_tr {
-                                format!(
-                                    "GitHub ({DEFAULT_UPDATE_REPO_SLUG}) deposunda henüz yayınlanmış bir Release yok. Yeni bir sürüm etiketi (örn. v0.1.1) yayınlandığında burada otomatik olarak görünecektir."
-                                )
-                            } else {
-                                format!(
-                                    "No published Release exists yet on GitHub ({DEFAULT_UPDATE_REPO_SLUG}). Once a version tag (e.g. v0.1.1) is published, updates will appear here automatically."
-                                )
-                            }),
-                    ),
+        let description = if is_tr {
+            format!(
+                "GitHub ({DEFAULT_UPDATE_REPO_SLUG}) deposunda henüz yayınlanmış bir Release yok. Yeni bir sürüm etiketi (örn. v0.1.1) yayınlandığında burada otomatik olarak görünecektir."
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(update_modal_button(
-                                "upd-recheck-empty",
-                                if is_tr { "Tekrar Denetle" } else { "Check Again" },
-                                false,
-                                cx.listener(|this, _, _, cx| {
-                                    this.start_update_check(true, cx);
-                                }),
-                            ))
-                            .child(update_modal_button(
-                                "upd-open-releases-empty",
-                                "GitHub Releases ↗",
-                                false,
-                                cx.listener(move |_, _, _, _| {
-                                    let _ = open_url_in_browser(&releases_url);
-                                }),
-                            )),
-                    )
-                    .child(update_modal_button(
-                        "upd-done-empty",
-                        if is_tr { "Tamam" } else { "Done" },
-                        true,
-                        cx.listener(|this, _, _, cx| {
-                            this.overlay = None;
-                            cx.notify();
-                        }),
-                    )),
+        } else {
+            format!(
+                "No published Release exists yet on GitHub ({DEFAULT_UPDATE_REPO_SLUG}). Once a version tag (e.g. v0.1.1) is published, updates will appear here automatically."
             )
-            .into_any_element()
+        };
+        Self::render_update_status_body(
+            "upd-recheck-empty",
+            "upd-open-releases-empty",
+            "upd-done-empty",
+            palette.border.gpui(),
+            None,
+            if is_tr {
+                "Henüz yayınlanmış bir sürüm bulunamadı"
+            } else {
+                "No published releases found yet"
+            },
+            palette.text.gpui(),
+            FontWeight::SEMIBOLD,
+            description,
+            is_tr,
+            cx,
+        )
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1419,15 +1702,33 @@ impl CockpitWorkspace {
             }
         };
 
-        let notes_text = if release.notes.trim().is_empty() {
-            if is_tr {
-                "Bu sürüm için sürüm notu eklenmemiş."
-            } else {
-                "No release notes provided for this version."
-            }
-            .to_string()
+        let notes_element: AnyElement = if release.notes.trim().is_empty() {
+            div()
+                .text_xs()
+                .text_color(palette.muted.gpui())
+                .child(if is_tr {
+                    "Bu sürüm için sürüm notu eklenmemiş."
+                } else {
+                    "No release notes provided for this version."
+                })
+                .into_any_element()
         } else {
-            release.notes.clone()
+            let doc = gitrust_core::markdown::parse_document(
+                &release.notes,
+                palette.resolved.is_dark(),
+            );
+            let follow: crate::components::markdown_preview::FollowLink =
+                std::rc::Rc::new(|href: &str, _window, cx| {
+                    if href.starts_with("https://") || href.starts_with("http://") {
+                        let url = href.to_string();
+                        cx.background_executor()
+                            .spawn(async move {
+                                let _ = gitrust_core::open_url_in_browser(&url);
+                            })
+                            .detach();
+                    }
+                });
+            crate::components::markdown_preview::render_markdown_static(&doc, &follow)
         };
 
         div()
@@ -1484,10 +1785,8 @@ impl CockpitWorkspace {
                             .text_size(px(11.0))
                             .text_color(palette.primary.gpui())
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |_, _, _, _| {
-                                    let _ = open_url_in_browser(&release_url);
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                    Self::open_url_async(release_url.clone(), cx);
                                 }),
                             )
                             .child(if is_tr { "GitHub ↗" } else { "Release ↗" }),
@@ -1504,9 +1803,7 @@ impl CockpitWorkspace {
                     .bg(palette.card.gpui())
                     .border_1()
                     .border_color(palette.border.gpui())
-                    .text_xs()
-                    .text_color(palette.text.gpui())
-                    .child(notes_text),
+                    .child(notes_element),
             )
             .child(
                 div()
@@ -1537,8 +1834,7 @@ impl CockpitWorkspace {
                                 if is_tr { "Daha Sonra" } else { "Later" },
                                 false,
                                 cx.listener(|this, _, _, cx| {
-                                    this.overlay = None;
-                                    cx.notify();
+                                    this.close_overlay(cx);
                                 }),
                             ))
                             .child(if can_verified_download {
@@ -1563,8 +1859,8 @@ impl CockpitWorkspace {
                                         "Download on GitHub ↗"
                                     },
                                     true,
-                                    cx.listener(move |_, _, _, _| {
-                                        let _ = open_url_in_browser(&release_url_fallback);
+                                    cx.listener(move |_, _, _, cx| {
+                                        Self::open_url_async(release_url_fallback.clone(), cx);
                                     }),
                                 )
                             }),
@@ -1585,48 +1881,15 @@ impl CockpitWorkspace {
     ) -> AnyElement {
         let palette = active_palette();
         let ratio = download_stage_progress_ratio(stage, percent);
-        let pct = percent.unwrap_or(0);
-        let stage_label = match stage {
-            UpdateDownloadStage::Downloading => {
-                let bytes_text = match total_bytes {
-                    Some(t) => format!(
-                        "{} / {}",
-                        format_update_bytes(downloaded_bytes),
-                        format_update_bytes(t)
-                    ),
-                    None => format_update_bytes(downloaded_bytes),
-                };
-                if is_tr {
-                    format!(
-                        "GitRust v{} indiriliyor ({bytes_text} · {pct}%)",
-                        release.version
-                    )
-                } else {
-                    format!(
-                        "Downloading GitRust v{} ({bytes_text} · {pct}%)",
-                        release.version
-                    )
-                }
-            }
-            UpdateDownloadStage::VerifyingChecksum => if is_tr {
-                "Paket SHA-256 bütünlüğü doğrulanıyor…"
-            } else {
-                "Verifying package SHA-256 integrity…"
-            }
-            .to_string(),
-            UpdateDownloadStage::Extracting => if is_tr {
-                "Güncelleme paketi hazırlanıyor…"
-            } else {
-                "Preparing update package…"
-            }
-            .to_string(),
-            UpdateDownloadStage::VerifyingSignature => if is_tr {
-                "Dijital imza doğrulanıyor…"
-            } else {
-                "Verifying code signature…"
-            }
-            .to_string(),
-        };
+        let transferred = format_transferred_bytes(downloaded_bytes, total_bytes);
+        let stage_label = format_download_stage_text(
+            stage,
+            DownloadStageTextStyle::Modal,
+            Some(&release.version),
+            Some(&transferred),
+            percent,
+            is_tr,
+        );
 
         div()
             .flex()
@@ -1698,8 +1961,7 @@ impl CockpitWorkspace {
                         },
                         true,
                         cx.listener(|this, _, _, cx| {
-                            this.overlay = None;
-                            cx.notify();
+                            this.close_overlay(cx);
                         }),
                     )),
             )
@@ -1793,8 +2055,7 @@ impl CockpitWorkspace {
                         if is_tr { "Daha Sonra" } else { "Later" },
                         false,
                         cx.listener(|this, _, _, cx| {
-                            this.overlay = None;
-                            cx.notify();
+                            this.close_overlay(cx);
                         }),
                     ))
                     .child(update_modal_button(
@@ -1860,8 +2121,8 @@ impl CockpitWorkspace {
                             "Download Manually ↗"
                         },
                         false,
-                        cx.listener(move |_, _, _, _| {
-                            let _ = open_url_in_browser(&fallback_url);
+                        cx.listener(move |_, _, _, cx| {
+                            Self::open_url_async(fallback_url.clone(), cx);
                         }),
                     ))
                     .child(
@@ -1874,8 +2135,7 @@ impl CockpitWorkspace {
                                 if is_tr { "Kapat" } else { "Close" },
                                 false,
                                 cx.listener(|this, _, _, cx| {
-                                    this.overlay = None;
-                                    cx.notify();
+                                    this.close_overlay(cx);
                                 }),
                             ))
                             .child(update_modal_button(
@@ -1901,46 +2161,16 @@ fn update_modal_button(
     id: &'static str,
     label: &'static str,
     primary: bool,
-    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    let palette = active_palette();
-    div()
-        .id(id)
+    let style = if primary {
+        crate::components::modal::ModalButtonStyle::Primary
+    } else {
+        crate::components::modal::ModalButtonStyle::Secondary
+    };
+    crate::components::modal::modal_button(id, label, style, on_click)
         .px(px(11.0))
         .py(px(5.0))
-        .rounded(px(5.0))
-        .bg(if primary {
-            palette.primary.gpui()
-        } else {
-            palette.card.gpui()
-        })
-        .border_1()
-        .border_color(if primary {
-            palette.primary.gpui()
-        } else {
-            palette.border.gpui()
-        })
-        .hover(move |s| {
-            if primary {
-                s.opacity(0.9)
-            } else {
-                s.bg(palette.hover.gpui())
-            }
-        })
-        .text_xs()
-        .font_weight(if primary {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .text_color(if primary {
-            palette.primary_text.gpui()
-        } else {
-            palette.text.gpui()
-        })
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, on_click)
-        .child(label)
         .into_any_element()
 }
 
@@ -1995,6 +2225,9 @@ mod tests {
             percent: Some(10),
             stage: UpdateDownloadStage::Downloading,
             cancel: CancellationToken::new(),
+        }));
+        assert!(!can_auto_check_in_state(&AppUpdateState::Installing {
+            release: rel.clone(),
         }));
         assert!(!can_auto_check_in_state(&AppUpdateState::Error {
             message: "sha mismatch".to_string(),
@@ -2057,7 +2290,96 @@ mod tests {
         assert_eq!(ready.tone, UpdatePillTone::Ready);
         assert_eq!(ready.label.as_deref(), Some("Yeniden Başlat"));
 
+        let installing = update_pill_summary(
+            &AppUpdateState::Installing {
+                release: rel.clone(),
+            },
+            Locale::Tr,
+        )
+        .expect("installing pill");
+        assert_eq!(installing.tone, UpdatePillTone::Downloading);
+        assert_eq!(installing.label.as_deref(), Some("Yükleniyor…"));
+
         let menu = update_menu_label(&AppUpdateState::Available { release: rel }, Locale::Tr);
         assert!(menu.contains("0.2.0"));
+    }
+
+    #[test]
+    fn download_channel_coalesces_progress_and_wakes_on_unexpected_drop() {
+        use std::pin::pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Wake};
+
+        struct CountingWaker(AtomicUsize);
+        impl Wake for CountingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let counter = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
+        let (tx, rx) = download_channel();
+        {
+            let mut fut = pin!(rx.recv());
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+
+            tx.send_progress(UpdateDownloadProgress {
+                downloaded_bytes: 100,
+                total_bytes: Some(1000),
+                percent: Some(10),
+                stage: UpdateDownloadStage::Downloading,
+            });
+            tx.send_progress(UpdateDownloadProgress {
+                downloaded_bytes: 500,
+                total_bytes: Some(1000),
+                percent: Some(50),
+                stage: UpdateDownloadStage::Downloading,
+            });
+            assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(DownloadChannelItem::Progress(p)) => {
+                    assert_eq!(p.downloaded_bytes, 500);
+                    assert_eq!(p.percent, Some(50));
+                }
+                other => panic!("expected coalesced progress, got {other:?}"),
+            }
+        }
+
+        // Dropping sender without send_done (simulating thread panic) wakes receiver with Disconnected.
+        {
+            let mut fut = pin!(rx.recv());
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            drop(tx);
+            assert_eq!(counter.0.load(Ordering::SeqCst), 2);
+            assert!(matches!(
+                fut.as_mut().poll(&mut cx),
+                Poll::Ready(DownloadChannelItem::Disconnected)
+            ));
+        }
+
+        // `send_done` wakes a waiting receiver and delivers the final result payload.
+        {
+            let (tx2, rx2) = download_channel();
+            let mut fut = pin!(rx2.recv());
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+            tx2.send_done(Err(gitrust_core::CoreError::invalid_input("cancelled")));
+            assert_eq!(counter.0.load(Ordering::SeqCst), 3);
+            match fut.as_mut().poll(&mut cx) {
+                Poll::Ready(DownloadChannelItem::Done(res)) => {
+                    assert!(res.is_err());
+                }
+                other => panic!("expected Done result, got {other:?}"),
+            }
+        }
+
+        assert!(!format_download_disconnected_error(Locale::En).is_empty());
+        assert!(!format_download_disconnected_error(Locale::Tr).is_empty());
+        let io_err = std::io::Error::other("resource temporarily unavailable");
+        assert!(format_download_spawn_error(&io_err, Locale::En).contains("resource"));
+        assert!(format_download_spawn_error(&io_err, Locale::Tr).contains("resource"));
     }
 }

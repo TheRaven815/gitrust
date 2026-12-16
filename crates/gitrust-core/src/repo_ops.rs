@@ -6,41 +6,14 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::{CancellationToken, GitCommand, GitProgress};
-use crate::platform::{is_reparse_or_symlink_dir, normalize_prefix_key, strip_verbatim_prefix};
+use crate::platform::{
+    is_ignored_dir_name, is_reparse_or_symlink_dir, normalize_prefix_key, strip_verbatim_prefix,
+};
 use crate::registry::{RegistryHandle, RepoGroup, WorktreeRecord};
 use crate::remote_sync::{FetchSummary, fetch_remote};
 use crate::worktree::{
     ResolvedGitDirs, WorktreeId, resolve_git_dirs_fast, resolve_git_dirs_via_git,
 };
-
-/// Directories skipped during nested repository scans to avoid slow or redundant traversals.
-const IGNORED_SCAN_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    ".venv",
-    "venv",
-    "__pycache__",
-    "dist",
-    "build",
-    ".next",
-    ".nuxt",
-    ".cargo",
-    "vendor",
-    "bower_components",
-    "out",
-    "bin",
-    "obj",
-    "coverage",
-    "Pods",
-    "DerivedData",
-    "CMakeFiles",
-    "site-packages",
-    "__pypackages__",
-    "dist-newstyle",
-    "bazel-out",
-    "_build",
-];
 
 /// Health status of a registered repository/worktree on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,7 +330,7 @@ where
     if let Some(depth) = opts.shallow_depth.filter(|&d| d > 0) {
         cmd = cmd.args(["--depth", &depth.to_string()]);
     }
-    cmd = cmd.arg("--").arg(url).arg(&dest);
+    cmd = cmd.arg("--").arg(url).path_arg(&dest);
 
     cmd.run_with_progress(cancel, on_progress)?;
     resolve_git_dirs_via_git(&dest)
@@ -365,85 +338,15 @@ where
 
 /// Scans `root_dir` up to `max_depth` levels deep for nested Git repositories while skipping
 /// symlinks/NTFS directory junctions and common build/dependency folders.
+///
+/// Shares the exact pruned traversal budget and filtering rules of [`discover_nested_repos_pruned`]
+/// so drag-and-drop preview and actual import always agree.
 pub fn discover_nested_repos(root_dir: &Path, max_depth: usize) -> CoreResult<Vec<DiscoveredRepo>> {
-    let clean_root = strip_verbatim_prefix(root_dir);
-    if !clean_root.is_dir() {
-        return Err(CoreError::PathNotFound { path: clean_root });
-    }
-
-    let mut found = Vec::new();
-    let mut seen_keys = BTreeSet::new();
-    scan_dir_recursive(
-        &clean_root,
-        &clean_root,
-        0,
-        max_depth.max(1),
-        &mut seen_keys,
-        &mut found,
-    );
-    found.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    Ok(found)
-}
-
-fn scan_dir_recursive(
-    base_root: &Path,
-    dir: &Path,
-    depth: usize,
-    max_depth: usize,
-    seen_keys: &mut BTreeSet<String>,
-    out: &mut Vec<DiscoveredRepo>,
-) {
-    if depth > max_depth || is_reparse_or_symlink_dir(dir) {
-        return;
-    }
-
-    // Check if `dir` itself is a Git repo root (has `.git` dir or `.git` worktree pointer file).
-    let dot_git = dir.join(".git");
-    if depth > 0 && dot_git.exists() {
-        if let Ok(resolved) = resolve_git_dirs_fast(dir) {
-            let key = normalize_prefix_key(&resolved.worktree_root);
-            if seen_keys.insert(key) {
-                let rel = resolved
-                    .worktree_root
-                    .strip_prefix(base_root)
-                    .unwrap_or(&resolved.worktree_root)
-                    .to_path_buf();
-                let display_name = default_repo_display_name(&resolved.worktree_root);
-                out.push(DiscoveredRepo {
-                    root: resolved.worktree_root,
-                    common_dir: resolved.common_dir,
-                    display_name,
-                    relative_path: rel,
-                });
-            }
-        }
-        // Do not descend into sub-repos inside an already detected repo root unless desired later.
-        return;
-    }
-
-    if depth == max_depth {
-        return;
-    }
-
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+    let limits = NestedScanLimits {
+        max_depth: max_depth.max(1),
+        ..NestedScanLimits::default()
     };
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() || is_reparse_or_symlink_dir(&path) {
-            continue;
-        }
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if IGNORED_SCAN_DIRS
-            .iter()
-            .any(|ignored| name_str.eq_ignore_ascii_case(ignored))
-        {
-            continue;
-        }
-        scan_dir_recursive(base_root, &path, depth + 1, max_depth, seen_keys, out);
-    }
+    Ok(discover_nested_repos_pruned(root_dir, limits)?.discovered)
 }
 
 /// Imports one or more folders dropped from Explorer/Finder into the registry.
@@ -647,9 +550,7 @@ pub fn discover_nested_repos_pruned(
             let name = entry.file_name();
             let name = name.to_string_lossy();
             if name.starts_with('.')
-                || IGNORED_SCAN_DIRS
-                    .iter()
-                    .any(|skip| name.eq_ignore_ascii_case(skip))
+                || is_ignored_dir_name(&name)
                 || !entry.file_type().is_ok_and(|kind| kind.is_dir())
             {
                 continue;

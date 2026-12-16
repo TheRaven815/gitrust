@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use syntect::highlighting::{HighlightState, Highlighter, Style, Theme, ThemeSet};
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 
-use crate::diff::{ComputedDiff, SplitDiffRow};
+use crate::diff::{ComputedDiff, DiffTone, SplitDiffRow};
 
 /// Configurable safety circuit breakers for background syntax highlighting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,7 +25,8 @@ pub struct SyntaxHighlightConfig {
     pub slow_line_threshold_ms: u64,
     /// Consecutive slow lines before resetting parse state (default: 3).
     pub consecutive_slow_limit: usize,
-    /// Total wall-clock time budget (ms) for highlighting one diff (default: 450 ms).
+    /// Total wall-clock time budget (ms) for highlighting one diff (default: 85 ms, leaving
+    /// headroom under the 100 ms release background-highlight budget for unified-row mapping).
     pub total_budget_ms: u64,
 }
 
@@ -37,7 +38,7 @@ impl Default for SyntaxHighlightConfig {
             max_scope_depth: 24,
             slow_line_threshold_ms: 40,
             consecutive_slow_limit: 3,
-            total_budget_ms: 95,
+            total_budget_ms: 85,
         }
     }
 }
@@ -406,6 +407,8 @@ pub fn highlight_computed_diff(
 
     let mut left_stream = SideParseStream::new(syntax, &highlighter);
     let mut right_stream = SideParseStream::new(syntax, &highlighter);
+    let mut streams_synced = true;
+    let mut highlighted_rows = 0usize;
 
     for (row_idx, row) in diff.split_rows.iter().enumerate() {
         // Circuit breaker 1: Maximum row count limit
@@ -426,10 +429,13 @@ pub fn highlight_computed_diff(
             break;
         }
 
+        highlighted_rows = row_idx + 1;
+
         // Reset both independent left/right parse streams at every hunk boundary!
         if row.is_hunk_header {
             left_stream.reset(syntax, &highlighter);
             right_stream.reset(syntax, &highlighter);
+            streams_synced = true;
             continue;
         }
 
@@ -443,28 +449,55 @@ pub fn highlight_computed_diff(
             slow_line_limit,
             &mut left_stream,
             &mut right_stream,
+            &mut streams_synced,
             &mut left_lines[row_idx],
             &mut right_lines[row_idx],
             &mut tripped_breakers,
         );
     }
 
-    let mut left_by_lineno: HashMap<usize, usize> = HashMap::with_capacity(row_count);
-    let mut right_by_lineno: HashMap<usize, usize> = HashMap::with_capacity(row_count);
-    for (row_idx, row) in diff.split_rows.iter().enumerate() {
+    let unified_lines = map_unified_highlight_lines(
+        diff,
+        highlighted_rows,
+        &left_lines,
+        &right_lines,
+    );
+
+    HighlightedDiff {
+        diff_fingerprint: diff.raw_diff_fingerprint,
+        left_lines,
+        right_lines,
+        unified_lines,
+        tripped_breakers,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+fn map_unified_highlight_lines(
+    diff: &ComputedDiff,
+    highlighted_rows: usize,
+    left_lines: &[Vec<SyntaxTokenSpan>],
+    right_lines: &[Vec<SyntaxTokenSpan>],
+) -> Vec<Vec<SyntaxTokenSpan>> {
+    let mut left_by_lineno: HashMap<usize, usize> = HashMap::with_capacity(highlighted_rows);
+    let mut right_by_lineno: HashMap<usize, usize> = HashMap::with_capacity(highlighted_rows);
+    for (row_idx, row) in diff.split_rows[..highlighted_rows].iter().enumerate() {
         if row.is_hunk_header {
             continue;
         }
-        if let Some(n) = row.left_line_no {
+        if !left_lines[row_idx].is_empty()
+            && let Some(n) = row.left_line_no
+        {
             left_by_lineno.entry(n).or_insert(row_idx);
         }
-        if let Some(n) = row.right_line_no {
+        if !right_lines[row_idx].is_empty()
+            && let Some(n) = row.right_line_no
+        {
             right_by_lineno.entry(n).or_insert(row_idx);
         }
     }
 
-    let unified_lines = diff
-        .unified_rows
+    diff.unified_rows
         .iter()
         .map(|row| {
             if row.is_hunk_header {
@@ -482,16 +515,7 @@ pub fn highlight_computed_diff(
             }
             Vec::new()
         })
-        .collect();
-
-    HighlightedDiff {
-        diff_fingerprint: diff.raw_diff_fingerprint,
-        left_lines,
-        right_lines,
-        unified_lines,
-        tripped_breakers,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    }
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -505,10 +529,43 @@ fn highlight_row_sides(
     slow_line_limit: Duration,
     left_stream: &mut SideParseStream,
     right_stream: &mut SideParseStream,
+    streams_synced: &mut bool,
     left_out: &mut Vec<SyntaxTokenSpan>,
     right_out: &mut Vec<SyntaxTokenSpan>,
     tripped_breakers: &mut Vec<CircuitBreakerReason>,
 ) {
+    let is_identical_context = row.left_tone == DiffTone::Context
+        && row.right_tone == DiffTone::Context
+        && row.left_line_no.is_some()
+        && row.right_line_no.is_some()
+        && (std::sync::Arc::ptr_eq(&row.left_text, &row.right_text)
+            || row.left_text == row.right_text);
+
+    if is_identical_context {
+        if !*streams_synced && left_stream.has_same_state(right_stream) {
+            *streams_synced = true;
+        }
+        if *streams_synced {
+            if !row.left_text.is_empty() {
+                *left_out = left_stream.highlight_line(
+                    &row.left_text,
+                    syntax,
+                    ss,
+                    highlighter,
+                    dark_mode,
+                    config,
+                    slow_line_limit,
+                    tripped_breakers,
+                );
+                right_out.clone_from(left_out);
+            }
+            return;
+        }
+    } else if *streams_synced {
+        right_stream.copy_state_from(left_stream);
+        *streams_synced = false;
+    }
+
     if row.left_line_no.is_some() && !row.left_text.is_empty() {
         *left_out = left_stream.highlight_line(
             &row.left_text,
@@ -539,6 +596,7 @@ struct SideParseStream {
     parse_state: ParseState,
     highlight_state: HighlightState,
     consecutive_slow: usize,
+    line_buf: String,
 }
 
 impl SideParseStream {
@@ -547,6 +605,7 @@ impl SideParseStream {
             parse_state: ParseState::new(syntax),
             highlight_state: HighlightState::new(highlighter, ScopeStack::new()),
             consecutive_slow: 0,
+            line_buf: String::with_capacity(256),
         }
     }
 
@@ -554,6 +613,16 @@ impl SideParseStream {
         self.parse_state = ParseState::new(syntax);
         self.highlight_state = HighlightState::new(highlighter, ScopeStack::new());
         self.consecutive_slow = 0;
+    }
+
+    fn has_same_state(&self, other: &Self) -> bool {
+        self.parse_state == other.parse_state && self.highlight_state == other.highlight_state
+    }
+
+    fn copy_state_from(&mut self, other: &Self) {
+        self.parse_state = other.parse_state.clone();
+        self.highlight_state = other.highlight_state.clone();
+        self.consecutive_slow = other.consecutive_slow;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -581,12 +650,13 @@ impl SideParseStream {
             return Vec::new();
         }
 
-        let mut with_nl = String::with_capacity(effective_line.len() + 1);
-        with_nl.push_str(effective_line);
-        with_nl.push('\n');
+        self.line_buf.clear();
+        self.line_buf.reserve(effective_line.len() + 1);
+        self.line_buf.push_str(effective_line);
+        self.line_buf.push('\n');
 
         let line_started = Instant::now();
-        let Ok(ops) = self.parse_state.parse_line(&with_nl, ss) else {
+        let Ok(ops) = self.parse_state.parse_line(&self.line_buf, ss) else {
             self.reset(syntax, highlighter);
             return Vec::new();
         };
@@ -613,7 +683,7 @@ impl SideParseStream {
         for (style, token_text) in syntect::highlighting::HighlightIterator::new(
             &mut self.highlight_state,
             &ops,
-            &with_nl,
+            &self.line_buf,
             highlighter,
         ) {
             let len = token_text.len();

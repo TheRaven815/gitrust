@@ -206,7 +206,7 @@ cargo check -p gitrust-app --no-default-features
 cargo test --workspace --no-default-features
 
 # Release performance budget benchmarks
-cargo test --release -p gitrust-core --test perf_budgets -- --nocapture
+cargo test --release -p gitrust-core --test integration perf_budgets -- --nocapture
 ```
 
 ---

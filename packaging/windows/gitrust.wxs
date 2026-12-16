@@ -5,7 +5,9 @@
       Version="$(var.ProductVersion)"
       UpgradeCode="7B9E6D4A-4C6F-4F90-9A15-6E2F9A3D1C81"
       Scope="perUser">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of GitRust is already installed." />
+    <MajorUpgrade
+        AllowSameVersionUpgrades="yes"
+        DowngradeErrorMessage="A newer version of GitRust is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="GitRustIcon" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="GitRustIcon" />
@@ -20,7 +22,9 @@
 
     <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
       <Component Id="GitRustExe" Guid="*">
-        <File Id="GitRustBinary" Source="$(var.BinaryPath)" KeyPath="yes" />
+        <File Id="GitRustBinary" Source="$(var.BinaryPath)" />
+        <RemoveFolder Id="CleanUpInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+        <RegistryValue Root="HKCU" Key="Software\GitRust" Name="InstallBinary" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </ComponentGroup>
 
@@ -38,6 +42,7 @@
 
     <Feature Id="MainApplication" Title="GitRust" Level="1">
       <ComponentGroupRef Id="ProductComponents" />
+      <ComponentGroupRef Id="BundledRuntimeComponents" />
       <ComponentRef Id="ApplicationShortcut" />
     </Feature>
   </Package>

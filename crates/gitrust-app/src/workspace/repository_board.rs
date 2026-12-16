@@ -51,6 +51,98 @@ enum BoardRow {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingBoardItem {
+    Repo {
+        index: usize,
+        depth: usize,
+        parent: Option<WorktreeId>,
+    },
+    More {
+        parent: WorktreeId,
+        remaining: usize,
+        depth: usize,
+    },
+}
+
+/// Pushes a parent's visible children (and trailing `"Show more"` sentinel) onto the LIFO traversal
+/// stack so visible children—and their nested subtrees—always render before `"Show more (N)"`.
+fn push_limited_children(
+    pending: &mut Vec<PendingBoardItem>,
+    parent: WorktreeId,
+    depth: usize,
+    children: &[usize],
+    limit: usize,
+) {
+    if children.len() > limit {
+        pending.push(PendingBoardItem::More {
+            parent,
+            remaining: children.len() - limit,
+            depth: depth + 1,
+        });
+    }
+    pending.extend(children.iter().take(limit).copied().rev().map(|child| {
+        PendingBoardItem::Repo {
+            index: child,
+            depth: depth + 1,
+            parent: Some(parent),
+        }
+    }));
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SubtreeStats {
+    any_match: bool,
+    total_dirty: usize,
+    total_ahead: u32,
+    total_behind: u32,
+}
+
+/// Bottom-up, cycle-safe subtree aggregation for repository board rows so depth >= 2 nested repos
+/// propagate filter matches up to their ancestors (preventing detached/flattened results) and roll
+/// dirty/ahead/behind badge totals recursively up through every parent and group header.
+fn compute_repo_subtree_stats(
+    index: usize,
+    repos: &[crate::workspace::model::RepoSummary],
+    children_by_index: &HashMap<usize, Vec<usize>>,
+    matches: &dyn Fn(usize) -> bool,
+    memo: &mut HashMap<usize, SubtreeStats>,
+    visiting: &mut HashSet<usize>,
+) -> SubtreeStats {
+    if let Some(&cached) = memo.get(&index) {
+        return cached;
+    }
+    if !visiting.insert(index) {
+        return SubtreeStats::default();
+    }
+    let repo = &repos[index];
+    let mut stats = SubtreeStats {
+        any_match: matches(index),
+        total_dirty: repo.dirty_count,
+        total_ahead: repo.ahead,
+        total_behind: repo.behind,
+    };
+    if let Some(children) = children_by_index.get(&index) {
+        for &child in children {
+            let child_stats = compute_repo_subtree_stats(
+                child,
+                repos,
+                children_by_index,
+                matches,
+                memo,
+                visiting,
+            );
+            stats.any_match |= child_stats.any_match;
+            stats.total_dirty = stats.total_dirty.saturating_add(child_stats.total_dirty);
+            stats.total_ahead = stats.total_ahead.saturating_add(child_stats.total_ahead);
+            stats.total_behind = stats.total_behind.saturating_add(child_stats.total_behind);
+        }
+    }
+    visiting.remove(&index);
+    memo.insert(index, stats);
+    stats
+}
+
 #[derive(Default)]
 pub(crate) struct SidebarBoardCache {
     key: Option<u64>,
@@ -146,68 +238,117 @@ impl CockpitWorkspace {
                     .into_iter()
                     .any(|value| value.to_lowercase().contains(query)))
         };
+        let children_by_index: HashMap<usize, Vec<usize>> = self
+            .repos
+            .iter()
+            .enumerate()
+            .map(|(index, repo)| {
+                let eligible = repo
+                    .worktree_id
+                    .and_then(|id| nested.get(&id))
+                    .map_or(&[][..], Vec::as_slice)
+                    .iter()
+                    .copied()
+                    .filter(|&child| {
+                        child != index
+                            && !self.repos[child]
+                                .worktree_id
+                                .is_some_and(|id| group_ids.contains(&id))
+                    })
+                    .collect::<Vec<_>>();
+                (index, eligible)
+            })
+            .collect();
+        let filtering =
+            !query.is_empty() || self.sidebar.repo_filter_mode != RepoFilterMode::All;
+        let mut subtree_memo: HashMap<usize, SubtreeStats> = HashMap::new();
+        let mut visiting: HashSet<usize> = HashSet::new();
+        for index in 0..self.repos.len() {
+            compute_repo_subtree_stats(
+                index,
+                &self.repos,
+                &children_by_index,
+                &matches,
+                &mut subtree_memo,
+                &mut visiting,
+            );
+        }
         let mut rows = Vec::new();
         let mut emitted = HashSet::new();
         let mut append = |rows: &mut Vec<BoardRow>, roots: Vec<usize>, group: Option<i64>| {
-            let mut pending: Vec<_> = roots
+            let mut pending: Vec<PendingBoardItem> = roots
                 .into_iter()
                 .rev()
-                .map(|index| (index, 0, None))
+                .map(|index| PendingBoardItem::Repo {
+                    index,
+                    depth: 0,
+                    parent: None,
+                })
                 .collect();
             let mut group_seen = HashSet::new();
-            while let Some((index, depth, parent)) = pending.pop() {
+            while let Some(item) = pending.pop() {
+                let (index, depth, parent) = match item {
+                    PendingBoardItem::More {
+                        parent,
+                        remaining,
+                        depth,
+                    } => {
+                        rows.push(BoardRow::More {
+                            parent,
+                            remaining,
+                            depth,
+                        });
+                        continue;
+                    }
+                    PendingBoardItem::Repo {
+                        index,
+                        depth,
+                        parent,
+                    } => (index, depth, parent),
+                };
                 if !group_seen.insert(index) {
                     continue;
                 }
                 let repo = &self.repos[index];
                 let id = repo.worktree_id;
-                let children = id
-                    .and_then(|id| nested.get(&id))
+                let all_children = children_by_index
+                    .get(&index)
                     .map_or(&[][..], Vec::as_slice);
-                let children: Vec<_> = children
-                    .iter()
-                    .copied()
-                    .filter(|&child| {
-                        !self.repos[child]
-                            .worktree_id
-                            .is_some_and(|id| group_ids.contains(&id))
-                    })
-                    .collect();
-                let filtering =
-                    !query.is_empty() || self.sidebar.repo_filter_mode != RepoFilterMode::All;
-                let visible =
-                    !filtering || matches(index) || children.iter().any(|&child| matches(child));
+                let stats = subtree_memo.get(&index).copied().unwrap_or_default();
+                let visible = !filtering || stats.any_match;
                 if !visible {
                     continue;
                 }
                 emitted.insert(index);
-                let dirty = children
-                    .iter()
-                    .map(|&child| self.repos[child].dirty_count)
-                    .fold(repo.dirty_count, usize::saturating_add);
-                let ahead = children
-                    .iter()
-                    .map(|&child| self.repos[child].ahead)
-                    .fold(repo.ahead, u32::saturating_add);
-                let behind = children
-                    .iter()
-                    .map(|&child| self.repos[child].behind)
-                    .fold(repo.behind, u32::saturating_add);
+                let self_matches = matches(index);
+                let visible_children: Vec<usize> = if filtering && !self_matches {
+                    all_children
+                        .iter()
+                        .copied()
+                        .filter(|child| {
+                            subtree_memo
+                                .get(child)
+                                .is_some_and(|child_stats| child_stats.any_match)
+                        })
+                        .collect()
+                } else {
+                    all_children.to_vec()
+                };
                 rows.push(BoardRow::Repo {
                     index,
                     group,
                     parent,
                     depth,
-                    nested: children.len(),
-                    dirty,
-                    ahead,
-                    behind,
+                    nested: all_children.len(),
+                    dirty: stats.total_dirty,
+                    ahead: stats.total_ahead,
+                    behind: stats.total_behind,
                 });
                 if let Some(parent) = id
                     && (!self.sidebar.repo_board.collapsed.contains(&parent) || filtering)
                 {
                     let limit = if filtering {
-                        children.len()
+                        visible_children.len()
                     } else {
                         self.sidebar
                             .repo_board
@@ -216,20 +357,7 @@ impl CockpitWorkspace {
                             .copied()
                             .unwrap_or(10)
                     };
-                    if children.len() > limit {
-                        rows.push(BoardRow::More {
-                            parent,
-                            remaining: children.len() - limit,
-                            depth: depth + 1,
-                        });
-                    }
-                    pending.extend(
-                        children
-                            .into_iter()
-                            .take(limit)
-                            .rev()
-                            .map(|child| (child, depth + 1, Some(parent))),
-                    );
+                    push_limited_children(&mut pending, parent, depth, &visible_children, limit);
                 }
             }
         };
@@ -245,11 +373,11 @@ impl CockpitWorkspace {
                 members
                     .iter()
                     .fold((0_usize, 0_u32, 0_u32), |(dirty, ahead, behind), &index| {
-                        let repo = &self.repos[index];
+                        let stats = subtree_memo.get(&index).copied().unwrap_or_default();
                         (
-                            dirty.saturating_add(repo.dirty_count),
-                            ahead.saturating_add(repo.ahead),
-                            behind.saturating_add(repo.behind),
+                            dirty.saturating_add(stats.total_dirty),
+                            ahead.saturating_add(stats.total_ahead),
+                            behind.saturating_add(stats.total_behind),
                         )
                     });
             rows.push(BoardRow::Group {
@@ -259,10 +387,7 @@ impl CockpitWorkspace {
                 ahead,
                 behind,
             });
-            if !group.collapsed
-                || !query.is_empty()
-                || self.sidebar.repo_filter_mode != RepoFilterMode::All
-            {
+            if !group.collapsed || filtering {
                 append(&mut rows, members, Some(group.id));
             }
         }
@@ -433,7 +558,13 @@ impl CockpitWorkspace {
                         }),
                 )
             })
-            .child(div().flex_1().min_h_0().child(list))
+            .child(self.wrap_virtual_list_scrollbar(
+                "repository-board-scrollbar",
+                &self.sidebar.repo_list_state,
+                list,
+                32.0,
+                cx,
+            ))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -734,15 +865,7 @@ impl CockpitWorkspace {
 }
 
 fn board_action(id: CommandId, label: &str, danger: bool) -> ContextMenuItem {
-    ContextMenuItem::Action {
-        id,
-        label: label.to_owned(),
-        shortcut: None,
-        danger,
-        enabled: true,
-        subtitle: None,
-        checked: None,
-    }
+    ContextMenuItem::action(id, label, None, danger)
 }
 
 fn board_badges(dirty: usize, ahead: u32, behind: u32, nested: usize) -> impl IntoElement {
@@ -855,5 +978,84 @@ mod tests {
             names,
             vec!["beta-dirty", "gamma-diverged", "alpha-clean", "zeta-clean"]
         );
+    }
+
+    #[test]
+    fn more_row_emits_after_visible_children_and_nested_subtrees() {
+        let root_a = WorktreeId(1);
+        let child_1 = WorktreeId(2);
+        let mut pending = vec![
+            PendingBoardItem::Repo {
+                index: 99,
+                depth: 0,
+                parent: None,
+            },
+            PendingBoardItem::Repo {
+                index: 0,
+                depth: 0,
+                parent: None,
+            },
+        ];
+        let mut order = Vec::new();
+        while let Some(item) = pending.pop() {
+            match item {
+                PendingBoardItem::More {
+                    parent,
+                    remaining,
+                    depth,
+                } => order.push(format!("more:{}:{remaining}:{depth}", parent.0)),
+                PendingBoardItem::Repo { index, depth, .. } => {
+                    order.push(format!("repo:{index}:{depth}"));
+                    if index == 0 {
+                        push_limited_children(&mut pending, root_a, depth, &[1, 2, 3, 4], 2);
+                    } else if index == 1 {
+                        push_limited_children(&mut pending, child_1, depth, &[10, 11], 10);
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            order,
+            vec![
+                "repo:0:0",
+                "repo:1:1",
+                "repo:10:2",
+                "repo:11:2",
+                "repo:2:1",
+                "more:1:2:1",
+                "repo:99:0",
+            ]
+        );
+    }
+
+    #[test]
+    fn subtree_stats_propagate_depth_two_filter_matches_and_badge_totals() {
+        let repos = vec![
+            sample_repo(1, "root-parent", 0, 1, 0),
+            sample_repo(2, "mid-child", 1, 0, 2),
+            sample_repo(3, "deep-grandchild", 4, 3, 1),
+        ];
+        let mut children = HashMap::new();
+        children.insert(0usize, vec![1usize]);
+        children.insert(1usize, vec![2usize]);
+        children.insert(2usize, Vec::new());
+
+        let mut memo = HashMap::new();
+        let mut visiting = HashSet::new();
+        let matches = |idx: usize| repos[idx].name.contains("grandchild");
+        let root_stats = compute_repo_subtree_stats(
+            0,
+            &repos,
+            &children,
+            &matches,
+            &mut memo,
+            &mut visiting,
+        );
+        assert!(root_stats.any_match);
+        assert_eq!(root_stats.total_dirty, 5);
+        assert_eq!(root_stats.total_ahead, 4);
+        assert_eq!(root_stats.total_behind, 3);
+        assert!(memo[&1].any_match);
+        assert!(memo[&2].any_match);
     }
 }

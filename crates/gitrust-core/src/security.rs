@@ -4,6 +4,8 @@
 //! embedded basic-auth passwords, personal access tokens, OAuth bearer tokens, or query-string
 //! secrets in the UI or diagnostic output.
 
+use std::borrow::Cow;
+
 /// Supported URL schemes scanned for credentials and query-parameter secrets.
 const URL_SCHEMES: &[&str] = &[
     "https://",
@@ -98,16 +100,38 @@ pub fn redact_url_secrets(raw: &str) -> String {
 /// - Key/value secrets (`password=...`, `password="..."`, `token='...'`) and JSON fields
 ///   (`"access_token": "..."`, `"client_secret": "..."`, etc.)
 pub fn redact_sensitive_text(text: &str) -> String {
+    redact_sensitive_text_cow(text).into_owned()
+}
+
+/// Zero-allocation fast-path variant of [`redact_sensitive_text`] returning `Cow::Borrowed`
+/// whenever the input contains no sensitive patterns.
+pub fn redact_sensitive_text_cow(text: &str) -> Cow<'_, str> {
     if text.is_empty() {
-        return String::new();
+        return Cow::Borrowed("");
     }
 
-    let step1 = redact_embedded_urls(text);
-    let step2 = redact_embedded_scp_urls(&step1);
-    let step3 = redact_auth_headers(&step2);
-    let step4 = redact_known_tokens(&step3);
-    let step5 = redact_json_secrets(&step4);
-    redact_kv_secrets(&step5)
+    let cur = redact_embedded_urls(text);
+    let cur = chain_cow(cur, redact_embedded_scp_urls);
+    let cur = chain_cow(cur, redact_auth_headers);
+    let cur = chain_cow(cur, redact_known_tokens);
+    let cur = chain_cow(cur, redact_json_secrets);
+    chain_cow(cur, redact_kv_secrets)
+}
+
+fn chain_cow<F>(cur: Cow<'_, str>, pass: F) -> Cow<'_, str>
+where
+    F: FnOnce(&str) -> Cow<'_, str>,
+{
+    match cur {
+        Cow::Borrowed(s) => match pass(s) {
+            Cow::Borrowed(_) => Cow::Borrowed(s),
+            Cow::Owned(owned) => Cow::Owned(owned),
+        },
+        Cow::Owned(s) => match pass(&s) {
+            Cow::Borrowed(_) => Cow::Owned(s),
+            Cow::Owned(owned) => Cow::Owned(owned),
+        },
+    }
 }
 
 fn is_benign_ssh_user(scheme: &str, userinfo: &str) -> bool {
@@ -152,19 +176,25 @@ fn strip_query_params(rest: &str) -> String {
     }
 }
 
-fn redact_embedded_urls(input: &str) -> String {
+fn redact_embedded_urls(input: &str) -> Cow<'_, str> {
+    if !input.contains("://") {
+        return Cow::Borrowed(input);
+    }
+    let Some(first_rel) = URL_SCHEMES
+        .iter()
+        .filter_map(|scheme| find_ascii_case_insensitive(input, scheme))
+        .min()
+    else {
+        return Cow::Borrowed(input);
+    };
+
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
+    let mut next_match = Some(first_rel);
 
     while cursor < input.len() {
-        let slice = &input[cursor..];
-        let next_match = URL_SCHEMES
-            .iter()
-            .filter_map(|scheme| find_ascii_case_insensitive(slice, scheme))
-            .min();
-
         let Some(rel_start) = next_match else {
-            out.push_str(slice);
+            out.push_str(&input[cursor..]);
             break;
         };
 
@@ -192,34 +222,67 @@ fn redact_embedded_urls(input: &str) -> String {
         let raw_url = &url_tail[..trimmed_len];
         out.push_str(&redact_url_secrets(raw_url));
         cursor = abs_start + trimmed_len;
+        next_match = if cursor < input.len() {
+            let slice = &input[cursor..];
+            URL_SCHEMES
+                .iter()
+                .filter_map(|scheme| find_ascii_case_insensitive(slice, scheme))
+                .min()
+        } else {
+            None
+        };
     }
 
-    out
+    Cow::Owned(out)
 }
 
-fn redact_embedded_scp_urls(input: &str) -> String {
+fn redact_embedded_scp_urls(input: &str) -> Cow<'_, str> {
     if !input.contains('@') || !input.contains(':') {
-        return input.to_string();
+        return Cow::Borrowed(input);
     }
 
-    let mut out = String::with_capacity(input.len());
+    let mut out: Option<String> = None;
     let mut cursor = 0;
 
     while cursor < input.len() {
         let slice = &input[cursor..];
         let Some(tok_rel_end) = slice.find(is_scp_token_delimiter) else {
-            push_maybe_redacted_scp_token(&mut out, slice);
+            if let Some(redacted) = maybe_redact_scp_token(slice) {
+                let buf = out.get_or_insert_with(|| {
+                    let mut s = String::with_capacity(input.len());
+                    s.push_str(&input[..cursor]);
+                    s
+                });
+                buf.push_str(&redacted);
+            } else if let Some(buf) = out.as_mut() {
+                buf.push_str(slice);
+            }
             break;
         };
         if tok_rel_end > 0 {
-            push_maybe_redacted_scp_token(&mut out, &slice[..tok_rel_end]);
+            let token = &slice[..tok_rel_end];
+            if let Some(redacted) = maybe_redact_scp_token(token) {
+                let buf = out.get_or_insert_with(|| {
+                    let mut s = String::with_capacity(input.len());
+                    s.push_str(&input[..cursor]);
+                    s
+                });
+                buf.push_str(&redacted);
+            } else if let Some(buf) = out.as_mut() {
+                buf.push_str(token);
+            }
         }
         let delim_ch = slice[tok_rel_end..].chars().next().unwrap_or(' ');
-        out.push(delim_ch);
+        if let Some(buf) = out.as_mut() {
+            buf.push(delim_ch);
+        }
         cursor += tok_rel_end + delim_ch.len_utf8();
     }
 
-    out
+    match out {
+        Some(owned) => Cow::Owned(owned),
+        None => Cow::Borrowed(input),
+    }
 }
 
 fn is_scp_token_delimiter(c: char) -> bool {
@@ -230,7 +293,7 @@ fn is_scp_token_delimiter(c: char) -> bool {
         )
 }
 
-fn push_maybe_redacted_scp_token(out: &mut String, token: &str) {
+fn maybe_redact_scp_token(token: &str) -> Option<String> {
     // Trim trailing sentence punctuation (`.`) before inspecting SCP format.
     let mut trimmed_len = token.len();
     while trimmed_len > 0 && token.as_bytes()[trimmed_len - 1] == b'.' {
@@ -257,14 +320,14 @@ fn push_maybe_redacted_scp_token(out: &mut String, token: &str) {
                 && !userinfo.is_empty()
                 && (userinfo.contains(':') || looks_like_secret_token(userinfo))
             {
-                out.push_str(&redact_url_secrets(core));
-                out.push_str(suffix);
-                return;
+                let mut redacted = redact_url_secrets(core);
+                redacted.push_str(suffix);
+                return Some(redacted);
             }
         }
     }
 
-    out.push_str(token);
+    None
 }
 
 /// Consumes a secret value (unquoted or quoted with `'`, `"`, or `` ` ``) from the start of
@@ -343,28 +406,36 @@ fn count_leading_hspaces(s: &str) -> usize {
     s.bytes().take_while(|b| *b == b' ' || *b == b'\t').count()
 }
 
-fn redact_auth_headers(input: &str) -> String {
+fn redact_auth_headers(input: &str) -> Cow<'_, str> {
     let after_auth_hdr = redact_authorization_header_values(input);
-    redact_inline_auth_schemes(&after_auth_hdr)
+    chain_cow(after_auth_hdr, redact_inline_auth_schemes)
 }
 
-fn redact_authorization_header_values(input: &str) -> String {
+fn redact_authorization_header_values(input: &str) -> Cow<'_, str> {
     const HEADER: &str = "authorization:";
     const SCHEMES: &[&str] = &["bearer", "basic", "token", "oauth", "digest", "apikey"];
 
+    if !input.contains(':') {
+        return Cow::Borrowed(input);
+    }
+    let Some(first_rel) = find_ascii_case_insensitive(input, HEADER) else {
+        return Cow::Borrowed(input);
+    };
+
     let mut out = String::with_capacity(input.len());
     let mut cursor = 0;
+    let mut next_rel = Some(first_rel);
 
     while cursor < input.len() {
-        let slice = &input[cursor..];
-        let Some(rel) = find_ascii_case_insensitive(slice, HEADER) else {
-            out.push_str(slice);
+        let Some(rel) = next_rel else {
+            out.push_str(&input[cursor..]);
             break;
         };
         let abs = cursor + rel;
         if !is_word_boundary_before(input, abs) {
             out.push_str(&input[cursor..abs + HEADER.len()]);
             cursor = abs + HEADER.len();
+            next_rel = find_ascii_case_insensitive(&input[cursor..], HEADER);
             continue;
         }
 
@@ -397,20 +468,24 @@ fn redact_authorization_header_values(input: &str) -> String {
             let consumed = redact_value_into(tail, &mut out, &[]);
             cursor = val_start + consumed;
         }
+        next_rel = find_ascii_case_insensitive(&input[cursor..], HEADER);
     }
 
-    out
+    Cow::Owned(out)
 }
 
-fn redact_inline_auth_schemes(input: &str) -> String {
-    let mut result = input.to_string();
+fn redact_inline_auth_schemes(input: &str) -> Cow<'_, str> {
+    let mut result = Cow::Borrowed(input);
     for scheme in ["bearer", "basic"] {
+        let Some(first_rel) = find_ascii_case_insensitive(&result, scheme) else {
+            continue;
+        };
         let mut out = String::with_capacity(result.len());
         let mut cursor = 0;
+        let mut next_rel = Some(first_rel);
         while cursor < result.len() {
-            let slice = &result[cursor..];
-            let Some(rel) = find_ascii_case_insensitive(slice, scheme) else {
-                out.push_str(slice);
+            let Some(rel) = next_rel else {
+                out.push_str(&result[cursor..]);
                 break;
             };
             let abs = cursor + rel;
@@ -419,47 +494,51 @@ fn redact_inline_auth_schemes(input: &str) -> String {
             if !is_word_boundary_before(&result, abs) || ws_len == 0 {
                 out.push_str(&result[cursor..after_scheme]);
                 cursor = after_scheme;
+                next_rel = find_ascii_case_insensitive(&result[cursor..], scheme);
                 continue;
             }
             let val_start = after_scheme + ws_len;
             out.push_str(&result[cursor..val_start]);
             let consumed = redact_value_into(&result[val_start..], &mut out, &[]);
             cursor = val_start + consumed;
+            next_rel = find_ascii_case_insensitive(&result[cursor..], scheme);
         }
-        result = out;
+        result = Cow::Owned(out);
     }
     result
 }
 
-fn redact_json_secrets(input: &str) -> String {
-    const JSON_KEYS: &[&str] = &[
-        "access_token",
-        "refresh_token",
-        "id_token",
-        "client_secret",
-        "private_key",
-        "password",
-        "passwd",
-        "api_key",
-        "apikey",
-        "secret",
-        "token",
-        "authorization",
+fn redact_json_secrets(input: &str) -> Cow<'_, str> {
+    const QUOTED_JSON_KEYS: &[&str] = &[
+        "\"access_token\"",
+        "\"refresh_token\"",
+        "\"id_token\"",
+        "\"client_secret\"",
+        "\"private_key\"",
+        "\"password\"",
+        "\"passwd\"",
+        "\"api_key\"",
+        "\"apikey\"",
+        "\"secret\"",
+        "\"token\"",
+        "\"authorization\"",
     ];
 
     if !input.contains('"') || !input.contains(':') {
-        return input.to_string();
+        return Cow::Borrowed(input);
     }
 
-    let mut result = input.to_string();
-    for key in JSON_KEYS {
-        let quoted_key = format!("\"{key}\"");
+    let mut result = Cow::Borrowed(input);
+    for quoted_key in QUOTED_JSON_KEYS {
+        let Some(first_rel) = find_ascii_case_insensitive(&result, quoted_key) else {
+            continue;
+        };
         let mut out = String::with_capacity(result.len());
         let mut cursor = 0;
+        let mut next_rel = Some(first_rel);
         while cursor < result.len() {
-            let slice = &result[cursor..];
-            let Some(rel) = find_ascii_case_insensitive(slice, &quoted_key) else {
-                out.push_str(slice);
+            let Some(rel) = next_rel else {
+                out.push_str(&result[cursor..]);
                 break;
             };
             let abs = cursor + rel;
@@ -472,6 +551,7 @@ fn redact_json_secrets(input: &str) -> String {
             if !rest[ws1..].starts_with(':') {
                 out.push_str(&result[cursor..after_key]);
                 cursor = after_key;
+                next_rel = find_ascii_case_insensitive(&result[cursor..], quoted_key);
                 continue;
             }
             let after_colon = &rest[ws1 + 1..];
@@ -487,21 +567,25 @@ fn redact_json_secrets(input: &str) -> String {
             } else {
                 cursor = val_start;
             }
+            next_rel = find_ascii_case_insensitive(&result[cursor..], quoted_key);
         }
-        result = out;
+        result = Cow::Owned(out);
     }
     result
 }
 
-fn redact_known_tokens(input: &str) -> String {
-    let mut result = input.to_string();
+fn redact_known_tokens(input: &str) -> Cow<'_, str> {
+    let mut result = Cow::Borrowed(input);
     for prefix in TOKEN_PREFIXES {
+        let Some(first_rel) = result.find(prefix) else {
+            continue;
+        };
         let mut out = String::with_capacity(result.len());
         let mut cursor = 0;
+        let mut next_rel = Some(first_rel);
         while cursor < result.len() {
-            let slice = &result[cursor..];
-            let Some(rel) = slice.find(prefix) else {
-                out.push_str(slice);
+            let Some(rel) = next_rel else {
+                out.push_str(&result[cursor..]);
                 break;
             };
             let abs = cursor + rel;
@@ -518,13 +602,14 @@ fn redact_known_tokens(input: &str) -> String {
                 out.push_str(prefix);
                 cursor = abs + prefix.len();
             }
+            next_rel = result[cursor..].find(prefix);
         }
-        result = out;
+        result = Cow::Owned(out);
     }
     result
 }
 
-fn redact_kv_secrets(input: &str) -> String {
+fn redact_kv_secrets(input: &str) -> Cow<'_, str> {
     const KEYS: &[&str] = &[
         "access_token",
         "refresh_token",
@@ -539,14 +624,21 @@ fn redact_kv_secrets(input: &str) -> String {
         "token",
     ];
 
-    let mut result = input.to_string();
+    if !input.contains('=') {
+        return Cow::Borrowed(input);
+    }
+
+    let mut result = Cow::Borrowed(input);
     for key in KEYS {
+        let Some(first_rel) = find_ascii_case_insensitive(&result, key) else {
+            continue;
+        };
         let mut out = String::with_capacity(result.len());
         let mut cursor = 0;
+        let mut next_rel = Some(first_rel);
         while cursor < result.len() {
-            let slice = &result[cursor..];
-            let Some(rel) = find_ascii_case_insensitive(slice, key) else {
-                out.push_str(slice);
+            let Some(rel) = next_rel else {
+                out.push_str(&result[cursor..]);
                 break;
             };
             let abs = cursor + rel;
@@ -554,6 +646,7 @@ fn redact_kv_secrets(input: &str) -> String {
             if !is_word_boundary_before(&result, abs) {
                 out.push_str(&result[cursor..after_key]);
                 cursor = after_key;
+                next_rel = find_ascii_case_insensitive(&result[cursor..], key);
                 continue;
             }
             let ws1 = count_leading_hspaces(&result[after_key..]);
@@ -561,6 +654,7 @@ fn redact_kv_secrets(input: &str) -> String {
             if !result[eq_pos..].starts_with('=') {
                 out.push_str(&result[cursor..after_key]);
                 cursor = after_key;
+                next_rel = find_ascii_case_insensitive(&result[cursor..], key);
                 continue;
             }
             let after_eq = eq_pos + 1;
@@ -569,8 +663,9 @@ fn redact_kv_secrets(input: &str) -> String {
             out.push_str(&result[cursor..val_start]);
             let consumed = redact_value_into(&result[val_start..], &mut out, &['&']);
             cursor = val_start + consumed;
+            next_rel = find_ascii_case_insensitive(&result[cursor..], key);
         }
-        result = out;
+        result = Cow::Owned(out);
     }
     result
 }
@@ -710,5 +805,21 @@ mod tests {
         let twice = redact_sensitive_text(&safe_hdr);
         assert_eq!(twice, safe_hdr);
         assert!(!twice.contains("[REDACTED]]"));
+    }
+
+    #[test]
+    fn redact_sensitive_text_cow_borrows_clean_input_without_allocation() {
+        let clean = "feat(ui): update sidebar branch drawer layout on main";
+        let result = redact_sensitive_text_cow(clean);
+        assert!(
+            matches!(result, Cow::Borrowed(_)),
+            "clean input should borrow without allocating"
+        );
+        assert_eq!(result.as_ref(), clean);
+
+        let dirty = "fatal: Bearer super_secret_token_12345";
+        let redacted = redact_sensitive_text_cow(dirty);
+        assert!(matches!(redacted, Cow::Owned(_)));
+        assert!(!redacted.contains("super_secret_token_12345"));
     }
 }

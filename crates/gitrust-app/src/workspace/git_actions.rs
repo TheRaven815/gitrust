@@ -15,22 +15,24 @@ use std::time::Duration;
 
 #[cfg(feature = "gui")]
 use gpui::{
-    ClipboardItem, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    ClipboardItem, Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
+#[cfg(any(feature = "gui", test))]
+use gitrust_core::{CommitScope, StagingMode, StatusEntry, UnifiedSelection};
 #[cfg(feature = "gui")]
 use gitrust_core::{
     AutoFetchInterval, AutoFetchScope, BlockApplyMode, CancellationToken, CheckoutDirtyStrategy,
-    CloneOptions, CommitDraft, CommitRequest, CommitScope, DEFAULT_HISTORY_PAGE_SIZE,
-    FocusRefreshDecision, GitCommand, GitProgress, HistoryQuery, Locale, PullOutcome, PullStrategy,
-    PushPlan, RepoFileWatcher, StagingMode, SyntaxHighlightConfig, UnifiedSelection, active_locale,
-    add_local_repo, add_to_gitignore, apply_working_tree_block, audit_registered_repos,
-    checkout_branch, clone_repository, configured_remotes, create_branch, create_commit,
-    create_tag, delete_branch, delete_remote_branch, delete_tag, discard_block,
-    discard_hunk_with_snapshot, discard_paths, execute_push, fast_forward_branch_in_place,
-    fetch_remote, highlight_computed_diff, init_repository, list_branches_and_tags,
-    load_commit_detail, load_commit_file_diff, load_commit_history, load_working_diff,
+    CloneOptions, CommitRequest, DEFAULT_HISTORY_PAGE_SIZE, FocusRefreshDecision,
+    GitCommand, GitProgress, HistoryQuery, Locale, PullOutcome, PullStrategy, PushPlan,
+    RepoFileWatcher, SyntaxHighlightConfig, active_locale, add_local_repo, add_to_gitignore,
+    apply_working_tree_block, audit_registered_repos, checkout_branch, clone_repository,
+    configured_remotes, create_branch, create_commit, create_tag, delete_branch,
+    delete_remote_branch, delete_tag, discard_block, discard_hunk_with_snapshot, discard_paths,
+    execute_push, fast_forward_branch_in_place, fetch_remote, highlight_computed_diff,
+    init_repository, list_branches_and_tags, load_commit_detail, load_commit_file_diff,
+    load_commit_history, load_working_diff,
     platform::{open_in_external_editor, open_in_terminal, reveal_in_file_manager},
     prepare_commit_preview, prepare_push_plan, pull_with_strategy, push_branch_in_place, push_tag,
     read_working_tree_status, recent_commit_messages, remove_registered_repo, rename_branch,
@@ -75,13 +77,7 @@ impl CockpitWorkspace {
     /// never loses typed commit messages.
     pub(crate) fn persist_active_commit_draft(&self, cx: &Context<Self>) {
         if let Some(wt_id) = self.active_repo().and_then(|r| r.worktree_id) {
-            let draft = CommitDraft {
-                summary: self.commit_summary_input.read(cx).text().to_string(),
-                description: self.commit_body_input.read(cx).text().to_string(),
-                amend: self.changes.commit_amend,
-                signoff: self.changes.commit_signoff,
-                no_verify: self.changes.commit_no_verify,
-            };
+            let draft = self.commit_composer.read(cx).to_draft(cx);
             self.draft_store.set(wt_id, draft);
         }
     }
@@ -92,13 +88,8 @@ impl CockpitWorkspace {
             .active_repo()
             .and_then(|r| r.worktree_id)
             .map_or_default(|id| self.draft_store.get(id));
-        self.commit_summary_input
-            .update(cx, |f, cx| f.set_text(draft.summary, cx));
-        self.commit_body_input
-            .update(cx, |f, cx| f.set_text(draft.description, cx));
-        self.changes.commit_amend = draft.amend;
-        self.changes.commit_signoff = draft.signoff;
-        self.changes.commit_no_verify = draft.no_verify;
+        self.commit_composer
+            .update(cx, |composer, cx| composer.restore_draft(draft, cx));
     }
 
     /// Reloads the registered repository list from SQLite and audits on-disk path health
@@ -138,29 +129,9 @@ impl CockpitWorkspace {
                     .map(|(rec, _)| RepoSummary::from_worktree_record(&rec))
                     .collect();
                 if ws.repos.is_empty() {
-                    ws.active_repo_idx = 0;
-                    ws.refresh_generation = ws.refresh_generation.wrapping_add(1);
-                    ws.refresh_in_flight = false;
-                    ws.refresh_pending = false;
-                    ws.async_seqs.invalidate_repo_scoped();
-                    ws.branches.clear();
-                    ws.history.commits.clear();
-                    ws.changes.working_files.clear();
-                    ws.changes.status_entries.clear();
-                    ws.worktrees.items.clear();
-                    ws.real_stashes.clear();
-                    ws.active_working_diff = None;
-                    ws.active_commit_diff = None;
-                    ws.active_diff_highlight = None;
-                    ws.active_github_remote = None;
-                    ws.active_github_repo_info = None;
-                    ws.pull_requests.clear();
-                    ws.selected_pr_number = None;
-                    ws.active_pr_detail = None;
-                    ws.ci_by_ref.clear();
-                    ws.history.log_list_state.selected_index = None;
-                    ws.status_bar
-                        .update(cx, |bar, cx| bar.set_worktree_path("", cx));
+                    ws.clear_active_repo_state(cx);
+                    ws.reload_repo_groups(cx);
+                    on_done(ws, cx);
                     cx.notify();
                     return;
                 }
@@ -190,6 +161,87 @@ impl CockpitWorkspace {
             });
         })
         .detach();
+    }
+
+    /// Resets all active-repository UI state and drops the OS file watcher / auto-fetch targets
+    /// when the last registered repository is removed.
+    pub(crate) fn clear_active_repo_state(&mut self, cx: &mut Context<Self>) {
+        self.active_repo_idx = 0;
+        self.file_watcher = None;
+        self.watched_repo_path = None;
+        self.reconfigure_auto_fetch_targets();
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
+        self.worktrees.metrics_cancel.cancel();
+        self.worktrees.metrics_cancel = CancellationToken::new();
+        self.refresh_in_flight = false;
+        self.refresh_pending = false;
+        self.async_seqs.invalidate_repo_scoped();
+        self.branches.clear();
+        self.sidebar.bump_branches_rev();
+        self.remotes.clear();
+        self.commit_composer.update(
+            cx,
+            crate::components::commit_composer::CommitComposerView::clear_repo_context,
+        );
+        self.active_head_oid = None;
+        self.in_progress_op = None;
+        self.active_conflict_path = None;
+        self.active_conflict = None;
+        self.active_conflict_blocks.clear();
+        self.active_conflict_panes = (
+            gpui::SharedString::default(),
+            gpui::SharedString::default(),
+            gpui::SharedString::default(),
+        );
+        self.history.commits.clear();
+        self.history.selected_commit_indices.clear();
+        self.history.multi_commit_summary = None;
+        self.history.search_debounce_task = None;
+        self.history.log_list_state.selected_index = None;
+        self.changes.working_files.clear();
+        self.changes.status_entries.clear();
+        self.changes.bump_status_rev();
+        self.worktrees.items.clear();
+        self.worktrees.active_override = None;
+        self.real_stashes.clear();
+        self.detailed_stashes.clear();
+        self.shelves.clear();
+        self.selected_stash_preview = None;
+        self.selected_stash_file = None;
+        self.selected_shelf_id = None;
+        self.selected_shelf_files.clear();
+        self.active_working_diff = None;
+        self.active_commit_diff = None;
+        self.diff_fullscreen = false;
+        self.active_stash_diff = None;
+        self.active_diff_highlight = None;
+        self.active_github_remote = None;
+        self.active_github_repo_info = None;
+        self.pull_requests.clear();
+        self.selected_pr_number = None;
+        self.active_pr_detail = None;
+        self.ci_by_ref.clear();
+        self.file_history_path = None;
+        self.file_history_commits.clear();
+        self.file_blame_lines.clear();
+        self.compare_summary = None;
+        self.compare_selected_file = None;
+        self.compare_file_diff = None;
+        self.submodules.clear();
+        self.project_tree_generation = self.project_tree_generation.wrapping_add(1);
+        self.project_files.clear();
+        self.project_dirs.clear();
+        self.project_loading.clear();
+        self.project_expanded.clear();
+        self.project_root_failed = None;
+        self.project_search_results.clear();
+        self.project_status.clear();
+        self.editor.tabs.clear();
+        self.editor.tab_buffers.clear();
+        self.editor.file_path = None;
+        self.editor.dirty = false;
+        self.status_bar
+            .update(cx, |bar, cx| bar.set_worktree_path("", cx));
     }
 
     /// Coalesced refresh used by OS file-watcher ticks and focus-return checks so background
@@ -259,44 +311,62 @@ impl CockpitWorkspace {
             let core_snapshot = cx
                 .background_executor()
                 .spawn(async move {
-                    let status = read_working_tree_status(&target_path);
-                    if let (Some(target), Ok(status)) = (registry_target, &status) {
-                        let captured = gitrust_core::current_unix_secs();
-                        let _ = registry.update_target_sync_cache(
-                            &target,
-                            status.branch.clone(),
-                            status.upstream.clone(),
-                            status.counts,
-                            captured,
-                        );
-                        if let Some(branch) = status.branch.as_deref()
-                            && status.upstream.is_some()
-                            && let Ok(Some(comparison)) =
-                                gitrust_core::remote_sync::read_upstream_comparison(
-                                    &target_path,
-                                    branch,
-                                    status.counts,
-                                    captured,
-                                )
-                        {
-                            let _ = registry.update_comparison(&target, comparison);
-                        }
-                    }
-                    let refs = list_branches_and_tags(&target_path);
-                    let recent = recent_commit_messages(&target_path, 15).unwrap_or_default();
-
                     let mut query = HistoryQuery::parse_search_bar(&search_raw);
                     query.scope = history_scope;
                     query.limit = DEFAULT_HISTORY_PAGE_SIZE;
                     query.skip = 0;
-                    let history = load_commit_history(&target_path, &query);
-                    let first_detail = history
-                        .as_ref()
-                        .ok()
-                        .and_then(|p| p.commits.first())
-                        .and_then(|c| load_commit_detail(&target_path, &c.sha).ok());
 
-                    (status, refs, recent, history, first_detail)
+                    std::thread::scope(|scope| {
+                        let status_handle = scope.spawn(|| {
+                            let status = read_working_tree_status(&target_path);
+                            if let (Some(target), Ok(status)) = (registry_target, &status) {
+                                let captured = gitrust_core::current_unix_secs();
+                                let _ = registry.update_target_sync_cache(
+                                    &target,
+                                    status.branch.clone(),
+                                    status.upstream.clone(),
+                                    status.counts,
+                                    captured,
+                                );
+                                if let Some(branch) = status.branch.as_deref()
+                                    && status.upstream.is_some()
+                                    && let Ok(Some(comparison)) =
+                                        gitrust_core::remote_sync::read_upstream_comparison(
+                                            &target_path,
+                                            branch,
+                                            status.counts,
+                                            captured,
+                                        )
+                                {
+                                    let _ = registry.update_comparison(&target, comparison);
+                                }
+                            }
+                            status
+                        });
+                        let refs_handle = scope.spawn(|| list_branches_and_tags(&target_path));
+                        let recent_handle = scope.spawn(|| {
+                            recent_commit_messages(&target_path, 15).unwrap_or_default()
+                        });
+                        let history = load_commit_history(&target_path, &query);
+                        let first_detail = history
+                            .as_ref()
+                            .ok()
+                            .and_then(|p| p.commits.first())
+                            .and_then(|c| load_commit_detail(&target_path, &c.sha).ok());
+
+                        let status = status_handle.join().unwrap_or_else(|_| {
+                            Err(gitrust_core::CoreError::invalid_input(
+                                "status refresh worker panicked",
+                            ))
+                        });
+                        let refs = refs_handle.join().unwrap_or_else(|_| {
+                            Err(gitrust_core::CoreError::invalid_input(
+                                "refs refresh worker panicked",
+                            ))
+                        });
+                        let recent = recent_handle.join().unwrap_or_default();
+                        (status, refs, recent, history, first_detail)
+                    })
                 })
                 .await;
 
@@ -342,6 +412,8 @@ impl CockpitWorkspace {
                                 .map(ChangedFileEntry::from_status_entry)
                                 .collect();
                             ws.changes.status_entries = status.entries;
+                            ws.changes.bump_status_rev();
+                            ws.changes.bump_selection_rev();
                             if !ws.project_dirs.is_empty() {
                                 ws.project_status = ws
                                     .changes
@@ -351,6 +423,10 @@ impl CockpitWorkspace {
                                     .collect();
                             }
                             ws.active_head_oid = status.head_oid;
+                            let head_ref = ws.active_head_oid.clone();
+                            ws.commit_composer.update(cx, |composer, cx| {
+                                composer.set_head_oid(head_ref.as_deref(), cx);
+                            });
 
                             if let Some(repo) = ws.repos.get_mut(ws.active_repo_idx) {
                                 if let Some(b) = status.branch.clone() {
@@ -417,13 +493,16 @@ impl CockpitWorkspace {
                                 });
                             }
                             ws.branches = list;
+                            ws.sidebar.bump_branches_rev();
                         }
                         Err(err) => {
                             first_error.get_or_insert(err);
                         }
                     }
 
-                    ws.recent_commit_messages = recent;
+                    ws.commit_composer.update(cx, |composer, cx| {
+                        composer.set_recent_messages(recent, cx);
+                    });
 
                     match history_res {
                         Ok(page) => {
@@ -458,7 +537,7 @@ impl CockpitWorkspace {
                                     .collect();
                             }
                             ws.history.commits = mapped;
-                            ws.history.commit_records = page.commits;
+                            ws.history.commit_records = Arc::new(page.commits);
                             ws.history.log_list_state.selected_index =
                                 if ws.history.commits.is_empty() {
                                     None
@@ -471,7 +550,7 @@ impl CockpitWorkspace {
                         Err(err) => {
                             first_error.get_or_insert(err);
                             ws.history.commits.clear();
-                            ws.history.commit_records.clear();
+                            ws.history.commit_records = Arc::new(Vec::new());
                             ws.history.log_list_state.selected_index = None;
                             ws.history.has_more = false;
                             ws.history.next_skip = 0;
@@ -491,7 +570,16 @@ impl CockpitWorkspace {
                         }
                     }
 
-                    ws.reload_active_diff(false, cx);
+                    match ws.center_tab {
+                        CenterTab::Changes => ws.reload_active_diff(false, cx),
+                        CenterTab::CommitDiff => {
+                            ws.active_working_diff = None;
+                            ws.reload_active_diff(true, cx);
+                        }
+                        _ => {
+                            ws.active_working_diff = None;
+                        }
+                    }
                     cx.notify();
                     true
                 })
@@ -505,10 +593,16 @@ impl CockpitWorkspace {
             let extra_snapshot = cx
                 .background_executor()
                 .spawn(async move {
-                    let stashes = Self::load_real_stashes(&target_path_extra);
-                    let repo_snap =
-                        Self::collect_repo_snapshot(&target_path_extra, &worktree_metrics_cancel);
-                    (stashes, repo_snap)
+                    std::thread::scope(|scope| {
+                        let stashes_handle =
+                            scope.spawn(|| Self::load_real_stashes(&target_path_extra));
+                        let repo_snap = Self::collect_repo_snapshot(
+                            &target_path_extra,
+                            &worktree_metrics_cancel,
+                        );
+                        let stashes = stashes_handle.join().unwrap_or_default();
+                        (stashes, repo_snap)
+                    })
                 })
                 .await;
 
@@ -672,6 +766,9 @@ impl CockpitWorkspace {
     /// Loads or appends a 200-commit page of history asynchronously on a background thread.
     #[allow(clippy::too_many_lines)]
     pub(crate) fn reload_commit_history(&mut self, append: bool, cx: &mut Context<Self>) {
+        if !append {
+            self.history.search_debounce_task = None;
+        }
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
@@ -684,20 +781,64 @@ impl CockpitWorkspace {
         self.history.load_seq = self.history.load_seq.wrapping_add(1);
         let seq = self.history.load_seq;
         let repo_for_bg = repo_path.clone();
+        let locale = active_locale();
+        let existing_records = if append {
+            Some(Arc::clone(&self.history.commit_records))
+        } else {
+            None
+        };
 
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let page = load_commit_history(&repo_for_bg, &query)?;
+                    let (new_commits, has_more, next_skip) =
+                        gitrust_core::load_commit_history_raw(&repo_for_bg, &query)?;
                     let first_detail = if append {
                         None
                     } else {
-                        page.commits
+                        new_commits
                             .first()
                             .and_then(|c| load_commit_detail(&repo_for_bg, &c.sha).ok())
                     };
-                    Ok::<_, gitrust_core::CoreError>((page, first_detail))
+                    if let Some(existing) = existing_records {
+                        let existing_len = existing.len();
+                        let full_graph = gitrust_core::compute_commit_graph_iter(
+                            existing.iter().chain(&new_commits),
+                        );
+                        let mut full_graph_iter = full_graph.into_iter();
+                        let existing_graphs: Vec<gitrust_core::GraphRowLayout> =
+                            full_graph_iter.by_ref().take(existing_len).collect();
+                        let appended: Vec<CommitEntry> = new_commits
+                            .iter()
+                            .zip(full_graph_iter)
+                            .map(|(rec, graph)| CommitEntry::from_core(rec, graph, locale))
+                            .collect();
+                        drop(existing);
+                        Ok::<_, gitrust_core::CoreError>((
+                            new_commits,
+                            existing_graphs,
+                            appended,
+                            first_detail,
+                            has_more,
+                            next_skip,
+                        ))
+                    } else {
+                        let graph_rows = gitrust_core::compute_commit_graph(&new_commits);
+                        let mapped: Vec<CommitEntry> = new_commits
+                            .iter()
+                            .zip(graph_rows)
+                            .map(|(rec, graph)| CommitEntry::from_core(rec, graph, locale))
+                            .collect();
+                        Ok::<_, gitrust_core::CoreError>((
+                            new_commits,
+                            Vec::new(),
+                            mapped,
+                            first_detail,
+                            has_more,
+                            next_skip,
+                        ))
+                    }
                 })
                 .await;
 
@@ -708,15 +849,14 @@ impl CockpitWorkspace {
                     return;
                 }
                 match res {
-                    Ok((page, first_detail)) => {
-                        let locale = active_locale();
-                        let mut mapped: Vec<CommitEntry> = page
-                            .commits
-                            .iter()
-                            .zip(page.graph_rows)
-                            .map(|(rec, graph)| CommitEntry::from_core(rec, graph, locale))
-                            .collect();
-
+                    Ok((
+                        new_commits,
+                        existing_graphs,
+                        mut mapped,
+                        first_detail,
+                        has_more,
+                        next_skip,
+                    )) => {
                         if let Some(detail) = first_detail
                             && let Some(first) = mapped.first_mut()
                         {
@@ -744,39 +884,27 @@ impl CockpitWorkspace {
                         }
 
                         if append {
-                            let existing_len = ws.history.commits.len();
-                            ws.history.commit_records.extend(page.commits);
-                            let full_graph =
-                                gitrust_core::compute_commit_graph(&ws.history.commit_records);
-                            // Rebind existing commits to their continuous graph rows across the page seam.
-                            for (commit, graph) in ws
-                                .history
-                                .commits
-                                .iter_mut()
-                                .zip(full_graph.iter().take(existing_len))
+                            Arc::make_mut(&mut ws.history.commit_records).extend(new_commits);
+                            // Rebind existing commits to their continuous graph rows computed off-thread.
+                            for (commit, graph) in
+                                ws.history.commits.iter_mut().zip(existing_graphs)
                             {
                                 commit.lane = graph.lane;
-                                commit.graph = Some(graph.clone());
+                                commit.graph = Some(graph);
                             }
-                            let appended: Vec<CommitEntry> = ws.history.commit_records
-                                [existing_len..]
-                                .iter()
-                                .zip(full_graph.into_iter().skip(existing_len))
-                                .map(|(rec, graph)| CommitEntry::from_core(rec, graph, locale))
-                                .collect();
-                            ws.history.commits.extend(appended);
+                            ws.history.commits.extend(mapped);
                         } else {
-                            ws.history.commit_records = page.commits;
+                            ws.history.commit_records = Arc::new(new_commits);
                             ws.history.commits = mapped;
                             ws.history.log_list_state.selected_index =
                                 (!ws.history.commits.is_empty()).then_some(0);
                         }
-                        ws.history.has_more = page.has_more;
-                        ws.history.next_skip = page.next_skip;
+                        ws.history.has_more = has_more;
+                        ws.history.next_skip = next_skip;
                     }
                     Err(_) if !append => {
                         ws.history.commits.clear();
-                        ws.history.commit_records.clear();
+                        ws.history.commit_records = Arc::new(Vec::new());
                         ws.history.log_list_state.selected_index = None;
                         ws.history.has_more = false;
                         ws.history.next_skip = 0;
@@ -1144,6 +1272,7 @@ impl CockpitWorkspace {
         match self.changes.staging_mode {
             StagingMode::Unified => {
                 self.changes.unified_selection.toggle_file(path);
+                self.changes.bump_selection_rev();
                 cx.notify();
             }
             StagingMode::Classic => {
@@ -1184,32 +1313,36 @@ impl CockpitWorkspace {
         }
     }
 
-    pub(crate) fn toggle_directory_check(&mut self, dir_prefix: &str, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_directory_check(
+        &mut self,
+        dir_prefix: &str,
+        classic_section_staged: Option<bool>,
+        cx: &mut Context<Self>,
+    ) {
         match self.changes.staging_mode {
             StagingMode::Unified => {
                 self.changes
                     .unified_selection
                     .toggle_directory(dir_prefix, &self.changes.status_entries);
+                self.changes.bump_selection_rev();
                 cx.notify();
             }
             StagingMode::Classic => {
                 let Some(repo_path) = self.active_real_repo_path() else {
                     return;
                 };
-                let prefix = format!("{dir_prefix}/");
-                let matching: Vec<_> = self
-                    .changes
-                    .status_entries
-                    .iter()
-                    .filter(|e| e.path.starts_with(&prefix))
-                    .collect();
-                let all_staged = !matching.is_empty()
-                    && matching.iter().all(|e| e.has_staged() && !e.has_unstaged());
-                let paths: Vec<String> = matching.into_iter().map(|e| e.path.clone()).collect();
-                if paths.is_empty() {
+                let Some(plan) = plan_classic_directory_toggle(
+                    &self.changes.status_entries,
+                    dir_prefix,
+                    classic_section_staged,
+                ) else {
                     return;
-                }
-                let label = if all_staged {
+                };
+                let (should_unstage, paths) = match plan {
+                    ClassicDirectoryTogglePlan::Unstage(paths) => (true, paths),
+                    ClassicDirectoryTogglePlan::Stage(paths) => (false, paths),
+                };
+                let label = if should_unstage {
                     format!("Unstaging {dir_prefix}/...")
                 } else {
                     format!("Staging {dir_prefix}/...")
@@ -1218,7 +1351,7 @@ impl CockpitWorkspace {
                 self.spawn_repo_write(
                     label,
                     move || {
-                        if all_staged {
+                        if should_unstage {
                             unstage_paths(&repo_path, &paths)
                         } else {
                             stage_paths(&repo_path, &paths)
@@ -1343,9 +1476,10 @@ impl CockpitWorkspace {
         );
     }
 
-    pub(crate) fn apply_hunk_action(
+    fn apply_diff_action(
         &mut self,
         hunk_index: usize,
+        block_index: Option<usize>,
         is_staged_view: bool,
         discard: bool,
         cx: &mut Context<Self>,
@@ -1359,7 +1493,7 @@ impl CockpitWorkspace {
         let Some(diff) = self.active_working_diff.clone() else {
             return;
         };
-        if discard {
+        if discard && block_index.is_none() {
             self.execute_discard_hunk_with_undo(
                 diff.path,
                 hunk_index,
@@ -1373,24 +1507,40 @@ impl CockpitWorkspace {
         let path = diff.path;
         self.spawn_repo_write(
             "",
-            move || {
-                if is_staged_view {
-                    unstage_hunk(
-                        &repo_path,
-                        &path,
-                        hunk_index,
-                        expected_head.as_deref(),
-                        expected_fp,
-                    )
-                } else {
-                    stage_hunk(
-                        &repo_path,
-                        &path,
-                        hunk_index,
-                        expected_head.as_deref(),
-                        expected_fp,
-                    )
+            move || match block_index {
+                Some(block_idx) if discard => {
+                    discard_block(&repo_path, &path, hunk_index, block_idx, expected_fp)
                 }
+                Some(block_idx) if is_staged_view => unstage_block(
+                    &repo_path,
+                    &path,
+                    hunk_index,
+                    block_idx,
+                    expected_head.as_deref(),
+                    expected_fp,
+                ),
+                Some(block_idx) => stage_block(
+                    &repo_path,
+                    &path,
+                    hunk_index,
+                    block_idx,
+                    expected_head.as_deref(),
+                    expected_fp,
+                ),
+                None if is_staged_view => unstage_hunk(
+                    &repo_path,
+                    &path,
+                    hunk_index,
+                    expected_head.as_deref(),
+                    expected_fp,
+                ),
+                None => stage_hunk(
+                    &repo_path,
+                    &path,
+                    hunk_index,
+                    expected_head.as_deref(),
+                    expected_fp,
+                ),
             },
             |ws, res, cx| {
                 ws.report_core_result(res, None, cx);
@@ -1398,6 +1548,16 @@ impl CockpitWorkspace {
             },
             cx,
         );
+    }
+
+    pub(crate) fn apply_hunk_action(
+        &mut self,
+        hunk_index: usize,
+        is_staged_view: bool,
+        discard: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_diff_action(hunk_index, None, is_staged_view, discard, cx);
     }
 
     pub(crate) fn apply_block_action(
@@ -1408,49 +1568,7 @@ impl CockpitWorkspace {
         discard: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.guard_diff_patch_options(cx) {
-            return;
-        }
-        let Some(repo_path) = self.active_real_repo_path() else {
-            return;
-        };
-        let Some(diff) = self.active_working_diff.clone() else {
-            return;
-        };
-        let expected_head = self.active_head_oid.clone();
-        let expected_fp = Some(diff.raw_diff_fingerprint);
-        let path = diff.path;
-        self.spawn_repo_write(
-            "",
-            move || {
-                if discard {
-                    discard_block(&repo_path, &path, hunk_index, block_index, expected_fp)
-                } else if is_staged_view {
-                    unstage_block(
-                        &repo_path,
-                        &path,
-                        hunk_index,
-                        block_index,
-                        expected_head.as_deref(),
-                        expected_fp,
-                    )
-                } else {
-                    stage_block(
-                        &repo_path,
-                        &path,
-                        hunk_index,
-                        block_index,
-                        expected_head.as_deref(),
-                        expected_fp,
-                    )
-                }
-            },
-            |ws, res, cx| {
-                ws.report_core_result(res, None, cx);
-                ws.refresh_active_repo(cx);
-            },
-            cx,
-        );
+        self.apply_diff_action(hunk_index, Some(block_index), is_staged_view, discard, cx);
     }
 
     /// Applies a working-tree change block (`Replace` discard or `Ctrl/Alt` `Append`) with
@@ -1544,45 +1662,24 @@ impl CockpitWorkspace {
         scope_override: Option<CommitScope>,
         cx: &Context<Self>,
     ) -> CommitRequest {
-        let summary = self.commit_summary_input.read(cx).text().trim().to_string();
-        let description = self.commit_body_input.read(cx).text().to_string();
-        let co_author = self.co_author_input.read(cx).text().trim().to_string();
-        let co_authors = if co_author.is_empty() {
+        let snap = self.commit_composer.read(cx).snapshot(cx);
+        let co_authors = if snap.co_author.is_empty() {
             Vec::new()
         } else {
-            vec![co_author]
+            vec![snap.co_author]
         };
-        let scope = scope_override.unwrap_or_else(|| match self.changes.staging_mode {
-            StagingMode::Classic => CommitScope::AllStaged,
-            StagingMode::Unified => {
-                let selected = self.changes.unified_selection.selected_paths();
-                let mut include_full = Vec::new();
-                let mut include_staged_only = Vec::new();
-                for path in selected {
-                    let is_partial = self
-                        .changes
-                        .status_entries
-                        .iter()
-                        .find(|e| e.path == path)
-                        .is_some_and(|e| e.has_staged() && e.has_unstaged());
-                    if is_partial {
-                        include_staged_only.push(path);
-                    } else {
-                        include_full.push(path);
-                    }
-                }
-                CommitScope::Unified {
-                    include_full,
-                    include_staged_only,
-                }
-            }
-        });
+        let scope = build_commit_scope(
+            self.changes.staging_mode,
+            &self.changes.unified_selection,
+            &self.changes.status_entries,
+            scope_override,
+        );
         CommitRequest {
-            summary,
-            description,
-            amend: self.changes.commit_amend,
-            signoff: self.changes.commit_signoff,
-            no_verify: self.changes.commit_no_verify,
+            summary: snap.summary,
+            description: snap.description,
+            amend: snap.amend,
+            signoff: snap.signoff,
+            no_verify: snap.no_verify,
             co_authors,
             unified_selected_paths: None,
             scope: Some(scope),
@@ -1631,7 +1728,7 @@ impl CockpitWorkspace {
             return;
         };
 
-        if self.changes.confirm_before_commit {
+        if self.commit_composer.read(cx).confirm_before_commit() {
             let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.commit_preview);
             let repo_for_check = repo_path.clone();
             let req_for_bg = req.clone();
@@ -1708,11 +1805,10 @@ impl CockpitWorkspace {
                     let same_repo =
                         ws.active_real_repo_path().as_deref() == Some(repo_for_check.as_path());
                     if same_repo {
-                        ws.commit_summary_input
-                            .update(cx, crate::text_field::TextField::clear);
-                        ws.commit_body_input
-                            .update(cx, crate::text_field::TextField::clear);
-                        ws.changes.commit_amend = false;
+                        ws.commit_composer.update(
+                            cx,
+                            crate::components::commit_composer::CommitComposerView::clear_after_commit,
+                        );
                         ws.changes.selected_hunks.clear();
                     }
                     let ok_msg =
@@ -1747,10 +1843,13 @@ impl CockpitWorkspace {
                     let same_repo =
                         ws.active_real_repo_path().as_deref() == Some(repo_for_check.as_path());
                     if same_repo {
-                        ws.commit_summary_input
-                            .update(cx, |f, cx| f.set_text(undone.summary.clone(), cx));
-                        ws.commit_body_input
-                            .update(cx, |f, cx| f.set_text(undone.description.clone(), cx));
+                        ws.commit_composer.update(cx, |composer, cx| {
+                            composer.set_message(
+                                undone.summary.clone(),
+                                undone.description.clone(),
+                                cx,
+                            );
+                        });
                         ws.persist_active_commit_draft(cx);
                     }
                     let msg = if active_locale() == Locale::Tr {
@@ -1865,10 +1964,10 @@ impl CockpitWorkspace {
         if gitrust_core::wsl::is_wsl_repository_path(repo_path) {
             return;
         }
-        let dirty_flag = Arc::clone(&self.watch_dirty);
+        let watch_wake = self.watch_wake.clone();
         if let Ok(watcher) =
             RepoFileWatcher::start(repo_path, Duration::from_millis(180), move |_kind| {
-                dirty_flag.store(true, Ordering::Release);
+                watch_wake.notify();
             })
         {
             self.file_watcher = Some(watcher);
@@ -2462,7 +2561,7 @@ impl CockpitWorkspace {
                             Some(p)
                         }
                     };
-                    if let (Some(base), Some(name)) = (base_dir, inferred) {
+                    if let (Some(base), Some(name)) = (base_dir.clone(), inferred) {
                         let next_path = base.join(&name).to_string_lossy().into_owned();
                         if let Some(ActiveOverlay::RepoDialog {
                             ref mut auto_inferred_dir,
@@ -2471,7 +2570,19 @@ impl CockpitWorkspace {
                         {
                             *auto_inferred_dir = Some(name);
                         }
-                        dest_for_url.update(cx, |f, cx| f.set_text(next_path, cx));
+                        dest_for_url.update(cx, |f, cx| f.set_text_silent(next_path, cx));
+                    } else if prev_inferred.is_some()
+                        && let Some(base) = base_dir
+                    {
+                        if let Some(ActiveOverlay::RepoDialog {
+                            ref mut auto_inferred_dir,
+                            ..
+                        }) = this.overlay
+                        {
+                            *auto_inferred_dir = None;
+                        }
+                        let base_path = base.to_string_lossy().into_owned();
+                        dest_for_url.update(cx, |f, cx| f.set_text_silent(base_path, cx));
                     }
                 }
             });
@@ -2561,8 +2672,7 @@ impl CockpitWorkspace {
         if primary.is_empty() {
             return;
         }
-        self.overlay = None;
-        self.modal_subscriptions.clear();
+        self.clear_overlay();
 
         match mode {
             RepoDialogMode::AddLocal => {
@@ -2795,7 +2905,7 @@ impl CockpitWorkspace {
 
     pub(crate) fn submit_branch_dialog(&mut self, mode: BranchDialogMode, cx: &mut Context<Self>) {
         let Some(repo_path) = self.active_real_repo_path() else {
-            self.overlay = None;
+            self.close_overlay(cx);
             return;
         };
         let (primary, secondary) = match self.overlay.as_ref() {
@@ -2809,7 +2919,7 @@ impl CockpitWorkspace {
             ),
             _ => return,
         };
-        self.overlay = None;
+        self.clear_overlay();
 
         match mode {
             BranchDialogMode::CreateBranch { .. } => {
@@ -2893,11 +3003,33 @@ impl CockpitWorkspace {
                     let _ = remove_registered_repo(&self.registry, wt_id);
                 }
                 if idx < self.repos.len() {
+                    let removed_active = idx == self.active_repo_idx;
                     self.repos.remove(idx);
-                    if self.active_repo_idx >= self.repos.len() {
-                        self.active_repo_idx = 0;
+                    if self.repos.is_empty() {
+                        self.clear_active_repo_state(cx);
+                        self.reload_repo_groups(cx);
+                        cx.notify();
+                    } else {
+                        if self.active_repo_idx >= self.repos.len() {
+                            self.active_repo_idx = 0;
+                        } else if idx < self.active_repo_idx {
+                            self.active_repo_idx -= 1;
+                        }
+                        if removed_active {
+                            let active_path = self
+                                .active_repo()
+                                .map_or_else(String::new, |r| r.path.clone());
+                            self.status_bar
+                                .update(cx, |bar, cx| bar.set_worktree_path(active_path, cx));
+                        }
+                        self.reconfigure_auto_fetch_targets();
+                        self.reload_repo_groups(cx);
+                        if removed_active {
+                            self.reload_project_files(cx);
+                            self.refresh_active_repo(cx);
+                        }
+                        cx.notify();
                     }
-                    self.refresh_active_repo(cx);
                 }
             }
             CommandId::RevealRepoInExplorer => {
@@ -3153,6 +3285,51 @@ impl CockpitWorkspace {
                 });
             }
             CommandId::UndoLastCommit => {
+                let locale = active_locale();
+                let target_summary = self
+                    .history
+                    .commits
+                    .first()
+                    .map(|c| format!("{} — {}", c.short_sha, c.summary))
+                    .or_else(|| {
+                        self.active_head_oid
+                            .as_deref()
+                            .map(|h| h.chars().take(7).collect())
+                    });
+                self.overlay = Some(ActiveOverlay::ConfirmDialog(
+                    crate::components::overlays::ConfirmDialogSpec {
+                        severity: crate::components::overlays::ConfirmSeverity::Warning,
+                        title: if locale == Locale::Tr {
+                            "Son Commit'i Geri Al".to_string()
+                        } else {
+                            "Undo Last Commit".to_string()
+                        },
+                        message: if locale == Locale::Tr {
+                            "HEAD bir önceki commit'e yumuşak (soft) olarak sıfırlanacak (`git reset --soft HEAD^`)."
+                                .to_string()
+                        } else {
+                            "Reset HEAD softly to the previous commit (`git reset --soft HEAD^`)."
+                                .to_string()
+                        },
+                        target_summary,
+                        safety_note: Some(
+                            if locale == Locale::Tr {
+                                "Dosya değişiklikleriniz stage edilmiş olarak korunur ve commit mesajı kutuya geri doldurulur."
+                            } else {
+                                "Your file changes remain staged and the commit message is restored to the commit box."
+                            }
+                            .to_string(),
+                        ),
+                        confirm_label: if locale == Locale::Tr {
+                            "Commit'i Geri Al".to_string()
+                        } else {
+                            "Undo Commit".to_string()
+                        },
+                        on_confirm: CommandId::ExecuteUndoLastCommit,
+                    },
+                ));
+            }
+            CommandId::ExecuteUndoLastCommit => {
                 self.execute_undo_last_commit(cx);
             }
             CommandId::OpenCreateBranchDialog => {
@@ -3442,6 +3619,7 @@ impl CockpitWorkspace {
                                         .unwrap_or_else(|| remote_names[0].clone());
                                     ws.overlay = Some(ActiveOverlay::PushTagDialog {
                                         tag: name,
+                                        remotes: remote_names,
                                         selected_remote: default_remote,
                                     });
                                 }
@@ -3467,6 +3645,7 @@ impl CockpitWorkspace {
                                 .unwrap_or_else(|| remote_names[0].clone());
                             self.overlay = Some(ActiveOverlay::PushTagDialog {
                                 tag: name,
+                                remotes: remote_names,
                                 selected_remote: default_remote,
                             });
                         }
@@ -3562,8 +3741,8 @@ impl CockpitWorkspace {
     /// `SmartPushDialog`, `BranchDialog`).
     #[allow(clippy::too_many_lines)]
     pub(crate) fn render_git_modal(
-        &mut self,
-        overlay: ActiveOverlay,
+        &self,
+        overlay: &ActiveOverlay,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         let palette = active_palette();
@@ -3576,6 +3755,9 @@ impl CockpitWorkspace {
                 secondary_input,
                 ..
             } => {
+                let mode = *mode;
+                let primary_input = primary_input.clone();
+                let secondary_input = secondary_input.clone();
                 let (title, show_second, btn_label) = match mode {
                     RepoDialogMode::AddLocal => (
                         if locale == Locale::Tr {
@@ -3673,9 +3855,7 @@ impl CockpitWorkspace {
                                                     .text_xs()
                                                     .text_color(palette.text.gpui())
                                                     .cursor_pointer()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |_this, _, _, cx| {
+                                                    .on_click(cx.listener(move |_this, _, _, cx| {
                                                             Self::pick_native_directory_into(
                                                                 "Select Repository Folder",
                                                                 primary_for_browse.clone(),
@@ -3712,9 +3892,7 @@ impl CockpitWorkspace {
                                                         .text_xs()
                                                         .text_color(palette.text.gpui())
                                                         .cursor_pointer()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(move |_this, _, _, cx| {
+                                                        .on_click(cx.listener(move |_this, _, _, cx| {
                                                                 Self::pick_native_directory_into(
                                                                     "Select Clone Destination Folder",
                                                                     secondary_for_browse.clone(),
@@ -3747,9 +3925,7 @@ impl CockpitWorkspace {
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(palette.primary_text.gpui())
                                                 .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
+                                                .on_click(cx.listener(move |this, _, _, cx| {
                                                         this.submit_repo_dialog(mode, cx);
                                                     }),
                                                 )
@@ -3765,6 +3941,8 @@ impl CockpitWorkspace {
                 behind,
                 branch,
             } => {
+                let selected = *selected;
+                let behind = *behind;
                 let options = [
                     (
                         PullStrategy::FastForwardOnly,
@@ -3819,9 +3997,7 @@ impl CockpitWorkspace {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                     this.overlay = Some(ActiveOverlay::PullStrategyDialog {
                                         selected: strat,
                                         behind,
@@ -3877,9 +4053,7 @@ impl CockpitWorkspace {
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(palette.primary_text.gpui())
                                                 .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, window, cx| {
+                                                .on_click(cx.listener(move |this, _, window, cx| {
                                                         this.execute_command(
                                                             CommandId::ExecutePull(selected),
                                                             window,
@@ -3895,11 +4069,11 @@ impl CockpitWorkspace {
                 )
             }
             ActiveOverlay::SmartPushDialog {
-                repo_path,
                 plan,
                 force_with_lease,
-                up_to_commit,
+                ..
             } => {
+                let force_with_lease = *force_with_lease;
                 let target_line = format!(
                     "{} → {}/{}",
                     plan.local_branch, plan.push_remote, plan.target_branch
@@ -3945,13 +4119,6 @@ impl CockpitWorkspace {
                         );
                     }
                 }
-
-                let repo_toggle = repo_path.clone();
-                let repo_exec = repo_path;
-                let plan_toggle = plan.clone();
-                let plan_exec = plan.clone();
-                let up_to_toggle = up_to_commit.clone();
-                let up_to_exec = up_to_commit.clone();
 
                 Some(
                     modal_backdrop(cx)
@@ -4021,15 +4188,14 @@ impl CockpitWorkspace {
                                         .text_xs()
                                         .text_color(palette.text.gpui())
                                         .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.overlay = Some(ActiveOverlay::SmartPushDialog {
-                                                    repo_path: repo_toggle.clone(),
-                                                    plan: plan_toggle.clone(),
-                                                    force_with_lease: !force_with_lease,
-                                                    up_to_commit: up_to_toggle.clone(),
-                                                });
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                if let Some(ActiveOverlay::SmartPushDialog {
+                                                    force_with_lease,
+                                                    ..
+                                                }) = &mut this.overlay
+                                                {
+                                                    *force_with_lease = !*force_with_lease;
+                                                }
                                                 cx.notify();
                                             }),
                                         )
@@ -4062,19 +4228,27 @@ impl CockpitWorkspace {
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(palette.primary_text.gpui())
                                                 .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        this.execute_command(
-                                                            CommandId::ExecuteSmartPush {
-                                                                repo_path: repo_exec.clone(),
-                                                                plan: Box::new(plan_exec.clone()),
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                        if let Some(
+                                                            ActiveOverlay::SmartPushDialog {
+                                                                repo_path,
+                                                                plan,
                                                                 force_with_lease,
-                                                                up_to_commit: up_to_exec.clone(),
+                                                                up_to_commit,
                                                             },
-                                                            window,
-                                                            cx,
-                                                        );
+                                                        ) = this.take_overlay()
+                                                        {
+                                                            this.execute_command(
+                                                                CommandId::ExecuteSmartPush {
+                                                                    repo_path,
+                                                                    plan: Box::new(plan),
+                                                                    force_with_lease,
+                                                                    up_to_commit,
+                                                                },
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
                                                     }),
                                                 )
                                                 .child("Push"),
@@ -4089,6 +4263,8 @@ impl CockpitWorkspace {
                 primary_input,
                 secondary_input,
             } => {
+                let primary_input = primary_input.clone();
+                let secondary_input = secondary_input.clone();
                 if let BranchDialogMode::DirtyCheckout {
                     target_branch,
                     dirty_count,
@@ -4137,9 +4313,7 @@ impl CockpitWorkspace {
                                                     .text_xs()
                                                     .text_color(palette.text.gpui())
                                                     .cursor_pointer()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _, window, cx| {
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
                                                             this.execute_command(
                                                                 CommandId::CheckoutDirtyCarry(
                                                                     b_carry.clone(),
@@ -4166,9 +4340,7 @@ impl CockpitWorkspace {
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(palette.primary_text.gpui())
                                                     .cursor_pointer()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _, window, cx| {
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
                                                             this.execute_command(
                                                                 CommandId::CheckoutDirtyStash(
                                                                     b_stash.clone(),
@@ -4247,9 +4419,7 @@ impl CockpitWorkspace {
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(palette.primary_text.gpui())
                                                     .cursor_pointer()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| {
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
                                                             this.submit_branch_dialog(
                                                                 mode_submit.clone(),
                                                                 cx,
@@ -4269,11 +4439,11 @@ impl CockpitWorkspace {
                 }
             }
             ActiveOverlay::CommitReviewDialog {
-                repo_path,
                 preview,
-                request,
                 and_push,
+                ..
             } => {
+                let and_push = *and_push;
                 let is_tr = locale == Locale::Tr;
                 let mut files_col = div()
                     .id("commit-review-files")
@@ -4307,8 +4477,6 @@ impl CockpitWorkspace {
                         );
                     }
                 }
-                let req_submit = (*request).clone();
-                let repo_submit = repo_path;
                 Some(
                     modal_backdrop(cx)
                         .child(
@@ -4347,9 +4515,9 @@ impl CockpitWorkspace {
                                                 .rounded(px(4.0))
                                                 .bg(palette.card.gpui())
                                                 .text_color(palette.muted.gpui())
-                                                .child(preview.scope_label),
+                                                .child(preview.scope_label.clone()),
                                         )
-                                        .when_some(preview.amend_target_short, |el, sha| {
+                                        .when_some(preview.amend_target_short.as_ref(), |el, sha| {
                                             el.child(
                                                 div()
                                                     .px(px(6.0))
@@ -4371,7 +4539,7 @@ impl CockpitWorkspace {
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(palette.text.gpui())
-                                        .child(preview.summary),
+                                        .child(preview.summary.clone()),
                                 )
                                 .child(files_col)
                                 .child(
@@ -4392,16 +4560,23 @@ impl CockpitWorkspace {
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(palette.primary_text.gpui())
                                                 .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.overlay = None;
-                                                        this.execute_commit_request_now(
-                                                            req_submit.clone(),
-                                                            and_push,
-                                                            Some(repo_submit.clone()),
-                                                            cx,
-                                                        );
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if let Some(
+                                                            ActiveOverlay::CommitReviewDialog {
+                                                                repo_path,
+                                                                request,
+                                                                and_push,
+                                                                ..
+                                                            },
+                                                        ) = this.take_overlay()
+                                                        {
+                                                            this.execute_commit_request_now(
+                                                                *request,
+                                                                and_push,
+                                                                Some(repo_path),
+                                                                cx,
+                                                            );
+                                                        }
                                                     }),
                                                 )
                                                 .child(if and_push {
@@ -4422,6 +4597,7 @@ impl CockpitWorkspace {
                 path,
                 message_input,
             } => {
+                let message_input = message_input.clone();
                 let is_tr = locale == Locale::Tr;
                 let short_sha: String = commit_sha.chars().take(7).collect();
                 let sha_submit = commit_sha.clone();
@@ -4468,9 +4644,7 @@ impl CockpitWorkspace {
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(palette.primary_text.gpui())
                                                 .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
+                                                .on_click(cx.listener(move |this, _, _, cx| {
                                                         let msg = msg_input_submit
                                                             .read(cx)
                                                             .text()
@@ -4479,7 +4653,7 @@ impl CockpitWorkspace {
                                                         if msg.is_empty() {
                                                             return;
                                                         }
-                                                        this.overlay = None;
+                                                        this.clear_overlay();
                                                         let Some(repo) =
                                                             this.active_real_repo_path()
                                                         else {
@@ -4517,13 +4691,19 @@ impl CockpitWorkspace {
             }
             ActiveOverlay::PushTagDialog {
                 tag,
+                remotes,
                 selected_remote,
             } => {
-                let remote_names: Vec<String> =
-                    self.remotes.iter().map(|r| r.name.clone()).collect();
+                let fallback_remotes: Vec<String>;
+                let remote_names: &[String] = if remotes.is_empty() {
+                    fallback_remotes = self.remotes.iter().map(|r| r.name.clone()).collect();
+                    &fallback_remotes
+                } else {
+                    remotes
+                };
                 let mut rows = div().flex().flex_col().gap(px(4.0));
                 for (i, rname) in remote_names.iter().enumerate() {
-                    let active = *rname == selected_remote;
+                    let active = rname == selected_remote;
                     let r_click = rname.clone();
                     rows = rows.child(
                         div()
@@ -4546,9 +4726,7 @@ impl CockpitWorkspace {
                             .font_family(crate::theme::active_code_font())
                             .text_color(palette.text.gpui())
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                     if let Some(ActiveOverlay::PushTagDialog {
                                         selected_remote,
                                         ..
@@ -4563,7 +4741,7 @@ impl CockpitWorkspace {
                     );
                 }
                 let tag_submit = tag.clone();
-                let remote_submit = selected_remote;
+                let remote_submit = selected_remote.clone();
                 Some(
                     modal_backdrop(cx)
                         .child(
@@ -4598,9 +4776,7 @@ impl CockpitWorkspace {
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(palette.primary_text.gpui())
                                                 .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, window, cx| {
+                                                .on_click(cx.listener(move |this, _, window, cx| {
                                                         this.execute_command(
                                                             CommandId::ExecutePushTag {
                                                                 tag: tag_submit.clone(),
@@ -4625,66 +4801,215 @@ impl CockpitWorkspace {
 
 #[cfg(feature = "gui")]
 fn modal_backdrop(cx: &mut Context<CockpitWorkspace>) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id("git-modal-backdrop")
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .bg(gpui::rgba(0x00_00_00_78))
-        .flex()
-        .items_center()
-        .justify_center()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.overlay = None;
-                cx.notify();
-            }),
-        )
+    crate::components::modal::modal_backdrop("git-modal-backdrop", cx)
 }
 
 #[cfg(feature = "gui")]
 fn modal_card(width: f32) -> gpui::Stateful<gpui::Div> {
-    let palette = active_palette();
-    div()
-        .id("git-modal-card")
-        .w(px(width))
-        .p(px(12.0))
-        .rounded(px(8.0))
-        .bg(palette.popup.gpui())
-        .border_1()
-        .border_color(palette.border_strong.gpui())
-        .flex()
-        .flex_col()
-        .gap(px(7.0))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    crate::components::modal::modal_card("git-modal-card", width)
 }
 
 #[cfg(feature = "gui")]
 fn modal_cancel_btn(cx: &mut Context<CockpitWorkspace>) -> impl IntoElement + use<> {
-    let palette = active_palette();
-    div()
-        .id("git-modal-cancel")
-        .px(px(10.0))
-        .py(px(4.0))
-        .rounded(px(5.0))
-        .bg(palette.card.gpui())
-        .border_1()
-        .border_color(palette.border.gpui())
-        .text_xs()
-        .text_color(palette.text.gpui())
-        .cursor_pointer()
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.overlay = None;
-                cx.notify();
-            }),
-        )
-        .child(if active_locale() == Locale::Tr {
-            "Vazgeç"
-        } else {
-            "Cancel"
-        })
+    crate::components::modal::modal_cancel_button(
+        "git-modal-cancel",
+        active_locale() == Locale::Tr,
+        cx,
+    )
+}
+
+#[cfg(any(feature = "gui", test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ClassicDirectoryTogglePlan {
+    Stage(Vec<String>),
+    Unstage(Vec<String>),
+}
+
+#[cfg(any(feature = "gui", test))]
+pub(crate) fn plan_classic_directory_toggle(
+    entries: &[gitrust_core::StatusEntry],
+    dir_prefix: &str,
+    classic_section_staged: Option<bool>,
+) -> Option<ClassicDirectoryTogglePlan> {
+    let prefix = format!("{dir_prefix}/");
+    match classic_section_staged {
+        Some(true) => {
+            let paths: Vec<String> = entries
+                .iter()
+                .filter(|e| e.path.starts_with(&prefix) && e.has_staged())
+                .map(|e| e.path.clone())
+                .collect();
+            (!paths.is_empty()).then_some(ClassicDirectoryTogglePlan::Unstage(paths))
+        }
+        Some(false) => {
+            let paths: Vec<String> = entries
+                .iter()
+                .filter(|e| e.path.starts_with(&prefix) && e.has_unstaged())
+                .map(|e| e.path.clone())
+                .collect();
+            (!paths.is_empty()).then_some(ClassicDirectoryTogglePlan::Stage(paths))
+        }
+        None => {
+            let matching: Vec<_> = entries
+                .iter()
+                .filter(|e| e.path.starts_with(&prefix))
+                .collect();
+            if matching.is_empty() {
+                return None;
+            }
+            let all_staged = matching
+                .iter()
+                .all(|e| e.has_staged() && !e.has_unstaged());
+            let paths = matching.into_iter().map(|e| e.path.clone()).collect();
+            Some(if all_staged {
+                ClassicDirectoryTogglePlan::Unstage(paths)
+            } else {
+                ClassicDirectoryTogglePlan::Stage(paths)
+            })
+        }
+    }
+}
+
+/// Pure commit scope builder shared by `CockpitWorkspace::build_commit_request` and unit tests.
+#[cfg(any(feature = "gui", test))]
+pub(crate) fn build_commit_scope(
+    staging_mode: StagingMode,
+    unified_selection: &UnifiedSelection,
+    status_entries: &[StatusEntry],
+    scope_override: Option<CommitScope>,
+) -> CommitScope {
+    scope_override.unwrap_or_else(|| match staging_mode {
+        StagingMode::Classic => CommitScope::AllStaged,
+        StagingMode::Unified => {
+            let selected = unified_selection.selected_paths();
+            let mut include_full = Vec::new();
+            let mut include_staged_only = Vec::new();
+            for path in selected {
+                let is_partial = status_entries
+                    .iter()
+                    .find(|e| e.path == path)
+                    .is_some_and(|e| e.has_staged() && e.has_unstaged());
+                if is_partial {
+                    include_staged_only.push(path);
+                } else {
+                    include_full.push(path);
+                }
+            }
+            CommitScope::Unified {
+                include_full,
+                include_staged_only,
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use gitrust_core::{CommitScope, FileStatusKind, StagingMode, StatusEntry, UnifiedSelection};
+
+    use super::{ClassicDirectoryTogglePlan, build_commit_scope, plan_classic_directory_toggle};
+
+    fn entry(
+        path: &str,
+        index_status: Option<FileStatusKind>,
+        worktree_status: Option<FileStatusKind>,
+        is_untracked: bool,
+    ) -> StatusEntry {
+        StatusEntry {
+            path: path.to_string(),
+            orig_path: None,
+            index_status,
+            worktree_status,
+            is_untracked,
+            is_conflicted: false,
+        }
+    }
+
+    #[test]
+    fn classic_staged_section_unstages_partially_staged_directory() {
+        let entries = vec![
+            entry(
+                "src/lib.rs",
+                Some(FileStatusKind::Modified),
+                Some(FileStatusKind::Modified),
+                false,
+            ),
+            entry("src/new.rs", None, None, true),
+            entry("docs/readme.md", Some(FileStatusKind::Modified), None, false),
+        ];
+
+        assert_eq!(
+            plan_classic_directory_toggle(&entries, "src", Some(true)),
+            Some(ClassicDirectoryTogglePlan::Unstage(vec![
+                "src/lib.rs".to_string()
+            ]))
+        );
+        assert_eq!(
+            plan_classic_directory_toggle(&entries, "src", Some(false)),
+            Some(ClassicDirectoryTogglePlan::Stage(vec![
+                "src/lib.rs".to_string(),
+                "src/new.rs".to_string()
+            ]))
+        );
+    }
+
+    #[test]
+    fn build_commit_scope_respects_override_and_classic_mode() {
+        let entries = vec![entry("src/a.rs", Some(FileStatusKind::Modified), None, false)];
+        let sel = UnifiedSelection::select_all_from(&entries);
+
+        let override_scope = CommitScope::SelectedHunks {
+            path: "src/a.rs".to_string(),
+            hunk_indices: vec![0, 2],
+        };
+        assert_eq!(
+            build_commit_scope(
+                StagingMode::Unified,
+                &sel,
+                &entries,
+                Some(override_scope.clone()),
+            ),
+            override_scope
+        );
+
+        assert_eq!(
+            build_commit_scope(StagingMode::Classic, &sel, &entries, None),
+            CommitScope::AllStaged
+        );
+    }
+
+    #[test]
+    fn build_commit_scope_unified_splits_partially_staged_from_full_paths() {
+        let entries = vec![
+            entry(
+                "src/partial.rs",
+                Some(FileStatusKind::Modified),
+                Some(FileStatusKind::Modified),
+                false,
+            ),
+            entry("src/staged.rs", Some(FileStatusKind::Added), None, false),
+            entry(
+                "src/unstaged.rs",
+                None,
+                Some(FileStatusKind::Modified),
+                false,
+            ),
+            entry("src/untracked.rs", None, None, true),
+            entry("src/ignored_sel.rs", None, Some(FileStatusKind::Modified), false),
+        ];
+        let mut sel = UnifiedSelection::select_all_from(&entries);
+        sel.toggle_file("src/ignored_sel.rs");
+
+        assert_eq!(
+            build_commit_scope(StagingMode::Unified, &sel, &entries, None),
+            CommitScope::Unified {
+                include_full: vec![
+                    "src/staged.rs".to_string(),
+                    "src/unstaged.rs".to_string(),
+                    "src/untracked.rs".to_string(),
+                ],
+                include_staged_only: vec!["src/partial.rs".to_string()],
+            }
+        );
+    }
 }

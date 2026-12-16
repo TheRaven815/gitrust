@@ -1,6 +1,8 @@
 //! Root 3-column desktop cockpit workspace for `GitRust`.
 
 pub mod center;
+#[cfg(feature = "gui")]
+mod code_editor_pane;
 pub mod diff_view;
 pub mod git_actions;
 pub mod github_view;
@@ -8,8 +10,11 @@ pub mod graph_view;
 pub mod inspector;
 pub mod model;
 pub mod operations;
+mod overlays_view;
 mod project_view;
 mod repository_board;
+#[cfg(feature = "gui")]
+mod settings_view;
 pub mod sidebar;
 pub(crate) mod state;
 pub mod tool_views;
@@ -21,19 +26,16 @@ mod worktree_board;
 use std::collections::{BTreeSet, HashMap};
 #[cfg(feature = "gui")]
 use std::path::PathBuf;
-#[cfg(feature = "gui")]
-use std::sync::Arc;
-#[cfg(feature = "gui")]
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(feature = "gui", test))]
+use std::sync::{Arc, Mutex};
 #[cfg(feature = "gui")]
 use std::time::Duration;
 
 #[cfg(feature = "gui")]
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, ExternalPaths, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled,
-    Subscription, Window, div, prelude::FluentBuilder, px,
+    App, AppContext, Context, Entity, ExternalPaths, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
 
 #[cfg(feature = "gui")]
@@ -43,7 +45,7 @@ use gitrust_core::{
     DetailedStashEntry, DetectedEditor, DetectedTerminal, DiffOptions, FileGutterDiff,
     FocusRefreshGuard, GitHubRemoteId, GitHubRepoInfo, HighlightedDiff, HistoryScope,
     InProgressOpState, LfsStatus, Locale, LocalePreference, NestedRepoRecord, PrFilter,
-    PreferencesStore, ProjectFileEntry, PullRequestDetail, PullRequestSummary, RecentCommitMessage,
+    PreferencesStore, ProjectFileEntry, PullRequestDetail, PullRequestSummary,
     RegistryHandle, RemoteInfo, RepoFileWatcher, RepoGroup, ShelfEntry, StagingMode,
     StashLayerKind, StashLayerPreview, SubmoduleInfo, ThemeMode, ThreeWayConflict,
     UnifiedSelection, WorktreeId, active_locale,
@@ -52,17 +54,24 @@ use gitrust_core::{
 #[cfg(feature = "gui")]
 use crate::a11y::{FocusOrderState, FocusZone};
 #[cfg(feature = "gui")]
+use crate::components::commit_composer::{CommitComposerEvent, CommitComposerView};
+#[cfg(feature = "gui")]
+use crate::components::notice_log_dialog::{NoticeLogDialogEvent, NoticeLogDialogView};
+#[cfg(any(feature = "gui", test))]
+use crate::components::overlays::CommandId;
+#[cfg(feature = "gui")]
 use crate::components::overlays::{
-    ActiveOverlay, BranchDialogMode, CommandId, ConfirmSeverity, ContextMenuItem, ContextMenuState,
-    NoticeLogFilter, PendingDirtyAction, PickerRow, QuickPickerKind, build_command_palette_items,
-    compute_context_menu_bounds, filter_picker_rows, select_entries_for_discard,
+    ActiveOverlay, BranchDialogMode, ContextMenuItem, ContextMenuState, NoticeLogFilter,
+    PendingDirtyAction, QuickPickerKind, select_entries_for_discard,
 };
+#[cfg(feature = "gui")]
+use crate::components::quick_picker::{QuickPickerEvent, QuickPickerView};
 #[cfg(feature = "gui")]
 use crate::components::status_bar::{HoveredHintBar, NoticeLevel, StatusBarEvent};
 #[cfg(feature = "gui")]
-use crate::components::ui_icons::{UiIcon, render_ui_icon};
-#[cfg(feature = "gui")]
-use crate::components::virtual_list::VirtualListState;
+use crate::components::virtual_list::{
+    VerticalScrollbarDrag, VirtualListState, with_vertical_scrollbar,
+};
 #[cfg(feature = "gui")]
 use crate::keymap::gpui_actions::{
     ActivateFocusedZone, CheckForUpdates, CommitAndPush, CommitStaged, CycleTheme, DismissOverlay,
@@ -87,7 +96,7 @@ use crate::theme::{
 #[cfg(feature = "gui")]
 use crate::workspace::model::{
     ActivityRailTab, BranchEntry, CenterTab, ChangesListLayout, CommitEntry, InspectorDock,
-    RefKind, RepoSummary, SidebarTab, StashItem, SyncActivity, WorkspaceLayoutState,
+    RepoSummary, SidebarTab, StashItem, SyncActivity, WorkspaceLayoutState,
 };
 #[cfg(feature = "gui")]
 use crate::workspace::state::{
@@ -102,8 +111,10 @@ pub(crate) enum DragTarget {
     BranchesDrawerHeight,
     InspectorSize,
     CommitBoxHeight,
+    ProjectTreeWidth,
     MarkdownSplit,
-    HistoryScrollbar,
+    VirtualScrollbar,
+    DiffOverviewRuler,
 }
 
 /// Root GPUI desktop view for `GitRust`.
@@ -117,7 +128,7 @@ pub struct CockpitWorkspace {
     pub(crate) focus_guard: FocusRefreshGuard,
     pub(crate) file_watcher: Option<RepoFileWatcher>,
     pub(crate) watched_repo_path: Option<PathBuf>,
-    pub(crate) watch_dirty: Arc<AtomicBool>,
+    pub(crate) watch_wake: WatchWakeSender,
     pub(crate) auto_fetch: Option<AutoFetchScheduler>,
     pub(crate) active_cancel: Option<CancellationToken>,
     pub(crate) active_sync_id: Option<u64>,
@@ -130,7 +141,14 @@ pub struct CockpitWorkspace {
     pub(crate) typography: TypographyMetrics,
     pub(crate) available_mono_fonts: Vec<String>,
     pub(crate) focus_handle: FocusHandle,
+    pub(crate) modal_focus_handle: FocusHandle,
+    pub(crate) modal_focus_trapped: bool,
     pub(crate) status_bar: Entity<HoveredHintBar>,
+    pub(crate) commit_composer: Entity<CommitComposerView>,
+    pub(crate) quick_picker: Entity<QuickPickerView>,
+    pub(crate) notice_log_dialog: Entity<NoticeLogDialogView>,
+    pub(crate) settings_view: Entity<settings_view::SettingsView>,
+    pub(crate) code_editor_pane: Entity<code_editor_pane::CodeEditorPane>,
 
     // Cockpit shell & modular domain UI sub-structs (P3.4)
     pub(crate) rail_tab: ActivityRailTab,
@@ -148,7 +166,6 @@ pub struct CockpitWorkspace {
     pub(crate) repos: Vec<RepoSummary>,
     pub(crate) active_repo_idx: usize,
     pub(crate) branches: Vec<BranchEntry>,
-    pub(crate) recent_commit_messages: Vec<RecentCommitMessage>,
     pub(crate) active_head_oid: Option<String>,
     pub(crate) real_stashes: Vec<StashItem>,
 
@@ -157,9 +174,17 @@ pub struct CockpitWorkspace {
     pub(crate) diff_load_seq: u64,
     pub(crate) active_working_diff: Option<ComputedDiff>,
     pub(crate) active_commit_diff: Option<ComputedDiff>,
+    pub(crate) diff_fullscreen: bool,
+    pub(crate) diff_search_open: bool,
+    pub(crate) diff_search_input: Entity<TextField>,
+    pub(crate) diff_search_match_idx: usize,
     pub(crate) active_diff_highlight: Option<HighlightedDiff>,
     pub(crate) viewing_staged_diff: bool,
     pub(crate) image_diff_overlay: bool,
+    pub(crate) image_diff_overlay_opacity: f32,
+    pub(crate) image_diff_cache: Option<diff_view::ImageDiffCache>,
+    pub(crate) diff_ruler_grab_offset: f32,
+    pub(crate) diff_ruler_hovered: bool,
     pub(crate) block_undo_stack: BlockUndoStack,
     pub(crate) diff_selection_anchor: Option<usize>,
     pub(crate) diff_selection_end: Option<usize>,
@@ -173,10 +198,6 @@ pub struct CockpitWorkspace {
     // Persistent workspace inputs & virtualized diff list
     pub(crate) center_tab_scroll: gpui::ScrollHandle,
     pub(crate) diff_list_state: VirtualListState,
-    pub(crate) quick_picker_input: Entity<TextField>,
-    pub(crate) commit_summary_input: Entity<TextField>,
-    pub(crate) commit_body_input: Entity<TextField>,
-    pub(crate) co_author_input: Entity<TextField>,
     pub(crate) github_repo_search_input: Entity<TextField>,
     pub(crate) settings_editor_input: Entity<TextField>,
     pub(crate) settings_terminal_input: Entity<TextField>,
@@ -192,10 +213,13 @@ pub struct CockpitWorkspace {
     pub(crate) pr_filter: PrFilter,
     pub(crate) selected_pr_number: Option<u64>,
     pub(crate) active_pr_detail: Option<PullRequestDetail>,
+    pub(crate) active_pr_markdown: Option<(bool, gitrust_core::markdown::Document)>,
     pub(crate) selected_pr_file_idx: usize,
     pub(crate) ci_by_ref: HashMap<String, CiStatusSummary>,
+    pub(crate) ci_cache: github_view::CiStatusCache,
     pub(crate) github_loading_count: usize,
     pub(crate) github_error: Option<String>,
+    pub(crate) github_device_flow_gen: u64,
 
     // Multi-Repo Groups, Nested Repos, Conflicts, Stash/Shelf, Analysis & Repo Mgmt
     pub(crate) repo_groups: Vec<RepoGroup>,
@@ -204,6 +228,9 @@ pub struct CockpitWorkspace {
     pub(crate) in_progress_op: Option<InProgressOpState>,
     pub(crate) active_conflict_path: Option<String>,
     pub(crate) active_conflict: Option<ThreeWayConflict>,
+    pub(crate) active_conflict_panes: (gpui::SharedString, gpui::SharedString, gpui::SharedString),
+    pub(crate) active_conflict_blocks: Vec<gitrust_core::ConflictBlock>,
+    pub(crate) active_conflict_block_idx: usize,
     pub(crate) conflict_editor_input: Entity<TextField>,
     pub(crate) conflict_files_list_state: VirtualListState,
     pub(crate) detailed_stashes: Vec<DetailedStashEntry>,
@@ -226,9 +253,11 @@ pub struct CockpitWorkspace {
     pub(crate) compare_left_input: Entity<TextField>,
     pub(crate) compare_right_input: Entity<TextField>,
     pub(crate) compare_summary: Option<CompareSummary>,
+    pub(crate) compare_show_commits: bool,
     pub(crate) compare_selected_file: Option<String>,
     pub(crate) compare_files_list_state: VirtualListState,
     pub(crate) compare_file_diff: Option<Arc<ComputedDiff>>,
+    pub(crate) project_tree_width: f32,
     pub(crate) project_files: Vec<ProjectFileEntry>,
     pub(crate) project_dirs: std::collections::HashMap<String, Vec<ProjectFileEntry>>,
     pub(crate) project_expanded: std::collections::HashSet<String>,
@@ -239,6 +268,7 @@ pub struct CockpitWorkspace {
     pub(crate) project_status: std::collections::HashMap<String, gitrust_core::FileStatusKind>,
     pub(crate) project_list_state: VirtualListState,
     pub(crate) project_tree_generation: u64,
+    pub(crate) project_root_failed: Option<String>,
     pub(crate) remotes: Vec<RemoteInfo>,
     pub(crate) lfs_status: LfsStatus,
     pub(crate) submodules: Vec<SubmoduleInfo>,
@@ -249,6 +279,8 @@ pub struct CockpitWorkspace {
     // Active floating overlay & drag resize state
     pub(crate) overlay: Option<ActiveOverlay>,
     pub(crate) active_drag: Option<(DragTarget, Point<Pixels>)>,
+    pub(crate) active_scrollbar_drag: Option<VerticalScrollbarDrag>,
+    pub(crate) hovered_scrollbar_id: Option<&'static str>,
 
     // Live subscriptions (appearance listener + window focus + TextField listeners)
     _subscriptions: Vec<Subscription>,
@@ -290,14 +322,45 @@ impl CockpitWorkspace {
         apply_native_window_appearance(prefs.theme, cx);
         let _ = sync_gpui_appearance(window.appearance());
 
-        let mut typography = TypographyMetrics::from_preferences(&prefs);
-        let available_fonts = cx.text_system().all_font_names();
-        let available_mono_fonts = filter_monospace_fonts(&available_fonts);
-        let resolved_code_font =
-            resolve_available_code_font(&typography.code_font_family, &available_fonts);
-        typography.code_font_family.clone_from(&resolved_code_font);
-        set_active_code_font(resolved_code_font);
+        let typography = TypographyMetrics::from_preferences(&prefs);
+        let preferred_code_font = typography.code_font_family.clone();
+        set_active_code_font(preferred_code_font.clone());
         window.set_rem_size(px(typography.rem_size_px));
+
+        // Enumerate system monospace fonts asynchronously off the startup path so window creation
+        // never blocks on DirectWrite/CoreText/Fontconfig scanning.
+        let text_system_for_scan = cx.text_system().clone();
+        let preferred_for_scan = preferred_code_font.clone();
+        cx.spawn(async move |this, cx| {
+            let (mono_fonts, resolved_font) = cx
+                .background_executor()
+                .spawn(async move {
+                    let available_fonts = text_system_for_scan.all_font_names();
+                    let mono_fonts = filter_monospace_fonts(&available_fonts);
+                    let resolved_font =
+                        resolve_available_code_font(&preferred_for_scan, &available_fonts);
+                    (mono_fonts, resolved_font)
+                })
+                .await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.available_mono_fonts = mono_fonts;
+                let current_pref =
+                    TypographyMetrics::from_preferences(&ws.prefs_store.snapshot())
+                        .code_font_family;
+                let final_font = if current_pref.eq_ignore_ascii_case(&preferred_code_font) {
+                    resolved_font
+                } else {
+                    resolve_available_code_font(&current_pref, &ws.available_mono_fonts)
+                };
+                if ws.typography.code_font_family != final_font {
+                    ws.typography.code_font_family.clone_from(&final_font);
+                    set_active_code_font(final_font);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        let available_mono_fonts = Vec::new();
 
         let has_real_repos = !initial_repos.is_empty();
         let repos = initial_repos;
@@ -306,124 +369,95 @@ impl CockpitWorkspace {
         let locale = active_locale();
         let strings = UiStrings::for_locale(locale);
         let status_bar = cx.new(|_| HoveredHintBar::new(active_path, typography.zoom_percent()));
+        let ws_entity = cx.entity();
+        let settings_view = cx.new(|cx| settings_view::SettingsView::new(&ws_entity, cx));
+        let code_editor_pane = cx.new(|cx| code_editor_pane::CodeEditorPane::new(&ws_entity, cx));
+        let commit_composer = cx.new(|cx| {
+            CommitComposerView::new(status_bar.clone(), prefs.confirm_before_commit, cx)
+        });
+        let quick_picker =
+            cx.new(|cx| QuickPickerView::new(strings.command_palette_placeholder, cx));
+        let notice_log_dialog =
+            cx.new(|cx| NoticeLogDialogView::new(status_bar.clone(), cx));
         let branch_filter_input =
             cx.new(|cx| TextField::new(strings.branch_filter_placeholder, false, cx));
-        let quick_picker_input =
-            cx.new(|cx| TextField::new(strings.command_palette_placeholder, false, cx));
-        let history_search_input = cx.new(|cx| {
-            TextField::new(
-                if locale == Locale::Tr {
-                    "Ara: anahtar kelime, SHA, author:, branch:, after:, path:..."
-                } else {
-                    "Search: keyword, SHA, author:, branch:, after:, path:..."
-                },
-                false,
-                cx,
-            )
-        });
-        let commit_summary_input =
-            cx.new(|cx| TextField::new(strings.commit_summary_placeholder, false, cx));
-        let commit_body_input =
-            cx.new(|cx| TextField::new(strings.commit_body_placeholder, true, cx));
-        let co_author_input =
-            cx.new(|cx| TextField::new("Co-authored-by: Name <email@example.com>", false, cx));
+        let history_search_input =
+            cx.new(|cx| TextField::new(strings.history_search_placeholder, false, cx));
         let github_repo_search_input =
-            cx.new(|cx| TextField::new("Search GitHub repos...", false, cx));
+            cx.new(|cx| TextField::new(strings.github_repo_search_placeholder, false, cx));
         let settings_editor_input = cx.new(|cx| {
-            let mut tf =
-                TextField::new("e.g. code --reuse-window, cursor, zed, nvim...", false, cx);
+            let mut tf = TextField::new(strings.settings_editor_placeholder, false, cx);
             if let Some(ref ed) = prefs.external_editor {
                 tf.set_text(ed.clone(), cx);
             }
             tf
         });
         let settings_terminal_input = cx.new(|cx| {
-            let mut tf = TextField::new("Custom terminal command (optional)...", false, cx);
+            let mut tf = TextField::new(strings.settings_terminal_placeholder, false, cx);
             if let gitrust_core::TerminalKind::Custom(ref cmd) = prefs.external_terminal {
                 tf.set_text(cmd.clone(), cx);
             }
             tf
         });
         let conflict_editor_input =
-            cx.new(|cx| TextField::new("Resolved file content...", true, cx));
+            cx.new(|cx| TextField::new(strings.conflict_editor_placeholder, true, cx));
         let compare_left_input = cx.new(|cx| {
-            let mut tf = TextField::new("Left ref (branch/tag/SHA)...", false, cx);
+            let mut tf = TextField::new(strings.compare_left_placeholder, false, cx);
             tf.set_text("HEAD~1".to_string(), cx);
             tf
         });
         let compare_right_input = cx.new(|cx| {
-            let mut tf = TextField::new("Right ref or Working Tree...", false, cx);
+            let mut tf = TextField::new(strings.compare_right_placeholder, false, cx);
             tf.set_text("HEAD".to_string(), cx);
             tf
         });
-        let editor_buffer_input = cx.new(|cx| TextField::new("", true, cx).with_code_editor());
-        let project_search_input = cx.new(|cx| {
-            TextField::new(
-                if active_locale() == Locale::Tr {
-                    "Dosya bul…"
-                } else {
-                    "Find a file…"
-                },
-                false,
-                cx,
-            )
+        let initial_code_config = crate::text_field::CodeEditorConfig {
+            font_size: px(typography.code_font_size_px),
+            line_height: px(typography.code_line_height_px),
+            tab_width: typography.tab_width,
+            show_whitespace: prefs.show_whitespace,
+            soft_wrap: prefs.editor_soft_wrap,
+            show_line_numbers: prefs.editor_line_numbers,
+            show_git_markers: prefs.editor_git_markers,
+        };
+        let editor_buffer_input = cx.new(|cx| {
+            let mut tf = TextField::new("", true, cx).with_code_editor();
+            tf.apply_code_editor_config(initial_code_config, false, cx);
+            tf
         });
-        let repo_filter_input = cx.new(|cx| {
-            TextField::new(
-                if active_locale() == Locale::Tr {
-                    "Depo ara…"
-                } else {
-                    "Find a repository…"
-                },
-                false,
-                cx,
-            )
-        });
-        let worktree_filter_input = cx.new(|cx| {
-            TextField::new(
-                if active_locale() == Locale::Tr {
-                    "Worktree ara…"
-                } else {
-                    "Find a worktree…"
-                },
-                false,
-                cx,
-            )
-        });
-        let editor_find_input = cx.new(|cx| TextField::new("Find (Ctrl+F)...", false, cx));
-        let editor_replace_input = cx.new(|cx| {
-            TextField::new(
-                if active_locale() == Locale::Tr {
-                    "Yeni metin"
-                } else {
-                    "Replace with"
-                },
-                false,
-                cx,
-            )
-        });
-        let editor_goto_input = cx.new(|cx| {
-            TextField::new(
-                if active_locale() == Locale::Tr {
-                    "Satır #"
-                } else {
-                    "Line #"
-                },
-                false,
-                cx,
-            )
-        });
+        let project_search_input =
+            cx.new(|cx| TextField::new(strings.project_search_placeholder, false, cx));
+        let repo_filter_input =
+            cx.new(|cx| TextField::new(strings.repo_filter_placeholder, false, cx));
+        let worktree_filter_input =
+            cx.new(|cx| TextField::new(strings.worktree_filter_placeholder, false, cx));
+        let find_shortcut = crate::keymap::format_keystroke_for_platform("secondary-f");
+        let editor_find_placeholder = if locale == Locale::Tr {
+            format!("Bul ({find_shortcut})...")
+        } else {
+            format!("Find ({find_shortcut})...")
+        };
+        let editor_find_input =
+            cx.new(|cx| TextField::new(editor_find_placeholder, false, cx));
+        let editor_replace_input =
+            cx.new(|cx| TextField::new(strings.editor_replace_placeholder, false, cx));
+        let editor_goto_input =
+            cx.new(|cx| TextField::new(strings.editor_goto_placeholder, false, cx));
+        let diff_search_input =
+            cx.new(|cx| TextField::new(strings.diff_search_placeholder, false, cx));
+        let changes_filter_input =
+            cx.new(|cx| TextField::new(strings.changes_filter_placeholder, false, cx));
 
         let runtime = Arc::new(CoreRuntime::with_defaults());
-        let watch_dirty = Arc::new(AtomicBool::new(false));
-        let dirty_for_autofetch = Arc::clone(&watch_dirty);
+        let (watch_wake, mut watch_wake_rx) = watch_wake_channel();
+        let wake_for_autofetch = watch_wake.clone();
         let auto_fetch = AutoFetchScheduler::start(
             Arc::clone(&runtime),
             prefs.auto_fetch,
             prefs.auto_fetch_scope,
             move |_repo, ok| {
                 if ok {
-                    dirty_for_autofetch.store(true, Ordering::Release);
+                    wake_for_autofetch.notify();
                 }
             },
         )
@@ -446,34 +480,92 @@ impl CockpitWorkspace {
                 this.on_window_focus_return(cx);
             }
         }));
-        subscriptions.push(cx.subscribe(&status_bar, |this, _, event, cx| match event {
-            StatusBarEvent::OpenNoticeLog { errors_only } => {
-                let target = if *errors_only {
-                    NoticeLogFilter::Errors
-                } else {
-                    NoticeLogFilter::All
-                };
-                if matches!(
-                    this.overlay,
-                    Some(ActiveOverlay::NoticeLogDialog { filter }) if filter == target
-                ) {
-                    this.overlay = None;
-                } else {
-                    this.overlay = Some(ActiveOverlay::NoticeLogDialog { filter: target });
+        subscriptions.push(cx.subscribe_in(
+            &status_bar,
+            window,
+            |this, _, event, window, cx| match event {
+                StatusBarEvent::OpenNoticeLog { errors_only } => {
+                    let target = if *errors_only {
+                        NoticeLogFilter::Errors
+                    } else {
+                        NoticeLogFilter::All
+                    };
+                    let current_filter = this.notice_log_dialog.read(cx).filter();
+                    if matches!(this.overlay, Some(ActiveOverlay::NoticeLogDialog { .. }))
+                        && current_filter == target
+                    {
+                        this.clear_overlay();
+                    } else {
+                        this.notice_log_dialog.update(cx, |dlg, cx| {
+                            dlg.set_filter(target, cx);
+                        });
+                        this.overlay = Some(ActiveOverlay::NoticeLogDialog { filter: target });
+                    }
+                    cx.notify();
                 }
-                cx.notify();
-            }
-        }));
-        subscriptions.push(cx.observe(&status_bar, |this, _, cx| {
-            if matches!(this.overlay, Some(ActiveOverlay::NoticeLogDialog { .. })) {
-                cx.notify();
-            }
-        }));
+                StatusBarEvent::ResetZoom => {
+                    this.adjust_zoom(None, window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &quick_picker,
+            window,
+            |this, _, event, window, cx| match event {
+                QuickPickerEvent::Select(cmd) => {
+                    this.execute_command(cmd.clone(), window, cx);
+                    this.focus_handle.focus(window, cx);
+                }
+                QuickPickerEvent::Dismiss => {
+                    this.clear_overlay();
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &notice_log_dialog,
+            window,
+            |this, _, event, window, cx| match event {
+                NoticeLogDialogEvent::Dismiss => {
+                    this.clear_overlay();
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
+            },
+        ));
 
         // Re-render branch drawer live when filter query changes.
         subscriptions.push(cx.subscribe(&branch_filter_input, |_, _, event, cx| {
             if matches!(event, TextFieldEvent::Changed(_)) {
                 cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe(&changes_filter_input, |_, _, event, cx| {
+            if matches!(event, TextFieldEvent::Changed(_)) {
+                cx.notify();
+            }
+        }));
+        subscriptions.push(cx.subscribe(&diff_search_input, |this, _, event, cx| {
+            match event {
+                TextFieldEvent::Changed(_) => {
+                    this.diff_search_match_idx = 0;
+                    this.jump_to_current_diff_search_match(cx);
+                }
+                TextFieldEvent::Submitted(_) => {
+                    this.step_diff_search_match(true, cx);
+                }
+                TextFieldEvent::GutterMarkerClicked(_) => {}
+            }
+        }));
+        subscriptions.push(cx.subscribe(&settings_editor_input, |this, _, event, cx| {
+            if matches!(event, TextFieldEvent::Submitted(_)) {
+                this.save_custom_editor_pref(cx);
+            }
+        }));
+        subscriptions.push(cx.subscribe(&settings_terminal_input, |this, _, event, cx| {
+            if matches!(event, TextFieldEvent::Submitted(_)) {
+                this.save_custom_terminal_pref(cx);
             }
         }));
         subscriptions.push(cx.subscribe(&github_repo_search_input, |_, _, event, cx| {
@@ -491,7 +583,7 @@ impl CockpitWorkspace {
                     this.editor.dirty = dirty;
                     this.schedule_editor_preview(cx);
                     this.refresh_editor_matches(cx);
-                    cx.notify();
+                    this.code_editor_pane.update(cx, |_, cx| cx.notify());
                 }
                 TextFieldEvent::GutterMarkerClicked(line) => {
                     this.preview_editor_hunk_for_line(*line, cx);
@@ -509,17 +601,16 @@ impl CockpitWorkspace {
         );
         subscriptions.push(cx.subscribe(&repo_filter_input, |_, _, _, cx| cx.notify()));
         subscriptions.push(cx.subscribe(&worktree_filter_input, |_, _, _, cx| cx.notify()));
-        subscriptions.push(cx.subscribe_in(
+        subscriptions.push(cx.subscribe(
             &editor_find_input,
-            window,
-            |this, _, event, window, cx| match event {
+            |this, _, event, cx| match event {
                 TextFieldEvent::Changed(_) => {
                     this.refresh_editor_matches(cx);
-                    cx.notify();
+                    this.code_editor_pane.update(cx, |_, cx| cx.notify());
                 }
                 TextFieldEvent::Submitted(_) => {
                     this.refresh_editor_matches(cx);
-                    this.find_editor_match(false, window, cx);
+                    this.find_editor_match(false, cx);
                 }
                 TextFieldEvent::GutterMarkerClicked(_) => {}
             },
@@ -529,7 +620,7 @@ impl CockpitWorkspace {
             window,
             |this, _, event, window, cx| match event {
                 TextFieldEvent::Changed(_) => {
-                    cx.notify();
+                    this.code_editor_pane.update(cx, |_, cx| cx.notify());
                 }
                 TextFieldEvent::Submitted(_) => {
                     this.go_editor_line(window, cx);
@@ -538,68 +629,69 @@ impl CockpitWorkspace {
             },
         ));
 
-        // Live structured history search listener.
-        subscriptions.push(cx.subscribe(&history_search_input, |this, _, event, cx| {
-            if matches!(
-                event,
-                TextFieldEvent::Changed(_) | TextFieldEvent::Submitted(_)
-            ) {
-                this.reload_commit_history(false, cx);
-            }
-        }));
-
-        // Persist per-worktree commit drafts automatically on edit.
-        subscriptions.push(cx.subscribe(&commit_summary_input, |this, _, event, cx| {
-            if matches!(event, TextFieldEvent::Changed(_)) {
-                this.persist_active_commit_draft(cx);
-                cx.notify();
-            }
-        }));
-        subscriptions.push(cx.subscribe(&commit_body_input, |this, _, event, cx| {
-            if matches!(event, TextFieldEvent::Changed(_)) {
-                this.persist_active_commit_draft(cx);
-            }
-        }));
-
-        // Update quick picker fuzzy results live & execute on Enter.
-        subscriptions.push(cx.subscribe_in(
-            &quick_picker_input,
-            window,
-            |this, field, event, window, cx| match event {
+        // Live structured history search listener: debounce live typing (200ms) to avoid spawning
+        // a `git log` process on every keystroke, while keeping Enter (`Submitted`) immediate.
+        subscriptions.push(cx.subscribe(
+            &history_search_input,
+            |this, _, event, cx| match event {
                 TextFieldEvent::Changed(_) => {
-                    let next_q = field.read(cx).text().to_string();
-                    if let Some(ActiveOverlay::QuickPicker {
-                        query,
-                        selected_row,
-                        ..
-                    }) = &mut this.overlay
-                    {
-                        *query = next_q;
-                        *selected_row = 0;
-                        cx.notify();
-                    }
+                    this.history.search_debounce_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(200))
+                            .await;
+                        let _ = this.update(cx, |ws, cx| {
+                            ws.history.search_debounce_task = None;
+                            ws.reload_commit_history(false, cx);
+                        });
+                    }));
                 }
                 TextFieldEvent::Submitted(_) => {
-                    this.confirm_active_quick_picker(window, cx);
+                    this.history.search_debounce_task = None;
+                    this.reload_commit_history(false, cx);
                 }
                 TextFieldEvent::GutterMarkerClicked(_) => {}
             },
         ));
 
-        // Lightweight file-watcher / auto-fetch wakeup loop (zero work when idle).
-        let dirty_for_loop = Arc::clone(&watch_dirty);
+        // Handle isolated CommitComposerView events without repainting the cockpit on edits.
+        subscriptions.push(cx.subscribe_in(
+            &commit_composer,
+            window,
+            |this, _, event, window, cx| match event {
+                CommitComposerEvent::DraftChanged => {
+                    this.persist_active_commit_draft(cx);
+                }
+                CommitComposerEvent::Commit { and_push } => {
+                    this.trigger_commit_preview(*and_push, cx);
+                }
+                CommitComposerEvent::UndoLastCommit => {
+                    this.execute_command(CommandId::UndoLastCommit, window, cx);
+                }
+                CommitComposerEvent::ConfirmBeforeCommitChanged(val) => {
+                    let val = *val;
+                    let _ = this.prefs_store.update(|p| p.confirm_before_commit = val);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe(
+            &conflict_editor_input,
+            |this, field, event, cx| {
+                if matches!(event, TextFieldEvent::Changed(_)) {
+                    let text = field.read(cx).text();
+                    this.active_conflict_blocks = gitrust_core::unresolved_conflict_blocks(text);
+                    cx.notify();
+                }
+            },
+        ));
+
+        // Event-driven bounded(1) file-watcher / auto-fetch wakeup task (zero polling when idle).
         cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(250))
-                    .await;
-                if dirty_for_loop.swap(false, Ordering::AcqRel) {
-                    let updated = this.update(cx, |ws, cx| {
-                        ws.refresh_active_repo_coalesced(cx);
-                    });
-                    if updated.is_err() {
-                        break;
-                    }
+            while watch_wake_rx.recv().await {
+                let updated = this.update(cx, |ws, cx| {
+                    ws.refresh_active_repo_coalesced(cx);
+                });
+                if updated.is_err() {
+                    break;
                 }
             }
         })
@@ -628,6 +720,7 @@ impl CockpitWorkspace {
         });
 
         let focus_handle = cx.focus_handle();
+        let modal_focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
         let initial_layout = WorkspaceLayoutState::from_preferences(&prefs);
@@ -644,7 +737,7 @@ impl CockpitWorkspace {
             focus_guard: FocusRefreshGuard::new(),
             file_watcher: None,
             watched_repo_path: None,
-            watch_dirty,
+            watch_wake,
             auto_fetch,
             active_cancel: None,
             active_sync_id: None,
@@ -657,7 +750,14 @@ impl CockpitWorkspace {
             typography,
             available_mono_fonts,
             focus_handle,
+            modal_focus_handle,
+            modal_focus_trapped: false,
             status_bar,
+            commit_composer,
+            quick_picker,
+            notice_log_dialog,
+            settings_view,
+            code_editor_pane,
             rail_tab: ActivityRailTab::Git,
             center_tab: CenterTab::Log,
             layout: initial_layout,
@@ -665,6 +765,9 @@ impl CockpitWorkspace {
             sidebar: SidebarUi {
                 tab: SidebarTab::Repos,
                 collapsed_branch_folders: BTreeSet::new(),
+                branches_rev: 0,
+                collapsed_branch_folders_rev: 0,
+                branch_cache: sidebar::BranchDrawerCache::default(),
                 branches_favorites_only: prefs.branches_favorites_only,
                 branches_show_tags: prefs.branches_show_tags,
                 branches_group_by_slash: prefs.branches_group_by_slash,
@@ -681,6 +784,10 @@ impl CockpitWorkspace {
                 working_files: Vec::new(),
                 status_entries: Vec::new(),
                 unified_selection: UnifiedSelection::default(),
+                status_rev: 0,
+                selection_rev: 0,
+                collapsed_dirs_rev: 0,
+                rows_cache: sidebar::ChangesRowsCache::default(),
                 staging_mode: StagingMode::Unified,
                 changes_layout: ChangesListLayout::Tree,
                 classic_staged_open: true,
@@ -688,18 +795,13 @@ impl CockpitWorkspace {
                 collapsed_change_dirs: BTreeSet::new(),
                 selected_hunks: BTreeSet::new(),
                 selected_change_idx: 0,
-                commit_amend: false,
-                commit_signoff: false,
-                commit_no_verify: false,
-                show_co_author_input: false,
-                show_recent_messages_menu: false,
-                confirm_before_commit: prefs.confirm_before_commit,
+                filter_input: changes_filter_input,
                 files_list_state: VirtualListState::default(),
             },
             history: HistoryUi {
                 scope: HistoryScope::Head,
                 commits: Vec::new(),
-                commit_records: Vec::new(),
+                commit_records: Arc::new(Vec::new()),
                 has_more: false,
                 next_skip: 0,
                 load_seq: 0,
@@ -711,11 +813,10 @@ impl CockpitWorkspace {
                 expanded_commit_body_sha: None,
                 inspector_details_expanded: false,
                 log_list_state: VirtualListState::new(None),
-                log_scrollbar_hovered: false,
-                log_scrollbar_grab_offset: 0.0,
                 inspector_files_list_state: VirtualListState::default(),
                 inspector_multi_files_list_state: VirtualListState::default(),
                 search_input: history_search_input,
+                search_debounce_task: None,
             },
             editor: EditorUi {
                 tabs: Vec::new(),
@@ -737,7 +838,20 @@ impl CockpitWorkspace {
                 edit_mode: false,
                 markdown_mode: operations::MarkdownMode::Source,
                 markdown: Arc::default(),
-                markdown_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(450.0)),
+                markdown_list: {
+                    let list = gpui::ListState::new(0, gpui::ListAlignment::Top, px(450.0));
+                    let scroll_view = cx.entity().downgrade();
+                    list.set_scroll_handler(move |event, _, cx| {
+                        let index = event.visible_range.start;
+                        let _ = scroll_view.update(cx, |ws, cx| {
+                            if ws.editor.markdown_scroll_index != index {
+                                ws.editor.markdown_scroll_index = index;
+                                cx.notify();
+                            }
+                        });
+                    });
+                    list
+                },
                 split_ratio: 0.5,
                 markdown_scroll_index: 0,
                 preview_task: None,
@@ -757,20 +871,28 @@ impl CockpitWorkspace {
             updater: UpdaterUi {
                 state: updater_ui::AppUpdateState::Idle,
                 auto_check_generation: 0,
+                download_generation: 0,
             },
             repos,
             active_repo_idx: 0,
             branches: Vec::new(),
-            recent_commit_messages: Vec::new(),
             active_head_oid: None,
             real_stashes: Vec::new(),
             diff_options: DiffOptions::default(),
             diff_load_seq: 0,
             active_working_diff: None,
             active_commit_diff: None,
+            diff_fullscreen: false,
+            diff_search_open: false,
+            diff_search_input,
+            diff_search_match_idx: 0,
             active_diff_highlight: None,
             viewing_staged_diff: false,
             image_diff_overlay: false,
+            image_diff_overlay_opacity: 0.5,
+            image_diff_cache: None,
+            diff_ruler_grab_offset: 0.0,
+            diff_ruler_hovered: false,
             block_undo_stack: BlockUndoStack::new(),
             diff_selection_anchor: None,
             diff_selection_end: None,
@@ -782,10 +904,6 @@ impl CockpitWorkspace {
             readonly_diff_highlight_in_flight: None,
             center_tab_scroll: gpui::ScrollHandle::new(),
             diff_list_state: VirtualListState::new(Some(0)),
-            quick_picker_input,
-            commit_summary_input,
-            commit_body_input,
-            co_author_input,
             github_repo_search_input,
             settings_editor_input,
             settings_terminal_input,
@@ -799,16 +917,26 @@ impl CockpitWorkspace {
             pr_filter: PrFilter::AllOpen,
             selected_pr_number: None,
             active_pr_detail: None,
+            active_pr_markdown: None,
             selected_pr_file_idx: 0,
             ci_by_ref: HashMap::new(),
+            ci_cache: github_view::CiStatusCache::default(),
             github_loading_count: 0,
             github_error: None,
+            github_device_flow_gen: 0,
             repo_groups: Vec::new(),
             group_memberships: HashMap::new(),
             nested_repos: HashMap::new(),
             in_progress_op: None,
             active_conflict_path: None,
             active_conflict: None,
+            active_conflict_panes: (
+                gpui::SharedString::default(),
+                gpui::SharedString::default(),
+                gpui::SharedString::default(),
+            ),
+            active_conflict_blocks: Vec::new(),
+            active_conflict_block_idx: 0,
             conflict_editor_input,
             conflict_files_list_state: VirtualListState::default(),
             detailed_stashes: Vec::new(),
@@ -831,9 +959,11 @@ impl CockpitWorkspace {
             compare_left_input,
             compare_right_input,
             compare_summary: None,
+            compare_show_commits: false,
             compare_selected_file: None,
             compare_files_list_state: VirtualListState::default(),
             compare_file_diff: None,
+            project_tree_width: 235.0,
             project_files: Vec::new(),
             project_dirs: std::collections::HashMap::new(),
             project_expanded: std::collections::HashSet::new(),
@@ -844,12 +974,15 @@ impl CockpitWorkspace {
             project_status: std::collections::HashMap::new(),
             project_list_state: VirtualListState::default(),
             project_tree_generation: 0,
+            project_root_failed: None,
             remotes: Vec::new(),
             lfs_status: LfsStatus::default(),
             submodules: Vec::new(),
             focus_order: FocusOrderState::default(),
             overlay: None,
             active_drag: None,
+            active_scrollbar_drag: None,
+            hovered_scrollbar_id: None,
             _subscriptions: subscriptions,
             modal_subscriptions: Vec::new(),
         };
@@ -988,10 +1121,17 @@ impl CockpitWorkspace {
             self.pull_requests.clear();
             self.selected_pr_number = None;
             self.active_pr_detail = None;
+            self.active_pr_markdown = None;
             self.ci_by_ref.clear();
             self.github_error = None;
             self.active_conflict_path = None;
             self.active_conflict = None;
+            self.active_conflict_blocks.clear();
+            self.active_conflict_panes = (
+                gpui::SharedString::default(),
+                gpui::SharedString::default(),
+                gpui::SharedString::default(),
+            );
             self.selected_stash_preview = None;
             self.selected_stash_file = None;
             self.selected_shelf_id = None;
@@ -1029,14 +1169,16 @@ impl CockpitWorkspace {
                         | ActiveOverlay::NestedReposConfirmDialog { .. }
                 )
             ) {
-                self.overlay = None;
-                self.modal_subscriptions.clear();
+                self.clear_overlay();
             }
             self.history.selected_commit_indices.clear();
             self.history.multi_commit_summary = None;
+            self.history.search_debounce_task = None;
             self.project_files.clear();
             self.project_dirs.clear();
             self.project_loading.clear();
+            self.project_root_failed = None;
+            self.diff_fullscreen = false;
             self.project_search_results.clear();
             self.project_status.clear();
             self.editor.tabs.clear();
@@ -1074,6 +1216,7 @@ impl CockpitWorkspace {
         self.project_dirs.clear();
         self.project_files.clear();
         self.project_loading.clear();
+        self.project_root_failed = None;
         if let Some(repo) = self.repos.get_mut(self.active_repo_idx) {
             repo.linked_worktree = None;
             let name = repo.name.clone();
@@ -1098,6 +1241,7 @@ impl CockpitWorkspace {
     pub(crate) fn toggle_branch_favorite(&mut self, branch_name: &str, cx: &mut Context<Self>) {
         if let Some(b) = self.branches.iter_mut().find(|b| b.name == branch_name) {
             b.favorite = !b.favorite;
+            self.sidebar.bump_branches_rev();
             if let Some(repo_key) = self.active_repo().map(|r| r.path.clone()) {
                 let favs: Vec<String> = self
                     .branches
@@ -1229,9 +1373,7 @@ impl CockpitWorkspace {
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(palette.primary_text.gpui())
                                 .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                         this.execute_command(
                                             CommandId::CancelActiveSync,
                                             window,
@@ -1252,20 +1394,13 @@ impl CockpitWorkspace {
             CenterTab::PrDiff => ActivityRailTab::GitHub,
             _ => ActivityRailTab::Git,
         };
+        if !matches!(tab, CenterTab::Changes | CenterTab::CommitDiff) {
+            self.diff_fullscreen = false;
+        }
         self.center_tab = tab;
-        let idx = match tab {
-            CenterTab::Log => 0,
-            CenterTab::Changes => 1,
-            CenterTab::CommitDiff => 2,
-            CenterTab::FileViewer => 3,
-            CenterTab::StashDiff => 4,
-            CenterTab::PrDiff => 5,
-            CenterTab::Conflicts => 6,
-            CenterTab::FileHistory => 7,
-            CenterTab::Compare => 8,
-            CenterTab::RepoManage => 9,
-        };
-        self.center_tab_scroll.scroll_to_item(idx);
+        if let Some(idx) = self.visible_center_tabs().iter().position(|t| *t == tab) {
+            self.center_tab_scroll.scroll_to_item(idx);
+        }
 
         match tab {
             CenterTab::Changes => {
@@ -1366,13 +1501,17 @@ impl CockpitWorkspace {
     ) {
         let viewport_width: f32 = window.bounds().size.width.into();
         let effective = self.layout.effective_for_width(viewport_width);
-        let inspector_visible = effective.inspector_dock != InspectorDock::Hidden;
+        let visibility = compute_panel_visibility(
+            effective,
+            self.rail_tab,
+            self.center_tab,
+            !self.repos.is_empty(),
+            self.diff_fullscreen,
+        );
         let zone = if forward {
-            self.focus_order
-                .step_next(effective.show_sidebar, inspector_visible)
+            self.focus_order.step_next_for(visibility)
         } else {
-            self.focus_order
-                .step_prev(effective.show_sidebar, inspector_visible)
+            self.focus_order.step_prev_for(visibility)
         };
         let announcement = zone.a11y().announcement(active_locale());
         self.status_bar.update(cx, |bar, cx| {
@@ -1447,6 +1586,74 @@ impl CockpitWorkspace {
         }
     }
 
+    pub(crate) fn refresh_localized_placeholders(
+        &self,
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) {
+        let strings = UiStrings::for_locale(locale);
+        let find_shortcut = crate::keymap::format_keystroke_for_platform("secondary-f");
+        let editor_find_placeholder = if locale == Locale::Tr {
+            format!("Bul ({find_shortcut})...")
+        } else {
+            format!("Find ({find_shortcut})...")
+        };
+        self.sidebar.branch_filter_input.update(cx, |f, cx| {
+            f.set_placeholder(strings.branch_filter_placeholder, cx);
+        });
+        self.quick_picker.update(cx, |picker, cx| {
+            picker.set_placeholder(strings.command_palette_placeholder, cx);
+        });
+        self.history.search_input.update(cx, |f, cx| {
+            f.set_placeholder(strings.history_search_placeholder, cx);
+        });
+        self.commit_composer.update(cx, |composer, cx| {
+            composer.refresh_placeholders(locale, cx);
+        });
+        self.github_repo_search_input.update(cx, |f, cx| {
+            f.set_placeholder(strings.github_repo_search_placeholder, cx);
+        });
+        self.settings_editor_input.update(cx, |f, cx| {
+            f.set_placeholder(strings.settings_editor_placeholder, cx);
+        });
+        self.settings_terminal_input.update(cx, |f, cx| {
+            f.set_placeholder(strings.settings_terminal_placeholder, cx);
+        });
+        self.conflict_editor_input.update(cx, |f, cx| {
+            f.set_placeholder(strings.conflict_editor_placeholder, cx);
+        });
+        self.compare_left_input.update(cx, |f, cx| {
+            f.set_placeholder(strings.compare_left_placeholder, cx);
+        });
+        self.compare_right_input.update(cx, |f, cx| {
+            f.set_placeholder(strings.compare_right_placeholder, cx);
+        });
+        self.project_search_input.update(cx, |f, cx| {
+            f.set_placeholder(strings.project_search_placeholder, cx);
+        });
+        self.sidebar.repo_filter_input.update(cx, |f, cx| {
+            f.set_placeholder(strings.repo_filter_placeholder, cx);
+        });
+        self.worktrees.filter_input.update(cx, |f, cx| {
+            f.set_placeholder(strings.worktree_filter_placeholder, cx);
+        });
+        self.editor.find_input.update(cx, |f, cx| {
+            f.set_placeholder(editor_find_placeholder, cx);
+        });
+        self.editor.replace_input.update(cx, |f, cx| {
+            f.set_placeholder(strings.editor_replace_placeholder, cx);
+        });
+        self.editor.goto_input.update(cx, |f, cx| {
+            f.set_placeholder(strings.editor_goto_placeholder, cx);
+        });
+        self.diff_search_input.update(cx, |f, cx| {
+            f.set_placeholder(strings.diff_search_placeholder, cx);
+        });
+        self.changes.filter_input.update(cx, |f, cx| {
+            f.set_placeholder(strings.changes_filter_placeholder, cx);
+        });
+    }
+
     pub(crate) fn set_locale_pref(
         &mut self,
         pref: LocalePreference,
@@ -1456,66 +1663,7 @@ impl CockpitWorkspace {
         let _ = self.prefs_store.update(|p| p.locale = pref);
         let locale = active_locale();
         crate::app_menu::install_app_menus(cx, locale);
-        let strings = UiStrings::for_locale(locale);
-        self.sidebar.branch_filter_input.update(cx, |f, cx| {
-            f.set_placeholder(strings.branch_filter_placeholder, cx);
-        });
-        self.commit_summary_input.update(cx, |f, cx| {
-            f.set_placeholder(strings.commit_summary_placeholder, cx);
-        });
-        self.commit_body_input.update(cx, |f, cx| {
-            f.set_placeholder(strings.commit_body_placeholder, cx);
-        });
-        self.history.search_input.update(cx, |f, cx| {
-            f.set_placeholder(
-                if locale == Locale::Tr {
-                    "Ara: anahtar kelime, SHA, author:, branch:, after:, path:..."
-                } else {
-                    "Search: keyword, SHA, author:, branch:, after:, path:..."
-                },
-                cx,
-            );
-        });
-        self.github_repo_search_input.update(cx, |f, cx| {
-            f.set_placeholder(
-                if locale == Locale::Tr {
-                    "GitHub depolarında ara..."
-                } else {
-                    "Search GitHub repos..."
-                },
-                cx,
-            );
-        });
-        self.conflict_editor_input.update(cx, |f, cx| {
-            f.set_placeholder(
-                if locale == Locale::Tr {
-                    "Çözümlenmiş dosya içeriği..."
-                } else {
-                    "Resolved file content..."
-                },
-                cx,
-            );
-        });
-        self.editor.find_input.update(cx, |f, cx| {
-            f.set_placeholder(
-                if locale == Locale::Tr {
-                    "Bul (Ctrl+F)..."
-                } else {
-                    "Find (Ctrl+F)..."
-                },
-                cx,
-            );
-        });
-        self.editor.goto_input.update(cx, |f, cx| {
-            f.set_placeholder(
-                if locale == Locale::Tr {
-                    "Satır #"
-                } else {
-                    "Line #"
-                },
-                cx,
-            );
-        });
+        self.refresh_localized_placeholders(locale, cx);
         self.status_bar.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
@@ -1527,10 +1675,53 @@ impl CockpitWorkspace {
         cx: &mut Context<Self>,
     ) {
         let updated = adjust_ui_scale(&self.prefs_store, delta);
-        self.apply_typography_preferences(&updated, Some(window), true);
+        self.apply_typography_preferences(&updated, Some(window), true, cx);
         let pct = self.typography.zoom_percent();
         self.status_bar
             .update(cx, |bar, cx| bar.set_zoom_percent(pct, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn save_custom_editor_pref(&mut self, cx: &mut Context<Self>) {
+        let raw = self.settings_editor_input.read(cx).text().trim().to_string();
+        let _ = self.prefs_store.update(|p| {
+            p.external_editor = (!raw.is_empty()).then_some(raw);
+        });
+        let is_tr = active_locale() == Locale::Tr;
+        self.push_ok_notice(
+            if is_tr {
+                "Harici editör ayarı kaydedildi"
+            } else {
+                "External editor preference saved"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(crate) fn save_custom_terminal_pref(&mut self, cx: &mut Context<Self>) {
+        let raw = self
+            .settings_terminal_input
+            .read(cx)
+            .text()
+            .trim()
+            .to_string();
+        let _ = self.prefs_store.update(|p| {
+            p.external_terminal = if raw.is_empty() {
+                gitrust_core::TerminalKind::Auto
+            } else {
+                gitrust_core::TerminalKind::Custom(raw)
+            };
+        });
+        let is_tr = active_locale() == Locale::Tr;
+        self.push_ok_notice(
+            if is_tr {
+                "Harici terminal ayarı kaydedildi"
+            } else {
+                "External terminal preference saved"
+            },
+            cx,
+        );
         cx.notify();
     }
 
@@ -1539,20 +1730,46 @@ impl CockpitWorkspace {
         prefs: &gitrust_core::AppPreferences,
         window: Option<&mut Window>,
         metrics_changed: bool,
+        cx: &mut Context<Self>,
     ) {
         let mut next = TypographyMetrics::from_preferences(prefs);
-        let resolved =
-            resolve_available_code_font(&next.code_font_family, &self.available_mono_fonts);
+        // Preserve explicitly chosen custom fonts across zoom/scale updates even if the font
+        // isn't in the heuristic `available_mono_fonts` subset (falling back only for empty
+        // or default font selection).
+        let default_font = gitrust_core::AppPreferences::default().font_family;
+        let has_explicit_custom_font = !prefs.font_family.trim().is_empty()
+            && !prefs.font_family.eq_ignore_ascii_case(&default_font);
+        let resolved = if has_explicit_custom_font || self.available_mono_fonts.is_empty() {
+            next.code_font_family.clone()
+        } else {
+            resolve_available_code_font(&next.code_font_family, &self.available_mono_fonts)
+        };
         next.code_font_family.clone_from(&resolved);
         set_active_code_font(resolved);
         self.typography = next;
         if let Some(win) = window {
             win.set_rem_size(px(self.typography.rem_size_px));
         }
+        let prev_inline_blame = self.editor.inline_blame;
         self.editor.soft_wrap = prefs.editor_soft_wrap;
         self.editor.show_line_numbers = prefs.editor_line_numbers;
         self.editor.show_git_markers = prefs.editor_git_markers;
         self.editor.inline_blame = prefs.editor_inline_blame;
+        let code_config = crate::text_field::CodeEditorConfig {
+            font_size: px(self.typography.code_font_size_px),
+            line_height: px(self.typography.code_line_height_px),
+            tab_width: self.typography.tab_width,
+            show_whitespace: prefs.show_whitespace,
+            soft_wrap: prefs.editor_soft_wrap,
+            show_line_numbers: prefs.editor_line_numbers,
+            show_git_markers: prefs.editor_git_markers,
+        };
+        self.editor.buffer_input.update(cx, |field, cx| {
+            field.apply_code_editor_config(code_config, metrics_changed, cx);
+        });
+        if prev_inline_blame != self.editor.inline_blame {
+            self.sync_inline_editor_blame(false, cx);
+        }
         if metrics_changed {
             let rev = crate::theme::bump_style_rev();
             self.editor.last_style_rev = rev;
@@ -1566,7 +1783,7 @@ impl CockpitWorkspace {
         cx: &mut Context<Self>,
     ) {
         let updated = self.prefs_store.update(mutate);
-        self.apply_typography_preferences(&updated, None, metrics_changed);
+        self.apply_typography_preferences(&updated, None, metrics_changed, cx);
         cx.notify();
     }
 
@@ -1582,10 +1799,9 @@ impl CockpitWorkspace {
             QuickPickerKind::RepoPicker => strings.repo_picker_placeholder,
             QuickPickerKind::BranchPicker => strings.branch_picker_placeholder,
         };
-        self.quick_picker_input.update(cx, |field, cx| {
-            field.set_placeholder(placeholder, cx);
-            field.clear(cx);
-            field.focus(window, cx);
+        let rows = self.picker_rows_for(kind);
+        self.quick_picker.update(cx, |picker, cx| {
+            picker.open(kind, placeholder, rows, window, cx);
         });
         self.overlay = Some(ActiveOverlay::QuickPicker {
             kind,
@@ -1606,9 +1822,93 @@ impl CockpitWorkspace {
             x,
             y,
             items,
-            open_submenu_idx: None,
+            open_submenu_path: Vec::new(),
         }));
         cx.notify();
+    }
+
+    /// Wraps a virtualized list element with the shared vertical scrollbar bound to `state`.
+    pub(crate) fn wrap_virtual_list_scrollbar(
+        &self,
+        id: &'static str,
+        state: &VirtualListState,
+        list: impl IntoElement,
+        row_height_px: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let hovered = self.hovered_scrollbar_id == Some(id);
+        let dragging = self
+            .active_scrollbar_drag
+            .as_ref()
+            .is_some_and(|d| d.id == id);
+        with_vertical_scrollbar(
+            id,
+            list,
+            &state.scroll_handle,
+            row_height_px,
+            hovered,
+            dragging,
+            cx.listener(move |this, is_hovered: &bool, _, cx| {
+                let next = if *is_hovered {
+                    Some(id)
+                } else if this.hovered_scrollbar_id == Some(id) {
+                    None
+                } else {
+                    this.hovered_scrollbar_id
+                };
+                if this.hovered_scrollbar_id != next {
+                    this.hovered_scrollbar_id = next;
+                    cx.notify();
+                }
+            }),
+            cx.listener(
+                |this, (drag, pos): &(VerticalScrollbarDrag, Point<Pixels>), _, cx| {
+                    this.active_scrollbar_drag = Some(drag.clone());
+                    this.active_drag = Some((DragTarget::VirtualScrollbar, *pos));
+                    cx.notify();
+                },
+            ),
+            cx.listener(|_this, (): &(), _, cx| {
+                cx.notify();
+            }),
+        )
+    }
+
+    /// Opens an external HTTP/HTTPS URL in the OS browser on a background thread so UI clicks
+    /// never block the main render thread.
+    pub(crate) fn open_url_async(url: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { gitrust_core::open_url_in_browser(&url) })
+                .await;
+            if let Err(err) = res {
+                let _ = this.update(cx, |ws, cx| {
+                    ws.report_core_error(&err, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Closes the active overlay/modal, drops any modal-scoped input subscriptions, and notifies GPUI.
+    pub(crate) fn close_overlay(&mut self, cx: &mut Context<Self>) {
+        self.clear_overlay();
+        cx.notify();
+    }
+
+    /// Clears the active overlay/modal and its modal-scoped subscriptions without notifying GPUI.
+    pub(crate) fn clear_overlay(&mut self) {
+        self.overlay = None;
+        self.modal_subscriptions.clear();
+        self.modal_focus_trapped = false;
+    }
+
+    /// Takes the active overlay/modal out while clearing modal-scoped subscriptions.
+    pub(crate) fn take_overlay(&mut self) -> Option<ActiveOverlay> {
+        self.modal_subscriptions.clear();
+        self.modal_focus_trapped = false;
+        self.overlay.take()
     }
 
     pub(crate) fn trigger_commit_preview(&mut self, and_push: bool, cx: &mut Context<Self>) {
@@ -1622,7 +1922,31 @@ impl CockpitWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.overlay = None;
+        self.clear_overlay();
+        if let Some(effect) = apply_layout_or_nav_command(
+            &cmd,
+            &mut self.rail_tab,
+            &mut self.center_tab,
+            &mut self.sidebar.tab,
+            &mut self.layout,
+        ) {
+            if effect.persist_layout {
+                self.persist_layout_preferences();
+            }
+            if effect.ensure_working_diff_loaded
+                && self.active_working_diff.is_none()
+                && !self.changes.working_files.is_empty()
+            {
+                let target_idx = self
+                    .changes
+                    .selected_change_idx
+                    .min(self.changes.working_files.len() - 1);
+                self.select_working_change(target_idx, cx);
+                return;
+            }
+            cx.notify();
+            return;
+        }
         match cmd {
             CommandId::OpenCommandPalette => {
                 self.open_quick_picker(QuickPickerKind::CommandPalette, window, cx);
@@ -1782,2153 +2106,6 @@ impl CockpitWorkspace {
         cx.notify();
     }
 
-    fn picker_rows_for(&self, kind: QuickPickerKind) -> Vec<PickerRow> {
-        let locale = active_locale();
-        match kind {
-            QuickPickerKind::CommandPalette => build_command_palette_items(locale),
-            QuickPickerKind::RepoPicker => self
-                .repos
-                .iter()
-                .enumerate()
-                .map(|(idx, r)| PickerRow {
-                    id: CommandId::SwitchRepo(idx),
-                    primary: r.name.clone(),
-                    secondary: Some(r.path.clone()),
-                    badge: Some(r.active_branch.clone()),
-                    shortcut: None,
-                    active: idx == self.active_repo_idx,
-                })
-                .collect(),
-            QuickPickerKind::BranchPicker => self
-                .branches
-                .iter()
-                .filter(|b| matches!(b.kind, RefKind::Head | RefKind::Local))
-                .map(|b| {
-                    let badge = match b.kind {
-                        RefKind::Head => "HEAD",
-                        RefKind::Local => {
-                            if locale == Locale::Tr {
-                                "yerel"
-                            } else {
-                                "local"
-                            }
-                        }
-                        RefKind::Remote | RefKind::Tag => "",
-                    };
-                    PickerRow {
-                        id: CommandId::CheckoutBranch(b.name.clone()),
-                        primary: b.name.clone(),
-                        secondary: None,
-                        badge: Some(badge.to_string()),
-                        shortcut: None,
-                        active: b.kind == RefKind::Head,
-                    }
-                })
-                .collect(),
-        }
-    }
-
-    fn confirm_active_quick_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(ActiveOverlay::QuickPicker {
-            kind,
-            query,
-            selected_row,
-        }) = self.overlay.clone()
-        else {
-            return;
-        };
-        let all_rows = self.picker_rows_for(kind);
-        let filtered = filter_picker_rows(&query, &all_rows);
-        if let Some(chosen) = filtered.get(selected_row) {
-            let cmd = chosen.id.clone();
-            self.execute_command(cmd, window, cx);
-            self.focus_handle.focus(window, cx);
-        }
-    }
-
-    fn handle_overlay_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(ActiveOverlay::QuickPicker {
-            kind,
-            query,
-            selected_row,
-        }) = self.overlay.clone()
-        else {
-            return;
-        };
-
-        let all_rows = self.picker_rows_for(kind);
-        let len = filter_picker_rows(&query, &all_rows).len();
-        match event.keystroke.key.as_str() {
-            "up" if len > 0 => {
-                if let Some(ActiveOverlay::QuickPicker {
-                    selected_row: ref mut sel,
-                    ..
-                }) = self.overlay
-                {
-                    *sel = if selected_row == 0 {
-                        len - 1
-                    } else {
-                        selected_row - 1
-                    };
-                    cx.notify();
-                }
-                cx.stop_propagation();
-            }
-            "down" if len > 0 => {
-                if let Some(ActiveOverlay::QuickPicker {
-                    selected_row: ref mut sel,
-                    ..
-                }) = self.overlay
-                {
-                    *sel = (selected_row + 1) % len;
-                    cx.notify();
-                }
-                cx.stop_propagation();
-            }
-            "enter" => {
-                self.confirm_active_quick_picker(window, cx);
-                cx.stop_propagation();
-            }
-            "escape" => {
-                self.overlay = None;
-                self.focus_handle.focus(window, cx);
-                cx.notify();
-                cx.stop_propagation();
-            }
-            _ => {}
-        }
-    }
-
-    fn handle_mouse_move(
-        &mut self,
-        event: &MouseMoveEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some((target, last_pos)) = self.active_drag else {
-            return;
-        };
-        let dx: f32 = (event.position.x - last_pos.x).into();
-        let dy: f32 = (event.position.y - last_pos.y).into();
-
-        match target {
-            DragTarget::SidebarWidth => {
-                self.layout
-                    .set_sidebar_width(self.layout.sidebar_width + dx);
-            }
-            DragTarget::BranchesDrawerHeight => {
-                self.layout
-                    .set_branches_drawer_height(self.layout.branches_drawer_height - dy);
-            }
-            DragTarget::InspectorSize => match self.layout.inspector_dock {
-                InspectorDock::Right => {
-                    self.layout
-                        .set_inspector_width(self.layout.inspector_width - dx);
-                }
-                InspectorDock::Bottom => {
-                    self.layout
-                        .set_inspector_height(self.layout.inspector_height - dy);
-                }
-                InspectorDock::Hidden => {}
-            },
-            DragTarget::CommitBoxHeight => {
-                self.layout
-                    .set_commit_box_height(self.layout.commit_box_height - dy);
-            }
-            DragTarget::MarkdownSplit => {
-                let width =
-                    (f32::from(window.viewport_size().width) - 235.0 - self.layout.sidebar_width)
-                        .max(300.0);
-                self.editor.split_ratio = (self.editor.split_ratio + dx / width).clamp(0.2, 0.8);
-            }
-            DragTarget::HistoryScrollbar => {
-                if event.pressed_button != Some(MouseButton::Left) {
-                    self.active_drag = None;
-                    cx.notify();
-                    return;
-                }
-                if let Some((track_top, thumb)) =
-                    self.history.log_list_state.vertical_scrollbar_metrics(
-                        crate::workspace::graph_view::SCROLLBAR_TRACK_PAD_Y,
-                        crate::workspace::graph_view::SCROLLBAR_MIN_THUMB_PX,
-                    )
-                {
-                    let next_top = crate::components::virtual_list::scroll_top_for_thumb_drag(
-                        f32::from(event.position.y),
-                        track_top,
-                        self.history.log_scrollbar_grab_offset,
-                        thumb,
-                    );
-                    self.history.log_list_state.set_scroll_top(next_top);
-                }
-            }
-        }
-        self.active_drag = Some((target, event.position));
-        cx.notify();
-    }
-
-    fn handle_mouse_up(
-        &mut self,
-        _event: &MouseUpEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some((target, _)) = self.active_drag.take() {
-            if !matches!(
-                target,
-                DragTarget::MarkdownSplit | DragTarget::HistoryScrollbar
-            ) {
-                self.persist_layout_preferences();
-            }
-            cx.notify();
-        }
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn render_active_overlay(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<gpui::AnyElement> {
-        let overlay = self.overlay.clone()?;
-        let palette = active_palette();
-        let strings = UiStrings::for_locale(active_locale());
-
-        match overlay {
-            ActiveOverlay::QuickPicker {
-                kind,
-                query,
-                selected_row,
-            } => {
-                let title = match kind {
-                    QuickPickerKind::CommandPalette => strings.command_palette_title,
-                    QuickPickerKind::RepoPicker => strings.tab_repos,
-                    QuickPickerKind::BranchPicker => strings.branches_drawer_title,
-                };
-                let all_rows = self.picker_rows_for(kind);
-                let filtered = filter_picker_rows(&query, &all_rows);
-
-                let mut rows_col = div()
-                    .id("quick-picker-rows")
-                    .w_full()
-                    .max_h(px(300.0))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0));
-
-                if filtered.is_empty() {
-                    rows_col = rows_col.child(
-                        div()
-                            .p(px(8.0))
-                            .text_xs()
-                            .text_color(palette.subtle.gpui())
-                            .child(strings.no_matches),
-                    );
-                } else {
-                    for (idx, row) in filtered.iter().take(50).enumerate() {
-                        let is_sel = idx == selected_row;
-                        let cmd = row.id.clone();
-                        rows_col = rows_col.child(
-                            div()
-                                .id(("picker-row", idx))
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .bg(if is_sel {
-                                    palette.active.gpui()
-                                } else {
-                                    gpui::rgba(0x0000_0000)
-                                })
-                                .hover(|s| s.bg(palette.hover.gpui()))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.execute_command(cmd.clone(), window, cx);
-                                        this.focus_handle.focus(window, cx);
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(if row.active {
-                                                    gpui::FontWeight::BOLD
-                                                } else {
-                                                    gpui::FontWeight::NORMAL
-                                                })
-                                                .text_color(if row.active {
-                                                    palette.primary.gpui()
-                                                } else {
-                                                    palette.text.gpui()
-                                                })
-                                                .truncate()
-                                                .child(row.primary.clone()),
-                                        )
-                                        .when_some(row.secondary.clone(), |el, sec| {
-                                            el.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(palette.subtle.gpui())
-                                                    .truncate()
-                                                    .child(sec),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .flex_shrink_0()
-                                        .when_some(row.badge.clone(), |el, badge| {
-                                            el.child(
-                                                div()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(palette.card.gpui())
-                                                    .font_family(crate::theme::active_code_font())
-                                                    .text_xs()
-                                                    .text_color(palette.muted.gpui())
-                                                    .child(badge),
-                                            )
-                                        })
-                                        .when_some(row.shortcut.clone(), |el, sc| {
-                                            el.child(
-                                                div()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(palette.chrome.gpui())
-                                                    .border_1()
-                                                    .border_color(palette.border.gpui())
-                                                    .font_family(crate::theme::active_code_font())
-                                                    .text_xs()
-                                                    .text_color(palette.muted.gpui())
-                                                    .child(sc),
-                                            )
-                                        }),
-                                ),
-                        );
-                    }
-                }
-
-                Some(
-                    div()
-                        .id("quick-picker-backdrop")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .bg(gpui::rgba(0x00_00_00_66))
-                        .flex()
-                        .items_start()
-                        .justify_center()
-                        .pt(px(42.0))
-                        .px(px(14.0))
-                        .on_key_down(cx.listener(Self::handle_overlay_key_down))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                this.overlay = None;
-                                this.focus_handle.focus(window, cx);
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .id("quick-picker-card")
-                                .w_full()
-                                .max_w(px(480.0))
-                                .p(px(8.0))
-                                .rounded(px(8.0))
-                                .bg(palette.popup.gpui())
-                                .border_1()
-                                .border_color(palette.border_strong.gpui())
-                                .shadow_lg()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.0))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .text_xs()
-                                        .child(
-                                            div()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(palette.muted.gpui())
-                                                .child(title),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_color(palette.subtle.gpui())
-                                                .child("↑↓ · Enter · Esc"),
-                                        ),
-                                )
-                                .child(self.quick_picker_input.clone())
-                                .child(rows_col),
-                        )
-                        .into_any_element(),
-                )
-            }
-            ActiveOverlay::ContextMenu(menu) => {
-                let viewport_w: f32 = window.bounds().size.width.into();
-                let viewport_h: f32 = window.bounds().size.height.into();
-                let bounds = compute_context_menu_bounds(
-                    menu.x,
-                    menu.y,
-                    viewport_w,
-                    viewport_h,
-                    &menu.items,
-                );
-                let open_submenu_idx = menu.open_submenu_idx;
-
-                let mut col = div()
-                    .id("context-menu-card")
-                    .absolute()
-                    .left(px(bounds.x))
-                    .top(px(bounds.y))
-                    .w(px(bounds.width))
-                    .max_h(px(bounds.max_height))
-                    .overflow_y_scroll()
-                    .p(px(5.0))
-                    .rounded(px(8.0))
-                    .bg(palette.popup.gpui())
-                    .border_1()
-                    .border_color(palette.border_strong.gpui())
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-                let mut submenu_panel: Option<gpui::AnyElement> = None;
-
-                for (idx, item) in menu.items.into_iter().enumerate() {
-                    match item {
-                        ContextMenuItem::Header(title) => {
-                            col = col.child(
-                                div()
-                                    .w_full()
-                                    .px(px(8.0))
-                                    .pt(px(4.0))
-                                    .pb(px(1.5))
-                                    .text_size(px(10.0))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.subtle.gpui())
-                                    .truncate()
-                                    .child(title),
-                            );
-                        }
-                        ContextMenuItem::Separator => {
-                            col = col.child(
-                                div()
-                                    .w_full()
-                                    .h(px(1.0))
-                                    .my(px(2.5))
-                                    .bg(palette.border.gpui()),
-                            );
-                        }
-                        ContextMenuItem::Action {
-                            id,
-                            label,
-                            shortcut,
-                            danger,
-                            enabled,
-                            subtitle,
-                            checked,
-                        } => {
-                            let text_color = if !enabled {
-                                palette.subtle.gpui()
-                            } else if danger {
-                                palette.danger.gpui()
-                            } else {
-                                palette.text.gpui()
-                            };
-                            col = col.child(
-                                div()
-                                    .id(("ctx-menu-item", idx))
-                                    .w_full()
-                                    .min_w_0()
-                                    .px(px(8.0))
-                                    .py(px(3.5))
-                                    .rounded(px(4.0))
-                                    .when(enabled, |el| {
-                                        el.hover(|s| s.bg(palette.hover.gpui()))
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.execute_command(id.clone(), window, cx);
-                                                }),
-                                            )
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .text_xs()
-                                    .text_color(text_color)
-                                    .when_some(checked, |el, is_checked| {
-                                        el.child(
-                                            div()
-                                                .w(px(12.0))
-                                                .flex_shrink_0()
-                                                .text_size(px(10.0))
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(if is_checked {
-                                                    palette.primary.gpui()
-                                                } else {
-                                                    palette.subtle.gpui()
-                                                })
-                                                .child(if is_checked { "✓" } else { "" }),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .child(div().truncate().child(label))
-                                            .when_some(subtitle, |el, sub| {
-                                                el.child(
-                                                    div()
-                                                        .text_size(px(10.0))
-                                                        .text_color(palette.subtle.gpui())
-                                                        .truncate()
-                                                        .child(sub),
-                                                )
-                                            }),
-                                    )
-                                    .when_some(shortcut, |el, sc| {
-                                        el.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(px(4.5))
-                                                .py(px(0.5))
-                                                .rounded(px(3.0))
-                                                .bg(palette.chrome.gpui())
-                                                .border_1()
-                                                .border_color(palette.border.gpui())
-                                                .font_family(crate::theme::active_code_font())
-                                                .text_size(px(10.0))
-                                                .text_color(palette.muted.gpui())
-                                                .child(sc),
-                                        )
-                                    }),
-                            );
-                        }
-                        ContextMenuItem::Submenu { label, items } => {
-                            let is_open = open_submenu_idx == Some(idx);
-                            col = col.child(
-                                div()
-                                    .id(("ctx-menu-sub", idx))
-                                    .w_full()
-                                    .min_w_0()
-                                    .px(px(8.0))
-                                    .py(px(3.5))
-                                    .rounded(px(4.0))
-                                    .when(is_open, |s| s.bg(palette.hover.gpui()))
-                                    .hover(|s| s.bg(palette.hover.gpui()))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.0))
-                                    .text_xs()
-                                    .text_color(palette.text.gpui())
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Some(ActiveOverlay::ContextMenu(ref mut st)) =
-                                                this.overlay
-                                            {
-                                                st.open_submenu_idx =
-                                                    if st.open_submenu_idx == Some(idx) {
-                                                        None
-                                                    } else {
-                                                        Some(idx)
-                                                    };
-                                                cx.notify();
-                                            }
-                                        }),
-                                    )
-                                    .child(div().flex_1().min_w_0().truncate().child(label))
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(10.0))
-                                            .text_color(palette.muted.gpui())
-                                            .child("▸"),
-                                    ),
-                            );
-                            if is_open {
-                                let sub_anchor_x = if bounds.x + bounds.width + 240.0 < viewport_w {
-                                    bounds.x + bounds.width + 4.0
-                                } else {
-                                    (bounds.x - 244.0).max(10.0)
-                                };
-                                let sub_anchor_y = bounds.y + (idx as f32) * 24.0;
-                                let sub_bounds = compute_context_menu_bounds(
-                                    sub_anchor_x,
-                                    sub_anchor_y,
-                                    viewport_w,
-                                    viewport_h,
-                                    &items,
-                                );
-                                let mut sub_col = div()
-                                    .id("context-submenu-card")
-                                    .absolute()
-                                    .left(px(sub_bounds.x))
-                                    .top(px(sub_bounds.y))
-                                    .w(px(sub_bounds.width))
-                                    .max_h(px(sub_bounds.max_height))
-                                    .overflow_y_scroll()
-                                    .p(px(5.0))
-                                    .rounded(px(8.0))
-                                    .bg(palette.popup.gpui())
-                                    .border_1()
-                                    .border_color(palette.border_strong.gpui())
-                                    .shadow_lg()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(1.0))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    });
-                                for (sidx, sitem) in items.into_iter().enumerate() {
-                                    if let ContextMenuItem::Action {
-                                        id,
-                                        label,
-                                        danger,
-                                        enabled,
-                                        subtitle,
-                                        checked,
-                                        ..
-                                    } = sitem
-                                    {
-                                        sub_col = sub_col.child(
-                                            div()
-                                                .id(("ctx-sub-item", sidx))
-                                                .w_full()
-                                                .px(px(8.0))
-                                                .py(px(3.5))
-                                                .rounded(px(4.0))
-                                                .when(enabled, |el| {
-                                                    el.hover(|s| s.bg(palette.hover.gpui()))
-                                                        .cursor_pointer()
-                                                        .on_mouse_down(
-                                                            MouseButton::Left,
-                                                            cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.execute_command(
-                                                                        id.clone(),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ),
-                                                        )
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .text_xs()
-                                                .text_color(if !enabled {
-                                                    palette.subtle.gpui()
-                                                } else if danger {
-                                                    palette.danger.gpui()
-                                                } else {
-                                                    palette.text.gpui()
-                                                })
-                                                .when_some(checked, |el, is_chk| {
-                                                    el.child(if is_chk { "✓" } else { " " })
-                                                })
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .child(div().truncate().child(label))
-                                                        .when_some(subtitle, |el, sub| {
-                                                            el.child(
-                                                                div()
-                                                                    .text_size(px(10.0))
-                                                                    .text_color(
-                                                                        palette.subtle.gpui(),
-                                                                    )
-                                                                    .truncate()
-                                                                    .child(sub),
-                                                            )
-                                                        }),
-                                                ),
-                                        );
-                                    }
-                                }
-                                submenu_panel = Some(sub_col.into_any_element());
-                            }
-                        }
-                    }
-                }
-
-                Some(
-                    div()
-                        .id("context-menu-backdrop")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.overlay = None;
-                                cx.notify();
-                            }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(|this, _, _, cx| {
-                                this.overlay = None;
-                                cx.notify();
-                            }),
-                        )
-                        .child(col)
-                        .when_some(submenu_panel, ParentElement::child)
-                        .into_any_element(),
-                )
-            }
-            ActiveOverlay::ConfirmDialog(spec) => {
-                let accent = match spec.severity {
-                    ConfirmSeverity::Info => palette.primary.gpui(),
-                    ConfirmSeverity::Warning => palette.warning.gpui(),
-                    ConfirmSeverity::Danger => palette.danger.gpui(),
-                };
-                Some(
-                    div()
-                        .id("confirm-dialog-backdrop")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .bg(gpui::rgba(0x00_00_00_78))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.overlay = None;
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .id("confirm-dialog-card")
-                                .w(px(400.0))
-                                .p(px(12.0))
-                                .rounded(px(8.0))
-                                .bg(palette.popup.gpui())
-                                .border_1()
-                                .border_color(accent)
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(accent)
-                                        .child(spec.title),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.text.gpui())
-                                        .child(spec.message),
-                                )
-                                .when_some(spec.target_summary, |el, target| {
-                                    el.child(
-                                        div()
-                                            .px(px(8.0))
-                                            .py(px(5.0))
-                                            .rounded(px(6.0))
-                                            .bg(palette.chrome.gpui())
-                                            .border_1()
-                                            .border_color(palette.border.gpui())
-                                            .font_family(crate::theme::active_code_font())
-                                            .text_xs()
-                                            .text_color(palette.muted.gpui())
-                                            .child(target),
-                                    )
-                                })
-                                .when_some(spec.safety_note, |el, note| {
-                                    el.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.subtle.gpui())
-                                            .child(note),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .pt(px(4.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .id("confirm-cancel-btn")
-                                                .px(px(10.0))
-                                                .py(px(4.0))
-                                                .rounded(px(5.0))
-                                                .bg(palette.card.gpui())
-                                                .border_1()
-                                                .border_color(palette.border.gpui())
-                                                .text_xs()
-                                                .text_color(palette.text.gpui())
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.overlay = None;
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(strings.confirm_cancel),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("confirm-proceed-btn")
-                                                .px(px(10.0))
-                                                .py(px(4.0))
-                                                .rounded(px(5.0))
-                                                .bg(accent)
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(palette.primary_text.gpui())
-                                                .cursor_pointer()
-                                                .on_mouse_down(MouseButton::Left, {
-                                                    let on_confirm = spec.on_confirm.clone();
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        this.overlay = None;
-                                                        this.execute_command(
-                                                            on_confirm.clone(),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                        cx.notify();
-                                                    })
-                                                })
-                                                .child(spec.confirm_label),
-                                        ),
-                                ),
-                        )
-                        .into_any_element(),
-                )
-            }
-            ActiveOverlay::DiscardChangesDialog {
-                entries,
-                include_untracked,
-                scope_is_selected,
-            } => {
-                let is_tr = active_locale() == Locale::Tr;
-                let tracked_count = entries.iter().filter(|e| !e.is_untracked).count();
-                let untracked_count = entries.iter().filter(|e| e.is_untracked).count();
-                let effective_count = tracked_count
-                    + if include_untracked {
-                        untracked_count
-                    } else {
-                        0
-                    };
-                let can_confirm = effective_count > 0;
-                let accent = palette.danger.gpui();
-
-                let title = if is_tr {
-                    if scope_is_selected {
-                        format!("Seçili Değişiklikleri Geri Al ({effective_count} dosya)")
-                    } else {
-                        format!(
-                            "Tüm Çalışma Ağacı Değişikliklerini Geri Al ({effective_count} dosya)"
-                        )
-                    }
-                } else if scope_is_selected {
-                    format!("Discard Selected Changes ({effective_count} file(s))")
-                } else {
-                    format!("Discard All Unstaged Changes ({effective_count} file(s))")
-                };
-
-                let message = if is_tr {
-                    if scope_is_selected {
-                        format!(
-                            "Yalnızca seçili dosyalar işlenecektir ({tracked_count} takipli, {untracked_count} takip edilmeyen). Takipli dosyalardaki kaydedilmemiş değişiklikler kalıcı olarak silinir."
-                        )
-                    } else {
-                        format!(
-                            "Stage edilmemiş tüm çalışma ağacı değişiklikleri geri alınacaktır ({tracked_count} takipli, {untracked_count} takip edilmeyen). Bu işlem geri alınamaz."
-                        )
-                    }
-                } else if scope_is_selected {
-                    format!(
-                        "Only the selected files will be affected ({tracked_count} tracked, {untracked_count} untracked). Uncommitted edits in tracked files will be permanently discarded."
-                    )
-                } else {
-                    format!(
-                        "All unstaged working tree changes will be discarded ({tracked_count} tracked, {untracked_count} untracked). This cannot be undone."
-                    )
-                };
-
-                let preview_lines: Vec<(String, bool)> = entries
-                    .iter()
-                    .take(6)
-                    .map(|e| (e.path.clone(), e.is_untracked))
-                    .collect();
-                let overflow_count = entries.len().saturating_sub(preview_lines.len());
-                let entries_for_confirm = entries;
-
-                Some(
-                    div()
-                        .id("discard-dialog-backdrop")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .bg(gpui::rgba(0x00_00_00_78))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.overlay = None;
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .id("discard-dialog-card")
-                                .w(px(440.0))
-                                .p(px(12.0))
-                                .rounded(px(8.0))
-                                .bg(palette.popup.gpui())
-                                .border_1()
-                                .border_color(accent)
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(accent)
-                                        .child(title),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.text.gpui())
-                                        .child(message),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(8.0))
-                                        .py(px(6.0))
-                                        .rounded(px(6.0))
-                                        .bg(palette.chrome.gpui())
-                                        .border_1()
-                                        .border_color(palette.border.gpui())
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .children(preview_lines.into_iter().map(|(p, untracked)| {
-                                            let label = if untracked {
-                                                if include_untracked {
-                                                    format!("{p}  [untracked — delete]")
-                                                } else {
-                                                    format!("{p}  [untracked — kept]")
-                                                }
-                                            } else {
-                                                p
-                                            };
-                                            div()
-                                                .font_family(crate::theme::active_code_font())
-                                                .text_xs()
-                                                .text_color(if untracked && !include_untracked {
-                                                    palette.subtle.gpui()
-                                                } else if untracked {
-                                                    palette.danger.gpui()
-                                                } else {
-                                                    palette.muted.gpui()
-                                                })
-                                                .truncate()
-                                                .child(label)
-                                        }))
-                                        .when(overflow_count > 0, |el| {
-                                            el.child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(palette.subtle.gpui())
-                                                    .child(if is_tr {
-                                                        format!("+{overflow_count} dosya daha...")
-                                                    } else {
-                                                        format!("+{overflow_count} more file(s)...")
-                                                    }),
-                                            )
-                                        }),
-                                )
-                                .when(untracked_count > 0, |el| {
-                                    el.child(
-                                        div()
-                                            .id("discard-include-untracked-toggle")
-                                            .px(px(8.0))
-                                            .py(px(6.0))
-                                            .rounded(px(6.0))
-                                            .bg(if include_untracked {
-                                                palette.select_soft.gpui()
-                                            } else {
-                                                palette.card.gpui()
-                                            })
-                                            .border_1()
-                                            .border_color(if include_untracked {
-                                                palette.danger.gpui()
-                                            } else {
-                                                palette.border.gpui()
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    if let Some(
-                                                        ActiveOverlay::DiscardChangesDialog {
-                                                            include_untracked: flag,
-                                                            ..
-                                                        },
-                                                    ) = &mut this.overlay
-                                                    {
-                                                        *flag = !*flag;
-                                                        cx.notify();
-                                                    }
-                                                }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui::FontWeight::BOLD)
-                                                    .text_color(if include_untracked {
-                                                        palette.danger.gpui()
-                                                    } else {
-                                                        palette.muted.gpui()
-                                                    })
-                                                    .child(if include_untracked { "[x]" } else { "[ ]" }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(if include_untracked {
-                                                        palette.danger.gpui()
-                                                    } else {
-                                                        palette.text.gpui()
-                                                    })
-                                                    .child(if is_tr {
-                                                        format!(
-                                                            "Takip edilmeyen (untracked) {untracked_count} dosyayı da diskten kalıcı olarak sil"
-                                                        )
-                                                    } else {
-                                                        format!(
-                                                            "Also permanently delete {untracked_count} untracked file(s) from disk"
-                                                        )
-                                                    }),
-                                            ),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.subtle.gpui())
-                                        .child(if is_tr {
-                                            "İpucu: Geri dönebilmek için öncesinde Stash alabilirsiniz."
-                                        } else {
-                                            "Tip: Create a Stash first if you may need these edits later."
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .pt(px(4.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .id("discard-cancel-btn")
-                                                .px(px(10.0))
-                                                .py(px(4.0))
-                                                .rounded(px(5.0))
-                                                .bg(palette.card.gpui())
-                                                .border_1()
-                                                .border_color(palette.border.gpui())
-                                                .text_xs()
-                                                .text_color(palette.text.gpui())
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.overlay = None;
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(strings.confirm_cancel),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("discard-proceed-btn")
-                                                .px(px(10.0))
-                                                .py(px(4.0))
-                                                .rounded(px(5.0))
-                                                .bg(if can_confirm {
-                                                    accent
-                                                } else {
-                                                    palette.card.gpui()
-                                                })
-                                                .border_1()
-                                                .border_color(if can_confirm {
-                                                    accent
-                                                } else {
-                                                    palette.border.gpui()
-                                                })
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(if can_confirm {
-                                                    palette.primary_text.gpui()
-                                                } else {
-                                                    palette.subtle.gpui()
-                                                })
-                                                .when(can_confirm, |el| {
-                                                    el.cursor_pointer().on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _, _, cx| {
-                                                            this.overlay = None;
-                                                            if let Some(repo) =
-                                                                this.active_real_repo_path()
-                                                            {
-                                                                let to_discard: Vec<_> =
-                                                                    entries_for_confirm
-                                                                        .iter()
-                                                                        .filter(|e| {
-                                                                            !e.is_untracked
-                                                                                || include_untracked
-                                                                        })
-                                                                        .cloned()
-                                                                        .collect();
-                                                                let count = to_discard.len();
-                                                                let msg = if is_tr {
-                                                                    format!(
-                                                                        "{count} dosyadaki değişiklikler geri alındı"
-                                                                    )
-                                                                } else {
-                                                                    format!(
-                                                                        "Discarded changes in {count} file(s)"
-                                                                    )
-                                                                };
-                                                                this.spawn_repo_write(
-                                                                    "Discarding changes...",
-                                                                    move || {
-                                                                        gitrust_core::discard_paths(
-                                                                            &repo,
-                                                                            &to_discard,
-                                                                            include_untracked,
-                                                                        )
-                                                                    },
-                                                                    move |ws, res, cx| {
-                                                                        ws.report_core_result(
-                                                                            res,
-                                                                            Some(msg),
-                                                                            cx,
-                                                                        );
-                                                                        ws.refresh_active_repo(cx);
-                                                                    },
-                                                                    cx,
-                                                                );
-                                                            }
-                                                            cx.notify();
-                                                        }),
-                                                    )
-                                                })
-                                                .child(if is_tr {
-                                                    format!("Değişiklikleri Sil ({effective_count})")
-                                                } else {
-                                                    format!("Discard ({effective_count})")
-                                                }),
-                                        ),
-                                ),
-                        )
-                        .into_any_element(),
-                )
-            }
-            ActiveOverlay::UnsavedChangesDialog { file_path, pending } => {
-                let is_tr = active_locale() == Locale::Tr;
-                let pending_save = pending.clone();
-                let pending_discard = pending;
-                Some(
-                    div()
-                        .id("unsaved-changes-backdrop")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .size_full()
-                        .bg(gpui::rgba(0x00_00_00_78))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                this.overlay = None;
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .id("unsaved-changes-card")
-                                .w(px(430.0))
-                                .p(px(14.0))
-                                .rounded(px(8.0))
-                                .bg(palette.popup.gpui())
-                                .border_1()
-                                .border_color(palette.warning.gpui())
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.0))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::BOLD)
-                                        .text_color(palette.warning.gpui())
-                                        .child(if is_tr {
-                                            "Kaydedilmemiş Değişiklikler"
-                                        } else {
-                                            "Unsaved Changes"
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.text.gpui())
-                                        .child(if is_tr {
-                                            format!(
-                                                "'{file_path}' dosyasında kaydedilmemiş değişiklikler var. Devam etmeden önce kaydetmek ister misiniz?"
-                                            )
-                                        } else {
-                                            format!(
-                                                "'{file_path}' has unsaved changes. Save before continuing?"
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .pt(px(6.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_end()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .id("unsaved-cancel-btn")
-                                                .px(px(10.0))
-                                                .py(px(4.0))
-                                                .rounded(px(5.0))
-                                                .bg(palette.card.gpui())
-                                                .border_1()
-                                                .border_color(palette.border.gpui())
-                                                .text_xs()
-                                                .text_color(palette.text.gpui())
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.overlay = None;
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(if is_tr { "İptal" } else { "Cancel" }),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("unsaved-discard-btn")
-                                                .px(px(10.0))
-                                                .py(px(4.0))
-                                                .rounded(px(5.0))
-                                                .bg(palette.danger.gpui())
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(palette.primary_text.gpui())
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        this.overlay = None;
-                                                        this.execute_pending_dirty_action(
-                                                            pending_discard.clone(),
-                                                            Some(window),
-                                                            cx,
-                                                        );
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(if is_tr {
-                                                    "Kaydetmeden Geç"
-                                                } else {
-                                                    "Discard"
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("unsaved-save-btn")
-                                                .px(px(10.0))
-                                                .py(px(4.0))
-                                                .rounded(px(5.0))
-                                                .bg(palette.primary.gpui())
-                                                .text_xs()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(palette.primary_text.gpui())
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.overlay = None;
-                                                        this.save_active_project_file_then(
-                                                            Some(pending_save.clone()),
-                                                            cx,
-                                                        );
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(if is_tr {
-                                                    "Kaydet ve Devam Et"
-                                                } else {
-                                                    "Save & Continue"
-                                                }),
-                                        ),
-                                ),
-                        )
-                        .into_any_element(),
-                )
-            }
-            ActiveOverlay::ShortcutsDialog => Some(Self::render_shortcuts_dialog(cx)),
-            ActiveOverlay::AboutDialog => Some(Self::render_about_dialog(cx)),
-            ActiveOverlay::AppUpdateDialog => Some(self.render_app_update_dialog(window, cx)),
-            ActiveOverlay::NoticeLogDialog { filter } => {
-                Some(self.render_notice_log_dialog(filter, cx))
-            }
-            other => self
-                .render_git_modal(other.clone(), cx)
-                .or_else(|| self.render_github_modal(other.clone(), cx))
-                .or_else(|| self.render_advanced_modal(other, cx)),
-        }
-    }
-    #[allow(clippy::too_many_lines)]
-    fn render_notice_log_dialog(
-        &self,
-        filter: NoticeLogFilter,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let palette = active_palette();
-        let locale = active_locale();
-        let is_tr = locale == Locale::Tr;
-        let now_secs = gitrust_core::current_unix_secs();
-
-        let snapshot = self.status_bar.read(cx).state().clone();
-        let total_count = snapshot.entries.len();
-        let error_count = snapshot.error_count;
-        let warning_count = snapshot
-            .entries
-            .iter()
-            .filter(|e| e.level == NoticeLevel::Warning)
-            .count();
-
-        let filtered: Vec<_> = snapshot
-            .entries
-            .iter()
-            .rev()
-            .filter(|e| match filter {
-                NoticeLogFilter::All => true,
-                NoticeLogFilter::Errors => e.level == NoticeLevel::Error,
-                NoticeLogFilter::Warnings => e.level == NoticeLevel::Warning,
-            })
-            .cloned()
-            .collect();
-
-        let filter_pill =
-            |id: &'static str, target: NoticeLogFilter, label: String, accent: gpui::Rgba| {
-                let active = filter == target;
-                div()
-                    .id(id)
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(5.0))
-                    .bg(if active {
-                        palette.active.gpui()
-                    } else {
-                        palette.card.gpui()
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        accent
-                    } else {
-                        palette.border.gpui()
-                    })
-                    .text_size(px(11.0))
-                    .font_weight(if active {
-                        gpui::FontWeight::SEMIBOLD
-                    } else {
-                        gpui::FontWeight::NORMAL
-                    })
-                    .text_color(if active { accent } else { palette.muted.gpui() })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(palette.hover.gpui()))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.overlay = Some(ActiveOverlay::NoticeLogDialog { filter: target });
-                            cx.notify();
-                        }),
-                    )
-                    .child(label)
-            };
-
-        let mut list = div()
-            .id("notice-log-list")
-            .w_full()
-            .max_h(px(340.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .pr(px(2.0));
-
-        if filtered.is_empty() {
-            list = list.child(
-                div()
-                    .w_full()
-                    .py(px(24.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(palette.subtle.gpui())
-                    .child(match (filter, is_tr) {
-                        (NoticeLogFilter::Errors, true) => "Kayıtlı hata yok.",
-                        (NoticeLogFilter::Errors, false) => "No recorded errors.",
-                        (NoticeLogFilter::Warnings, true) => "Kayıtlı uyarı yok.",
-                        (NoticeLogFilter::Warnings, false) => "No recorded warnings.",
-                        (NoticeLogFilter::All, true) => "Henüz kayıtlı bildirim yok.",
-                        (NoticeLogFilter::All, false) => "No notifications yet.",
-                    }),
-            );
-        } else {
-            for entry in filtered {
-                let (icon, accent, badge_label) = match entry.level {
-                    NoticeLevel::Error => (
-                        UiIcon::Warning,
-                        palette.danger.gpui(),
-                        if is_tr { "Hata" } else { "Error" },
-                    ),
-                    NoticeLevel::Warning => (
-                        UiIcon::Warning,
-                        palette.warning.gpui(),
-                        if is_tr { "Uyarı" } else { "Warning" },
-                    ),
-                    NoticeLevel::Success => (
-                        UiIcon::Check,
-                        palette.success.gpui(),
-                        if is_tr { "Başarılı" } else { "Success" },
-                    ),
-                    NoticeLevel::Info => (
-                        UiIcon::Info,
-                        palette.remote.gpui(),
-                        if is_tr { "Bilgi" } else { "Info" },
-                    ),
-                };
-                let time_label = gitrust_core::format_relative_timestamp(
-                    entry.timestamp_unix,
-                    now_secs,
-                    "",
-                    locale,
-                );
-                let copy_payload = entry
-                    .detail
-                    .clone()
-                    .unwrap_or_else(|| entry.summary.clone());
-                let entry_id = entry.id;
-
-                let mut card = div()
-                    .id(("notice-entry", entry_id))
-                    .w_full()
-                    .p(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(palette.card.gpui())
-                    .border_1()
-                    .border_color(if entry.level == NoticeLevel::Error {
-                        palette.danger.gpui()
-                    } else {
-                        palette.border.gpui()
-                    })
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(render_ui_icon(icon, 12.0, accent))
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(accent)
-                                            .child(badge_label),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(palette.subtle.gpui())
-                                            .child(time_label),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .id(("notice-copy", entry_id))
-                                            .px(px(5.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .bg(palette.chrome.gpui())
-                                            .border_1()
-                                            .border_color(palette.border.gpui())
-                                            .hover(|s| s.bg(palette.hover.gpui()))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(3.0))
-                                            .text_size(px(10.0))
-                                            .text_color(palette.muted.gpui())
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |_this, _, _, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(
-                                                            copy_payload.clone(),
-                                                        ),
-                                                    );
-                                                }),
-                                            )
-                                            .child(render_ui_icon(
-                                                UiIcon::Copy,
-                                                10.0,
-                                                palette.muted.gpui(),
-                                            ))
-                                            .child(if is_tr { "Kopyala" } else { "Copy" }),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("notice-dismiss", entry_id))
-                                            .px(px(4.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .hover(|s| s.bg(palette.hover.gpui()))
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.status_bar.update(cx, |bar, cx| {
-                                                        bar.remove_notice(entry_id, cx);
-                                                    });
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(render_ui_icon(
-                                                UiIcon::Close,
-                                                10.0,
-                                                palette.subtle.gpui(),
-                                            )),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .text_xs()
-                            .text_color(palette.text.gpui())
-                            .child(entry.summary),
-                    );
-
-                if let Some(detail) = entry.detail {
-                    card = card.child(
-                        div()
-                            .id(("notice-detail", entry_id))
-                            .w_full()
-                            .max_h(px(140.0))
-                            .overflow_y_scroll()
-                            .px(px(7.0))
-                            .py(px(5.0))
-                            .rounded(px(4.0))
-                            .bg(palette.chrome.gpui())
-                            .border_1()
-                            .border_color(palette.border.gpui())
-                            .font_family(crate::theme::active_code_font())
-                            .text_size(px(10.5))
-                            .text_color(palette.muted.gpui())
-                            .child(detail),
-                    );
-                }
-
-                list = list.child(card);
-            }
-        }
-
-        div()
-            .id("notice-log-backdrop")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(gpui::rgba(0x00_00_00_30))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.overlay = None;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .id("notice-log-drawer")
-                    .absolute()
-                    .bottom(px(28.0))
-                    .right(px(10.0))
-                    .w(px(540.0))
-                    .max_h(px(460.0))
-                    .p(px(12.0))
-                    .rounded(px(8.0))
-                    .bg(palette.popup.gpui())
-                    .border_1()
-                    .border_color(palette.border_strong.gpui())
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(render_ui_icon(
-                                        if error_count > 0 {
-                                            UiIcon::Warning
-                                        } else {
-                                            UiIcon::Info
-                                        },
-                                        14.0,
-                                        if error_count > 0 {
-                                            palette.danger.gpui()
-                                        } else {
-                                            palette.primary.gpui()
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::BOLD)
-                                            .text_color(palette.text.gpui())
-                                            .child(if is_tr {
-                                                "Bildirimler ve Hatalar"
-                                            } else {
-                                                "Notifications & Errors"
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("notice-log-close-btn")
-                                    .p(px(4.0))
-                                    .rounded(px(4.0))
-                                    .hover(|s| s.bg(palette.hover.gpui()))
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.overlay = None;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(render_ui_icon(
-                                        UiIcon::Close,
-                                        12.0,
-                                        palette.muted.gpui(),
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .child(filter_pill(
-                                        "notice-filter-all",
-                                        NoticeLogFilter::All,
-                                        if is_tr {
-                                            format!("Tümü ({total_count})")
-                                        } else {
-                                            format!("All ({total_count})")
-                                        },
-                                        palette.primary.gpui(),
-                                    ))
-                                    .child(filter_pill(
-                                        "notice-filter-errors",
-                                        NoticeLogFilter::Errors,
-                                        if is_tr {
-                                            format!("Hatalar ({error_count})")
-                                        } else {
-                                            format!("Errors ({error_count})")
-                                        },
-                                        palette.danger.gpui(),
-                                    ))
-                                    .child(filter_pill(
-                                        "notice-filter-warnings",
-                                        NoticeLogFilter::Warnings,
-                                        if is_tr {
-                                            format!("Uyarılar ({warning_count})")
-                                        } else {
-                                            format!("Warnings ({warning_count})")
-                                        },
-                                        palette.warning.gpui(),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .when(
-                                        filter == NoticeLogFilter::Errors && error_count > 0,
-                                        |el| {
-                                            el.child(
-                                                div()
-                                                    .id("notice-clear-errors-btn")
-                                                    .px(px(7.0))
-                                                    .py(px(3.0))
-                                                    .rounded(px(5.0))
-                                                    .bg(palette.card.gpui())
-                                                    .border_1()
-                                                    .border_color(palette.border.gpui())
-                                                    .hover(|s| s.bg(palette.hover.gpui()))
-                                                    .text_size(px(10.5))
-                                                    .text_color(palette.danger.gpui())
-                                                    .cursor_pointer()
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(|this, _, _, cx| {
-                                                            this.status_bar.update(
-                                                                cx,
-                                                                |bar, cx| {
-                                                                    bar.clear_errors(cx);
-                                                                },
-                                                            );
-                                                            cx.notify();
-                                                        }),
-                                                    )
-                                                    .child(if is_tr {
-                                                        "Hataları Temizle"
-                                                    } else {
-                                                        "Clear Errors"
-                                                    }),
-                                            )
-                                        },
-                                    )
-                                    .when(total_count > 0, |el| {
-                                        el.child(
-                                            div()
-                                                .id("notice-clear-all-btn")
-                                                .px(px(7.0))
-                                                .py(px(3.0))
-                                                .rounded(px(5.0))
-                                                .bg(palette.card.gpui())
-                                                .border_1()
-                                                .border_color(palette.border.gpui())
-                                                .hover(|s| s.bg(palette.hover.gpui()))
-                                                .text_size(px(10.5))
-                                                .text_color(palette.muted.gpui())
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.status_bar.update(cx, |bar, cx| {
-                                                            bar.clear_notices(cx);
-                                                        });
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(if is_tr {
-                                                    "Tümünü Temizle"
-                                                } else {
-                                                    "Clear All"
-                                                }),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(list),
-            )
-            .into_any_element()
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn render_shortcuts_dialog(cx: &mut Context<Self>) -> gpui::AnyElement {
-        let palette = active_palette();
-        let locale = active_locale();
-        let is_tr = locale == Locale::Tr;
-
-        let mut grouped: std::collections::BTreeMap<
-            &'static str,
-            Vec<&crate::keymap::ShortcutSpec>,
-        > = std::collections::BTreeMap::new();
-        for spec in crate::keymap::COCKPIT_SHORTCUTS {
-            grouped.entry(spec.category(locale)).or_default().push(spec);
-        }
-
-        let mut list = div()
-            .id("shortcuts-dialog-list")
-            .max_h(px(420.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(10.0));
-
-        for (category, specs) in grouped {
-            let mut section = div().flex().flex_col().gap(px(3.0)).child(
-                div()
-                    .text_size(px(10.5))
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .text_color(palette.primary.gpui())
-                    .child(category),
-            );
-            for spec in specs {
-                section = section.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .px(px(8.0))
-                        .py(px(3.5))
-                        .rounded(px(5.0))
-                        .bg(palette.card.gpui())
-                        .border_1()
-                        .border_color(palette.border.gpui())
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.text.gpui())
-                                .child(spec.label(locale)),
-                        )
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.5))
-                                .rounded(px(4.0))
-                                .bg(palette.chrome.gpui())
-                                .border_1()
-                                .border_color(palette.border_strong.gpui())
-                                .font_family(crate::theme::active_code_font())
-                                .text_size(px(10.5))
-                                .text_color(palette.muted.gpui())
-                                .child(spec.display_badge()),
-                        ),
-                );
-            }
-            list = list.child(section);
-        }
-
-        div()
-            .id("shortcuts-dialog-backdrop")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(gpui::rgba(0x00_00_00_88))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.overlay = None;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .w(px(540.0))
-                    .p(px(16.0))
-                    .rounded(px(10.0))
-                    .bg(palette.popup.gpui())
-                    .border_1()
-                    .border_color(palette.border_strong.gpui())
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(palette.text.gpui())
-                                    .child(if is_tr {
-                                        "Klavye Kısayolları Kılavuzu"
-                                    } else {
-                                        "Keyboard Shortcuts Guide"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("shortcuts-dlg-close")
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(5.0))
-                                    .bg(palette.card.gpui())
-                                    .border_1()
-                                    .border_color(palette.border.gpui())
-                                    .hover(|s| s.bg(palette.hover.gpui()))
-                                    .text_xs()
-                                    .text_color(palette.text.gpui())
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.overlay = None;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(if is_tr { "Kapat" } else { "Close" }),
-                            ),
-                    )
-                    .child(list),
-            )
-            .into_any_element()
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn render_about_dialog(cx: &mut Context<Self>) -> gpui::AnyElement {
-        let palette = active_palette();
-        let locale = active_locale();
-        let is_tr = locale == Locale::Tr;
-        let version = gitrust_core::CURRENT_APP_VERSION;
-        let os_arch = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-
-        div()
-            .id("about-dialog-backdrop")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(gpui::rgba(0x00_00_00_88))
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.overlay = None;
-                    cx.notify();
-                }),
-            )
-            .child(
-                div()
-                    .w(px(430.0))
-                    .p(px(18.0))
-                    .rounded(px(10.0))
-                    .bg(palette.popup.gpui())
-                    .border_1()
-                    .border_color(palette.border_strong.gpui())
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .text_color(palette.text.gpui())
-                                    .child("GitRust"),
-                            )
-                            .child(
-                                div()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(palette.select_soft.gpui())
-                                    .border_1()
-                                    .border_color(palette.active_border.gpui())
-                                    .font_family(crate::theme::active_code_font())
-                                    .text_xs()
-                                    .text_color(palette.primary.gpui())
-                                    .child(format!("v{version}")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.muted.gpui())
-                            .child(if is_tr {
-                                "GPU hızlandırmalı, %100 güvenli Rust (unsafe_code = \"forbid\") + GPUI masaüstü Git istemcisi."
-                            } else {
-                                "GPU-accelerated native Rust (unsafe_code = \"forbid\") + GPUI desktop Git client."
-                            }),
-                    )
-                    .child(
-                        div()
-                            .p(px(10.0))
-                            .rounded(px(6.0))
-                            .bg(palette.card.gpui())
-                            .border_1()
-                            .border_color(palette.border.gpui())
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .text_xs()
-                            .text_color(palette.muted.gpui())
-                            .child(format!("Platform: {os_arch}"))
-                            .child(format!(
-                                "{}: MIT",
-                                if is_tr { "Lisans" } else { "License" }
-                            ))
-                            .child(if is_tr {
-                                "Özellikler: 3-Way Conflict Resolver, Interactive Rebase, Patch Shelf, GitHub PR/CI, LFS & Submodules"
-                            } else {
-                                "Features: 3-Way Conflict Resolver, Interactive Rebase, Patch Shelf, GitHub PR/CI, LFS & Submodules"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("about-dlg-updates")
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(palette.card.gpui())
-                                    .border_1()
-                                    .border_color(palette.border.gpui())
-                                    .hover(|s| s.bg(palette.hover.gpui()))
-                                    .text_xs()
-                                    .text_color(palette.text.gpui())
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.open_update_dialog(cx);
-                                        }),
-                                    )
-                                    .child(if is_tr {
-                                        "Güncellemeleri Denetle"
-                                    } else {
-                                        "Check for Updates"
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("about-dlg-close")
-                                    .px(px(12.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .bg(palette.primary.gpui())
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.primary_text.gpui())
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.overlay = None;
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(if is_tr { "Tamam" } else { "OK" }),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
 }
 
 #[cfg(feature = "gui")]
@@ -3938,10 +2115,18 @@ impl Render for CockpitWorkspace {
         let palette = active_palette();
         let viewport_width: f32 = window.bounds().size.width.into();
         let effective = self.layout.effective_for_width(viewport_width);
+        let panel_vis = compute_panel_visibility(
+            effective,
+            self.rail_tab,
+            self.center_tab,
+            !self.repos.is_empty(),
+            self.diff_fullscreen,
+        );
+        self.sync_modal_focus_trap(window, cx);
 
         let top_bar = self.render_top_chrome_bar(window, cx);
         let rail = self.render_activity_rail(window, cx);
-        let left_sidebar = if effective.show_sidebar && self.rail_tab != ActivityRailTab::Settings {
+        let left_sidebar = if panel_vis.sidebar_visible {
             Some(self.render_left_sidebar(effective, window, cx))
         } else {
             None
@@ -3982,12 +2167,7 @@ impl Render for CockpitWorkspace {
                 }),
             );
 
-        let inspector_relevant = self.rail_tab != ActivityRailTab::Settings
-            && matches!(
-                self.center_tab,
-                CenterTab::Log | CenterTab::CommitDiff | CenterTab::FileHistory
-            );
-        let active_inspector_dock = if inspector_relevant {
+        let active_inspector_dock = if panel_vis.inspector_visible {
             effective.inspector_dock
         } else {
             InspectorDock::Hidden
@@ -4024,7 +2204,18 @@ impl Render for CockpitWorkspace {
 
         let recovery_banner = self.render_in_progress_recovery_banner(cx);
         let progress_banner = self.render_remote_progress_banner(cx);
-        let overlay = self.render_active_overlay(window, cx);
+        let overlay = self.render_active_overlay(window, cx).map(|overlay_el| {
+            div()
+                .id("modal-overlay-focus-trap")
+                .key_context("ModalOverlay")
+                .track_focus(&self.modal_focus_handle)
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .on_key_down(cx.listener(Self::handle_modal_key_down))
+                .child(overlay_el)
+        });
 
         div()
             .key_context("CockpitWorkspace")
@@ -4035,56 +2226,108 @@ impl Render for CockpitWorkspace {
             .flex()
             .flex_col()
             .overflow_hidden()
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                let key = &ev.keystroke;
+                if this.overlay.is_none()
+                    && (key.modifiers.control || key.modifiers.platform)
+                    && key.key.as_str() == "f"
+                    && matches!(this.center_tab, CenterTab::Changes | CenterTab::CommitDiff)
+                {
+                    this.open_diff_search(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             // Global action bindings
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
-                this.open_quick_picker(QuickPickerKind::CommandPalette, window, cx);
+                if this.overlay.is_none()
+                    || matches!(this.overlay, Some(ActiveOverlay::QuickPicker { .. }))
+                {
+                    this.open_quick_picker(QuickPickerKind::CommandPalette, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenRepoPicker, window, cx| {
-                this.open_quick_picker(QuickPickerKind::RepoPicker, window, cx);
+                if this.overlay.is_none()
+                    || matches!(this.overlay, Some(ActiveOverlay::QuickPicker { .. }))
+                {
+                    this.open_quick_picker(QuickPickerKind::RepoPicker, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenBranchPicker, window, cx| {
-                this.open_quick_picker(QuickPickerKind::BranchPicker, window, cx);
+                if this.overlay.is_none()
+                    || matches!(this.overlay, Some(ActiveOverlay::QuickPicker { .. }))
+                {
+                    this.open_quick_picker(QuickPickerKind::BranchPicker, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &FocusChanges, window, cx| {
-                this.execute_command(CommandId::FocusChanges, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::FocusChanges, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenPushDialog, window, cx| {
-                this.execute_command(CommandId::PushActive, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::PushActive, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &FocusLog, window, cx| {
-                this.execute_command(CommandId::FocusLog, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::FocusLog, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleDetachedBranches, window, cx| {
-                this.execute_command(CommandId::ToggleDetachedBranches, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::ToggleDetachedBranches, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
-                this.execute_command(CommandId::ToggleSidebar, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::ToggleSidebar, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &SelectSidebarTab1, _, cx| {
-                this.select_sidebar_tab(SidebarTab::Repos, cx);
+                if this.overlay.is_none() {
+                    this.select_sidebar_tab(SidebarTab::Repos, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &SelectSidebarTab2, _, cx| {
-                this.select_sidebar_tab(SidebarTab::Changes, cx);
+                if this.overlay.is_none() {
+                    this.select_sidebar_tab(SidebarTab::Changes, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &SelectSidebarTab3, _, cx| {
-                this.select_sidebar_tab(SidebarTab::Worktrees, cx);
+                if this.overlay.is_none() {
+                    this.select_sidebar_tab(SidebarTab::Worktrees, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &SelectSidebarTab4, _, cx| {
-                this.select_sidebar_tab(SidebarTab::Stashes, cx);
+                if this.overlay.is_none() {
+                    this.select_sidebar_tab(SidebarTab::Stashes, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &SelectSidebarTab5, _, cx| {
-                this.select_sidebar_tab(SidebarTab::Prs, cx);
+                if this.overlay.is_none() {
+                    this.select_sidebar_tab(SidebarTab::Prs, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CommitStaged, window, cx| {
-                this.execute_real_commit(false, Some(window), cx);
+                if this.overlay.is_none() {
+                    this.execute_real_commit(false, Some(window), cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CommitAndPush, window, cx| {
-                this.execute_real_commit(true, Some(window), cx);
+                if this.overlay.is_none() {
+                    this.execute_real_commit(true, Some(window), cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &RenameSelected, window, cx| {
-                this.execute_command(CommandId::RenameBranch(None), window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::RenameBranch(None), window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &NavigatePrev, _, cx| {
+                if this.overlay.is_some() {
+                    return;
+                }
                 if this.center_tab == CenterTab::CommitDiff {
                     this.step_commit_diff_file(-1, cx);
                 } else if !this.changes.working_files.is_empty() {
@@ -4093,6 +2336,9 @@ impl Render for CockpitWorkspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &NavigateNext, _, cx| {
+                if this.overlay.is_some() {
+                    return;
+                }
                 if this.center_tab == CenterTab::CommitDiff {
                     this.step_commit_diff_file(1, cx);
                 } else if !this.changes.working_files.is_empty() {
@@ -4110,43 +2356,69 @@ impl Render for CockpitWorkspace {
                 this.adjust_zoom(None, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleInspectorDock, _, cx| {
-                this.toggle_inspector_dock(cx);
+                if this.overlay.is_none() {
+                    this.toggle_inspector_dock(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CycleTheme, window, cx| {
-                this.execute_command(CommandId::CycleTheme, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::CycleTheme, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleHighContrast, window, cx| {
-                this.execute_command(CommandId::ToggleHighContrast, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::ToggleHighContrast, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleLocale, window, cx| {
-                this.execute_command(CommandId::ToggleLocale, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::ToggleLocale, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenAddRepo, window, cx| {
-                this.execute_command(CommandId::OpenAddRepoDialog, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::OpenAddRepoDialog, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenInitRepo, window, cx| {
-                this.execute_command(CommandId::OpenInitRepoDialog, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::OpenInitRepoDialog, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenCloneRepo, window, cx| {
-                this.execute_command(CommandId::OpenCloneRepoDialog, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::OpenCloneRepoDialog, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                this.execute_command(CommandId::OpenSettings, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::OpenSettings, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &FetchActive, window, cx| {
-                this.execute_command(CommandId::FetchActive, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::FetchActive, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &PullActive, window, cx| {
-                this.execute_command(CommandId::PullActive, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::PullActive, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenShortcutsDialog, window, cx| {
-                this.execute_command(CommandId::OpenShortcutsDialog, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::OpenShortcutsDialog, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenAboutDialog, window, cx| {
-                this.execute_command(CommandId::OpenAboutDialog, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::OpenAboutDialog, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| {
-                this.execute_command(CommandId::CheckForUpdates, window, cx);
+                if this.overlay.is_none() {
+                    this.execute_command(CommandId::CheckForUpdates, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &FocusNextZone, window, cx| {
                 if this.overlay.is_none() {
@@ -4164,7 +2436,11 @@ impl Render for CockpitWorkspace {
                 }
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
-                if this.overlay.take().is_some() {
+                if this.take_overlay().is_some() {
+                    this.focus_handle.focus(window, cx);
+                    cx.notify();
+                } else if this.diff_search_open {
+                    this.diff_search_open = false;
                     this.focus_handle.focus(window, cx);
                     cx.notify();
                 } else if this.focus_order.ring_visible {
@@ -4238,5 +2514,428 @@ impl Render for CockpitWorkspace {
             .child(self.status_bar.clone())
             // 4. Floating overlays (Command Palette, Pickers, Context Menu, Confirm Dialog)
             .when_some(overlay, ParentElement::child)
+    }
+}
+
+/// Computes effective focus-ring panel visibility matching `CockpitWorkspace::render`.
+#[cfg(any(feature = "gui", test))]
+pub(crate) fn compute_panel_visibility(
+    effective: crate::workspace::model::EffectiveLayout,
+    rail_tab: crate::workspace::model::ActivityRailTab,
+    center_tab: crate::workspace::model::CenterTab,
+    has_repos: bool,
+    diff_fullscreen: bool,
+) -> crate::a11y::FocusPanelVisibility {
+    let in_settings = rail_tab == crate::workspace::model::ActivityRailTab::Settings;
+    let fullscreen_diff = diff_fullscreen
+        && matches!(
+            center_tab,
+            crate::workspace::model::CenterTab::Changes
+                | crate::workspace::model::CenterTab::CommitDiff
+        );
+    let sidebar_visible = effective.show_sidebar && !in_settings && !fullscreen_diff;
+    let center_tabs_visible =
+        !in_settings && (has_repos || center_tab == crate::workspace::model::CenterTab::PrDiff);
+    let inspector_relevant = !in_settings
+        && !fullscreen_diff
+        && matches!(
+            center_tab,
+            crate::workspace::model::CenterTab::Log
+                | crate::workspace::model::CenterTab::CommitDiff
+                | crate::workspace::model::CenterTab::FileHistory
+        );
+    let inspector_visible = inspector_relevant
+        && effective.inspector_dock != crate::workspace::model::InspectorDock::Hidden;
+    crate::a11y::FocusPanelVisibility {
+        sidebar_visible,
+        center_tabs_visible,
+        inspector_visible,
+    }
+}
+
+#[cfg(any(feature = "gui", test))]
+struct WatchWakeInner {
+    dirty: bool,
+    sender_count: usize,
+    waker: Option<std::task::Waker>,
+}
+
+/// Bounded(1) coalescing sender that wakes the async UI refresh listener immediately when
+/// filesystem or auto-fetch events arrive, without any idle polling timer.
+#[cfg(any(feature = "gui", test))]
+pub(crate) struct WatchWakeSender {
+    inner: Arc<Mutex<WatchWakeInner>>,
+}
+
+#[cfg(any(feature = "gui", test))]
+impl WatchWakeSender {
+    pub(crate) fn notify(&self) {
+        let waker = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.dirty = true;
+            guard.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+#[cfg(any(feature = "gui", test))]
+impl Clone for WatchWakeSender {
+    fn clone(&self) -> Self {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.sender_count += 1;
+        drop(guard);
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+#[cfg(any(feature = "gui", test))]
+impl Drop for WatchWakeSender {
+    fn drop(&mut self) {
+        let waker = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.sender_count = guard.sender_count.saturating_sub(1);
+            if guard.sender_count == 0 {
+                guard.waker.take()
+            } else {
+                None
+            }
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+#[cfg(any(feature = "gui", test))]
+pub(crate) struct WatchWakeReceiver {
+    inner: Arc<Mutex<WatchWakeInner>>,
+}
+
+#[cfg(any(feature = "gui", test))]
+impl WatchWakeReceiver {
+    pub(crate) fn recv(&mut self) -> impl std::future::Future<Output = bool> + '_ {
+        std::future::poll_fn(|cx| {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.dirty {
+                guard.dirty = false;
+                return std::task::Poll::Ready(true);
+            }
+            if guard.sender_count == 0 {
+                return std::task::Poll::Ready(false);
+            }
+            guard.waker = Some(cx.waker().clone());
+            std::task::Poll::Pending
+        })
+    }
+}
+
+#[cfg(any(feature = "gui", test))]
+pub(crate) fn watch_wake_channel() -> (WatchWakeSender, WatchWakeReceiver) {
+    let inner = Arc::new(Mutex::new(WatchWakeInner {
+        dirty: false,
+        sender_count: 1,
+        waker: None,
+    }));
+    (
+        WatchWakeSender {
+            inner: Arc::clone(&inner),
+        },
+        WatchWakeReceiver { inner },
+    )
+}
+
+#[cfg(any(feature = "gui", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LayoutCommandEffect {
+    pub(crate) persist_layout: bool,
+    pub(crate) ensure_working_diff_loaded: bool,
+}
+
+/// Pure reducer for navigation and layout commands dispatched by [`CockpitWorkspace::execute_command`].
+///
+/// Returns `Some(effect)` when `cmd` is fully handled by mutating workspace navigation/layout
+/// state, or `None` for commands that require asynchronous Git I/O or modal dialogs.
+#[cfg(any(feature = "gui", test))]
+pub(crate) fn apply_layout_or_nav_command(
+    cmd: &CommandId,
+    rail_tab: &mut crate::workspace::model::ActivityRailTab,
+    center_tab: &mut crate::workspace::model::CenterTab,
+    sidebar_tab: &mut crate::workspace::model::SidebarTab,
+    layout: &mut crate::workspace::model::WorkspaceLayoutState,
+) -> Option<LayoutCommandEffect> {
+    use crate::workspace::model::{ActivityRailTab, CenterTab, InspectorDock, SidebarTab};
+
+    match cmd {
+        CommandId::FocusChanges => {
+            *rail_tab = ActivityRailTab::Git;
+            *sidebar_tab = SidebarTab::Changes;
+            *center_tab = CenterTab::Changes;
+            Some(LayoutCommandEffect {
+                persist_layout: false,
+                ensure_working_diff_loaded: true,
+            })
+        }
+        CommandId::FocusLog => {
+            *rail_tab = ActivityRailTab::Git;
+            *center_tab = CenterTab::Log;
+            Some(LayoutCommandEffect {
+                persist_layout: false,
+                ensure_working_diff_loaded: false,
+            })
+        }
+        CommandId::ToggleSidebar => {
+            layout.sidebar_visible = !layout.sidebar_visible;
+            Some(LayoutCommandEffect {
+                persist_layout: true,
+                ensure_working_diff_loaded: false,
+            })
+        }
+        CommandId::ToggleDetachedBranches => {
+            layout.branches_detached_in_log = !layout.branches_detached_in_log;
+            Some(LayoutCommandEffect {
+                persist_layout: true,
+                ensure_working_diff_loaded: false,
+            })
+        }
+        CommandId::ToggleInspectorDock => {
+            layout.inspector_dock = match layout.inspector_dock {
+                InspectorDock::Right => InspectorDock::Bottom,
+                InspectorDock::Bottom | InspectorDock::Hidden => InspectorDock::Right,
+            };
+            Some(LayoutCommandEffect {
+                persist_layout: true,
+                ensure_working_diff_loaded: false,
+            })
+        }
+        CommandId::OpenSettings => {
+            *rail_tab = ActivityRailTab::Settings;
+            Some(LayoutCommandEffect {
+                persist_layout: false,
+                ensure_working_diff_loaded: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::model::{
+        ActivityRailTab, CenterTab, InspectorDock, SidebarTab, WorkspaceLayoutState,
+    };
+
+    #[test]
+    fn apply_layout_or_nav_command_dispatches_navigation_and_layout_toggles() {
+        let mut rail = ActivityRailTab::Settings;
+        let mut center = CenterTab::CommitDiff;
+        let mut sidebar = SidebarTab::Repos;
+        let mut layout = WorkspaceLayoutState::default();
+
+        // FocusChanges switches rail to Git, sidebar to Changes, center to Changes, and requests diff load.
+        let eff = apply_layout_or_nav_command(
+            &CommandId::FocusChanges,
+            &mut rail,
+            &mut center,
+            &mut sidebar,
+            &mut layout,
+        )
+        .expect("FocusChanges handled");
+        assert_eq!(rail, ActivityRailTab::Git);
+        assert_eq!(sidebar, SidebarTab::Changes);
+        assert_eq!(center, CenterTab::Changes);
+        assert!(!eff.persist_layout);
+        assert!(eff.ensure_working_diff_loaded);
+
+        // ToggleSidebar flips visibility and requests persistence.
+        let before_sidebar = layout.sidebar_visible;
+        let eff = apply_layout_or_nav_command(
+            &CommandId::ToggleSidebar,
+            &mut rail,
+            &mut center,
+            &mut sidebar,
+            &mut layout,
+        )
+        .expect("ToggleSidebar handled");
+        assert_eq!(layout.sidebar_visible, !before_sidebar);
+        assert!(eff.persist_layout);
+
+        // ToggleInspectorDock cycles Right -> Bottom -> Right, and Hidden -> Right.
+        layout.inspector_dock = InspectorDock::Right;
+        let _ = apply_layout_or_nav_command(
+            &CommandId::ToggleInspectorDock,
+            &mut rail,
+            &mut center,
+            &mut sidebar,
+            &mut layout,
+        );
+        assert_eq!(layout.inspector_dock, InspectorDock::Bottom);
+        let _ = apply_layout_or_nav_command(
+            &CommandId::ToggleInspectorDock,
+            &mut rail,
+            &mut center,
+            &mut sidebar,
+            &mut layout,
+        );
+        assert_eq!(layout.inspector_dock, InspectorDock::Right);
+        layout.inspector_dock = InspectorDock::Hidden;
+        let _ = apply_layout_or_nav_command(
+            &CommandId::ToggleInspectorDock,
+            &mut rail,
+            &mut center,
+            &mut sidebar,
+            &mut layout,
+        );
+        assert_eq!(layout.inspector_dock, InspectorDock::Right);
+
+        // ToggleDetachedBranches flips detached branch column flag.
+        let before_det = layout.branches_detached_in_log;
+        let _ = apply_layout_or_nav_command(
+            &CommandId::ToggleDetachedBranches,
+            &mut rail,
+            &mut center,
+            &mut sidebar,
+            &mut layout,
+        );
+        assert_eq!(layout.branches_detached_in_log, !before_det);
+
+        // OpenSettings switches rail; FocusLog returns to Git/Log.
+        let _ = apply_layout_or_nav_command(
+            &CommandId::OpenSettings,
+            &mut rail,
+            &mut center,
+            &mut sidebar,
+            &mut layout,
+        );
+        assert_eq!(rail, ActivityRailTab::Settings);
+        let _ = apply_layout_or_nav_command(
+            &CommandId::FocusLog,
+            &mut rail,
+            &mut center,
+            &mut sidebar,
+            &mut layout,
+        );
+        assert_eq!(rail, ActivityRailTab::Git);
+        assert_eq!(center, CenterTab::Log);
+
+        // Non-layout async commands return None so execute_command handles them directly.
+        assert_eq!(
+            apply_layout_or_nav_command(
+                &CommandId::FetchActive,
+                &mut rail,
+                &mut center,
+                &mut sidebar,
+                &mut layout,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn compute_panel_visibility_matches_settings_empty_and_diff_tabs() {
+        let layout = WorkspaceLayoutState::default();
+        let wide = layout.effective_for_width(1440.0);
+
+        let log_vis =
+            compute_panel_visibility(wide, ActivityRailTab::Git, CenterTab::Log, true, false);
+        assert!(log_vis.sidebar_visible);
+        assert!(log_vis.center_tabs_visible);
+        assert!(log_vis.inspector_visible);
+
+        // Changes tab hides the commit inspector.
+        let changes_vis =
+            compute_panel_visibility(wide, ActivityRailTab::Git, CenterTab::Changes, true, false);
+        assert!(changes_vis.sidebar_visible);
+        assert!(changes_vis.center_tabs_visible);
+        assert!(!changes_vis.inspector_visible);
+
+        // Fullscreen working diff hides sidebar & inspector while keeping Changes active.
+        let fullscreen_vis =
+            compute_panel_visibility(wide, ActivityRailTab::Git, CenterTab::Changes, true, true);
+        assert!(!fullscreen_vis.sidebar_visible);
+        assert!(fullscreen_vis.center_tabs_visible);
+        assert!(!fullscreen_vis.inspector_visible);
+
+        // Settings rail hides sidebar, center tabs, and inspector.
+        let settings_vis =
+            compute_panel_visibility(wide, ActivityRailTab::Settings, CenterTab::Log, true, false);
+        assert!(!settings_vis.sidebar_visible);
+        assert!(!settings_vis.center_tabs_visible);
+        assert!(!settings_vis.inspector_visible);
+
+        // Empty workspace hides center tabs (except PrDiff).
+        let empty_vis =
+            compute_panel_visibility(wide, ActivityRailTab::Git, CenterTab::Log, false, false);
+        assert!(empty_vis.sidebar_visible);
+        assert!(!empty_vis.center_tabs_visible);
+    }
+
+    #[test]
+    fn watch_wake_channel_coalesces_signals_and_wakes_on_drop() {
+        use std::pin::pin;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let (tx, mut rx) = watch_wake_channel();
+        let tx2 = tx.clone();
+
+        // Multiple signals coalesce into a single wakeup (bounded(1)).
+        tx.notify();
+        tx2.notify();
+        tx.notify();
+
+        let wake_counter = Arc::new(CountWake(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wake_counter));
+        let mut cx = Context::from_waker(&waker);
+
+        {
+            let mut fut = pin!(rx.recv());
+            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(true));
+        }
+
+        // Next recv parks cleanly until a new notify arrives.
+        {
+            let mut fut = pin!(rx.recv());
+            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+            assert_eq!(wake_counter.0.load(Ordering::SeqCst), 0);
+
+            tx2.notify();
+            assert_eq!(wake_counter.0.load(Ordering::SeqCst), 1);
+            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(true));
+        }
+
+        // Dropping only one sender does not close the channel; dropping the last closes and wakes.
+        drop(tx2);
+        {
+            let mut fut = pin!(rx.recv());
+            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Pending);
+            drop(tx);
+            assert_eq!(wake_counter.0.load(Ordering::SeqCst), 2);
+            assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(false));
+        }
     }
 }

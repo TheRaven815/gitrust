@@ -82,8 +82,10 @@ impl CockpitWorkspace {
                             .when(active.as_ref() == Some(&worktree.path), |el| {
                                 el.bg(palette.select_soft.gpui())
                             })
-                            .hover(|el| el.bg(palette.hover.gpui()))
-                            .cursor_pointer()
+                            .when(!unavailable, |el| {
+                                el.hover(|el| el.bg(palette.hover.gpui())).cursor_pointer()
+                            })
+                            .when(unavailable, |el| el.opacity(0.65))
                             .on_click(cx.listener(move |ws, _, window, cx| {
                                 if !unavailable {
                                     ws.execute_command(
@@ -201,10 +203,19 @@ impl CockpitWorkspace {
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
                                     .flex_shrink_0()
                                     .text_size(px(10.0))
                                     .text_color(palette.muted.gpui())
                                     .font_family(crate::theme::active_code_font())
+                                    .children(worktree.is_prunable.then_some(if tr {
+                                        "Eksik"
+                                    } else {
+                                        "Missing"
+                                    }))
+                                    .children(worktree.is_bare.then_some("Bare"))
                                     .children(worktree.is_main.then_some(if tr {
                                         "Ana"
                                     } else {
@@ -242,18 +253,16 @@ impl CockpitWorkspace {
                 format!("{prunable} worktree eksik; eski kayıtlar temizlenebilir.")
             } else { format!("{prunable} worktree path(s) are missing. Prune to clear stale entries.") })))
             .when(count == 0, |el| el.child(div().p(px(7.0)).text_xs().text_color(palette.muted.gpui()).child(if tr { "Gösterilecek worktree yok" } else { "No matching worktrees" })))
-            .child(div().flex_1().min_h_0().child(rows))
+            .child(self.wrap_virtual_list_scrollbar(
+                "worktree-board-scrollbar",
+                &self.worktrees.list_state,
+                rows,
+                37.0,
+                cx,
+            ))
     }
 }
 
 fn action(id: CommandId, label: &str, danger: bool) -> ContextMenuItem {
-    ContextMenuItem::Action {
-        id,
-        label: label.into(),
-        shortcut: None,
-        danger,
-        enabled: true,
-        subtitle: None,
-        checked: None,
-    }
+    ContextMenuItem::action(id, label, None, danger)
 }

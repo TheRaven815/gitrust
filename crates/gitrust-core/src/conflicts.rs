@@ -6,15 +6,21 @@
 //! resolution actions including binary and modify/delete conflicts.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
-use crate::platform::{resolve_nofollow_leaf, strip_verbatim_prefix};
+use crate::platform::{
+    is_symlink_or_reparse, resolve_nofollow_leaf, resolve_path_no_symlink_ancestors,
+    strip_verbatim_prefix,
+};
 use crate::runtime::repo_write_lock;
-use crate::worktree::resolve_git_dirs;
+use crate::worktree::{ResolvedGitDirs, resolve_git_dirs};
+
+static MERGE_BOTH_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Directory name under `<git_dir>` storing persistent interactive rebase messages and editor
 /// script across multi-step conflict pauses and app restarts.
@@ -72,10 +78,25 @@ pub struct ConflictBlock {
     pub has_crlf: bool,
 }
 
-/// Detects whether a repository uses Git's `reftable` ref storage backend (zero subprocess).
+/// Detects whether a repository (including linked worktrees via `commondir`) uses Git's
+/// `reftable` ref storage backend (zero subprocess).
 pub fn is_reftable_repo(git_dir: &Path) -> bool {
     if git_dir.join("reftable").is_dir() {
         return true;
+    }
+    if let Ok(common_rel) = std::fs::read_to_string(git_dir.join("commondir")) {
+        let trimmed = common_rel.trim();
+        if !trimmed.is_empty() {
+            let rel_path = Path::new(trimmed);
+            let common_dir = if rel_path.is_absolute() {
+                rel_path.to_path_buf()
+            } else {
+                git_dir.join(rel_path)
+            };
+            if common_dir.join("reftable").is_dir() {
+                return true;
+            }
+        }
     }
     if let Ok(head) = std::fs::read_to_string(git_dir.join("HEAD"))
         && head.trim() == "ref: refs/heads/.invalid"
@@ -83,6 +104,10 @@ pub fn is_reftable_repo(git_dir: &Path) -> bool {
         return true;
     }
     false
+}
+
+pub(crate) fn is_reftable_repo_with_dirs(dirs: &ResolvedGitDirs) -> bool {
+    dirs.common_dir.join("reftable").is_dir() || is_reftable_repo(&dirs.git_dir)
 }
 
 /// Parses all unresolved standard Git (`merge` and `diff3`) conflict blocks in `content`.
@@ -207,9 +232,18 @@ pub fn resolve_next_conflict_block(content: &str, choice: BlockSideChoice) -> Co
     resolve_conflict_block(content, 0, choice)
 }
 
-/// Returns `true` if `content` still contains unresolved standard Git conflict markers.
+fn is_conflict_marker_line(line: &str) -> bool {
+    line == "<<<<<<<"
+        || line.starts_with("<<<<<<< ")
+        || line == "======="
+        || line == ">>>>>>>"
+        || line.starts_with(">>>>>>> ")
+}
+
+/// Returns `true` if `content` still contains unresolved or partial standard Git conflict markers
+/// (including single stray `<<<<<<<`, `=======`, or `>>>>>>>` lines).
 pub fn has_conflict_markers(content: &str) -> bool {
-    !unresolved_conflict_blocks(content).is_empty()
+    content.lines().any(is_conflict_marker_line)
 }
 
 /// Kind of interrupted multi-step Git operation currently active in `<git_dir>`.
@@ -319,15 +353,16 @@ pub enum OpRecoveryOutcome {
     StillConflicted(InProgressOpState),
 }
 
-fn resolve_pseudo_ref_oid(worktree_root: &Path, git_dir: &Path, name: &str) -> Option<String> {
-    if !is_reftable_repo(git_dir) {
+fn resolve_pseudo_ref_oid(dirs: &ResolvedGitDirs, name: &str) -> Option<String> {
+    let git_dir = &dirs.git_dir;
+    if !is_reftable_repo_with_dirs(dirs) {
         let p = git_dir.join(name);
         if p.is_file() {
             return read_trimmed_file(&p);
         }
         return None;
     }
-    let out = GitCommand::in_repo(worktree_root)
+    let out = GitCommand::in_repo(&dirs.worktree_root)
         .anchored_git_dir(git_dir)
         .read_only()
         .args(["rev-parse", "--verify", "--quiet", name])
@@ -346,12 +381,18 @@ fn resolve_pseudo_ref_oid(worktree_root: &Path, git_dir: &Path, name: &str) -> O
 /// or `UnmergedIndex` (`rebase --autostash` / `git apply --3way`) state.
 pub fn detect_in_progress_op(repo_root: &Path) -> CoreResult<Option<InProgressOpState>> {
     let dirs = resolve_git_dirs(repo_root)?;
-    let git_dir = &dirs.git_dir;
-    let conflicted_files = list_conflicted_files(&dirs.worktree_root)?;
+    detect_in_progress_op_with_dirs(&dirs)
+}
 
-    let merge_head = resolve_pseudo_ref_oid(&dirs.worktree_root, git_dir, "MERGE_HEAD");
-    let cp_head = resolve_pseudo_ref_oid(&dirs.worktree_root, git_dir, "CHERRY_PICK_HEAD");
-    let rev_head = resolve_pseudo_ref_oid(&dirs.worktree_root, git_dir, "REVERT_HEAD");
+pub(crate) fn detect_in_progress_op_with_dirs(
+    dirs: &ResolvedGitDirs,
+) -> CoreResult<Option<InProgressOpState>> {
+    let git_dir = &dirs.git_dir;
+    let conflicted_files = list_conflicted_files_with_dirs(dirs)?;
+
+    let merge_head = resolve_pseudo_ref_oid(dirs, "MERGE_HEAD");
+    let cp_head = resolve_pseudo_ref_oid(dirs, "CHERRY_PICK_HEAD");
+    let rev_head = resolve_pseudo_ref_oid(dirs, "REVERT_HEAD");
 
     let kind = if git_dir.join("rebase-merge").is_dir() {
         Some(InProgressOpKind::RebaseMerge)
@@ -396,28 +437,28 @@ pub fn detect_in_progress_op(repo_root: &Path) -> CoreResult<Option<InProgressOp
         }
         InProgressOpKind::Merge => {
             let incoming = merge_head.map(|s| s.chars().take(7).collect::<String>());
-            (None, None, current_head_short(repo_root), incoming)
+            (None, None, current_head_short(&dirs.worktree_root), incoming)
         }
         InProgressOpKind::SquashMerge => (
             None,
             None,
-            current_head_short(repo_root),
+            current_head_short(&dirs.worktree_root),
             Some("squash".to_string()),
         ),
         InProgressOpKind::CherryPick => {
             let incoming = cp_head.map(|s| s.chars().take(7).collect::<String>());
             let (cur, tot) = sequencer_step_counts(git_dir);
-            (cur, tot, current_head_short(repo_root), incoming)
+            (cur, tot, current_head_short(&dirs.worktree_root), incoming)
         }
         InProgressOpKind::Revert => {
             let incoming = rev_head.map(|s| s.chars().take(7).collect::<String>());
             let (cur, tot) = sequencer_step_counts(git_dir);
-            (cur, tot, current_head_short(repo_root), incoming)
+            (cur, tot, current_head_short(&dirs.worktree_root), incoming)
         }
         InProgressOpKind::UnmergedIndex => (
             None,
             None,
-            current_head_short(repo_root),
+            current_head_short(&dirs.worktree_root),
             Some("unmerged".to_string()),
         ),
     };
@@ -435,10 +476,24 @@ pub fn detect_in_progress_op(repo_root: &Path) -> CoreResult<Option<InProgressOp
 /// Lists all currently unmerged (conflicted) paths in the Git index.
 pub fn list_conflicted_files(repo_root: &Path) -> CoreResult<Vec<String>> {
     let out = GitCommand::in_repo(repo_root)
+        .read_only()
         .args(["diff", "--name-only", "--diff-filter=U", "-z"])
         .output()?;
+    Ok(parse_conflicted_files_stdout(&out))
+}
+
+pub(crate) fn list_conflicted_files_with_dirs(dirs: &ResolvedGitDirs) -> CoreResult<Vec<String>> {
+    let out = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only()
+        .args(["diff", "--name-only", "--diff-filter=U", "-z"])
+        .output()?;
+    Ok(parse_conflicted_files_stdout(&out))
+}
+
+fn parse_conflicted_files_stdout(out: &crate::git_cli::GitOutput) -> Vec<String> {
     if !out.success() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
     let mut files: Vec<String> = out
         .stdout
@@ -448,7 +503,7 @@ pub fn list_conflicted_files(repo_root: &Path) -> CoreResult<Vec<String>> {
         .collect();
     files.sort();
     files.dedup();
-    Ok(files)
+    files
 }
 
 /// Loads stage 1 (`Base`), stage 2 (`Yours`), stage 3 (`Theirs`), and working-tree content for a
@@ -595,8 +650,16 @@ fn update_index_exact_entry(
     Ok(())
 }
 
+fn checkout_index_entry(worktree_root: &Path, git_dir: &Path, rel_path: &str) -> CoreResult<()> {
+    GitCommand::in_repo(worktree_root)
+        .anchored_git_dir(git_dir)
+        .args(["checkout-index", "-f", "--", rel_path])
+        .run_checked()?;
+    Ok(())
+}
+
 /// Applies the selected resolution strategy to `rel_path` and marks it resolved in the Git index,
-/// preserving `100755` executable mode and `160000` submodule entries.
+/// preserving `100755` executable mode, `120000` symbolic links, and `160000` submodule entries.
 #[allow(clippy::too_many_lines)]
 pub fn resolve_conflict(
     repo_root: &Path,
@@ -619,11 +682,19 @@ pub fn resolve_conflict(
     let preserve_exec = stage_entries
         .iter()
         .any(|(s, m, _)| (*s == 2 || *s == 3) && m == "100755");
+    let has_symlink_stage = stage_entries.iter().any(|(_, m, _)| m == "120000");
+    let both_sides_symlink = {
+        let s2 = stage_entry(2).map(|(m, _)| m);
+        let s3 = stage_entry(3).map(|(m, _)| m);
+        matches!((s2, s3), (Some("120000"), Some("120000") | None) | (None, Some("120000")))
+    };
 
-    let full_path = resolve_nofollow_leaf(&dirs.worktree_root, rel_path)?;
+    // Always validate that no ancestor directory is a symlink/junction. Leaf-level symlink checks
+    // are enforced per-arm below so tracked `120000` symlink conflicts can be resolved safely.
+    let leaf_path = resolve_path_no_symlink_ancestors(&dirs.worktree_root, rel_path)?;
     match resolution {
         ConflictResolution::DeleteFile => {
-            let _ = std::fs::remove_file(&full_path);
+            let _ = std::fs::remove_file(&leaf_path);
             GitCommand::in_repo(&dirs.worktree_root)
                 .anchored_git_dir(&dirs.git_dir)
                 .args(["rm", "-f", "--", rel_path])
@@ -631,13 +702,34 @@ pub fn resolve_conflict(
             return Ok(());
         }
         ConflictResolution::AcceptOurs => {
-            if let Some((mode, oid)) = stage_entry(2)
-                && mode == "160000"
-            {
-                update_index_exact_entry(&dirs.worktree_root, &dirs.git_dir, mode, oid, rel_path)?;
-                return Ok(());
+            if let Some((mode, oid)) = stage_entry(2) {
+                if mode == "160000" {
+                    update_index_exact_entry(
+                        &dirs.worktree_root,
+                        &dirs.git_dir,
+                        mode,
+                        oid,
+                        rel_path,
+                    )?;
+                    return Ok(());
+                }
+                if mode == "120000" {
+                    update_index_exact_entry(
+                        &dirs.worktree_root,
+                        &dirs.git_dir,
+                        mode,
+                        oid,
+                        rel_path,
+                    )?;
+                    checkout_index_entry(&dirs.worktree_root, &dirs.git_dir, rel_path)?;
+                    return Ok(());
+                }
             }
             if let Some(bytes) = read_index_stage_bytes(&dirs.worktree_root, 2, rel_path)? {
+                if has_symlink_stage && is_symlink_or_reparse(&leaf_path) {
+                    let _ = std::fs::remove_file(&leaf_path);
+                }
+                let full_path = resolve_nofollow_leaf(&dirs.worktree_root, rel_path)?;
                 write_file_ensuring_parent(&full_path, &bytes)?;
                 GitCommand::in_repo(&dirs.worktree_root)
                     .anchored_git_dir(&dirs.git_dir)
@@ -651,7 +743,7 @@ pub fn resolve_conflict(
                 }
             } else {
                 // Deleted on our side
-                let _ = std::fs::remove_file(&full_path);
+                let _ = std::fs::remove_file(&leaf_path);
                 GitCommand::in_repo(&dirs.worktree_root)
                     .anchored_git_dir(&dirs.git_dir)
                     .args(["rm", "-f", "--", rel_path])
@@ -660,13 +752,34 @@ pub fn resolve_conflict(
             return Ok(());
         }
         ConflictResolution::AcceptTheirs => {
-            if let Some((mode, oid)) = stage_entry(3)
-                && mode == "160000"
-            {
-                update_index_exact_entry(&dirs.worktree_root, &dirs.git_dir, mode, oid, rel_path)?;
-                return Ok(());
+            if let Some((mode, oid)) = stage_entry(3) {
+                if mode == "160000" {
+                    update_index_exact_entry(
+                        &dirs.worktree_root,
+                        &dirs.git_dir,
+                        mode,
+                        oid,
+                        rel_path,
+                    )?;
+                    return Ok(());
+                }
+                if mode == "120000" {
+                    update_index_exact_entry(
+                        &dirs.worktree_root,
+                        &dirs.git_dir,
+                        mode,
+                        oid,
+                        rel_path,
+                    )?;
+                    checkout_index_entry(&dirs.worktree_root, &dirs.git_dir, rel_path)?;
+                    return Ok(());
+                }
             }
             if let Some(bytes) = read_index_stage_bytes(&dirs.worktree_root, 3, rel_path)? {
+                if has_symlink_stage && is_symlink_or_reparse(&leaf_path) {
+                    let _ = std::fs::remove_file(&leaf_path);
+                }
+                let full_path = resolve_nofollow_leaf(&dirs.worktree_root, rel_path)?;
                 write_file_ensuring_parent(&full_path, &bytes)?;
                 GitCommand::in_repo(&dirs.worktree_root)
                     .anchored_git_dir(&dirs.git_dir)
@@ -680,7 +793,7 @@ pub fn resolve_conflict(
                 }
             } else {
                 // Deleted on their side
-                let _ = std::fs::remove_file(&full_path);
+                let _ = std::fs::remove_file(&leaf_path);
                 GitCommand::in_repo(&dirs.worktree_root)
                     .anchored_git_dir(&dirs.git_dir)
                     .args(["rm", "-f", "--", rel_path])
@@ -689,6 +802,12 @@ pub fn resolve_conflict(
             return Ok(());
         }
         ConflictResolution::AcceptBothOursFirst => {
+            if has_symlink_stage {
+                return Err(CoreError::invalid_input(format!(
+                    "cannot combine both sides for symbolic link conflict `{rel_path}`; choose Ours, Theirs, or Delete"
+                )));
+            }
+            let full_path = resolve_nofollow_leaf(&dirs.worktree_root, rel_path)?;
             let base = read_index_stage_bytes(&dirs.worktree_root, 1, rel_path)?;
             let ours =
                 read_index_stage_bytes(&dirs.worktree_root, 2, rel_path)?.unwrap_or_default();
@@ -705,6 +824,12 @@ pub fn resolve_conflict(
             write_file_ensuring_parent(&full_path, &merged)?;
         }
         ConflictResolution::AcceptBothTheirsFirst => {
+            if has_symlink_stage {
+                return Err(CoreError::invalid_input(format!(
+                    "cannot combine both sides for symbolic link conflict `{rel_path}`; choose Ours, Theirs, or Delete"
+                )));
+            }
+            let full_path = resolve_nofollow_leaf(&dirs.worktree_root, rel_path)?;
             let base = read_index_stage_bytes(&dirs.worktree_root, 1, rel_path)?;
             let ours =
                 read_index_stage_bytes(&dirs.worktree_root, 2, rel_path)?.unwrap_or_default();
@@ -726,6 +851,29 @@ pub fn resolve_conflict(
                     "resolved content for `{rel_path}` still contains conflict markers (`<<<<<<<` / `=======` / `>>>>>>>`)"
                 )));
             }
+            if both_sides_symlink {
+                let target = content.trim_end_matches(['\r', '\n']);
+                let oid = GitCommand::in_repo(&dirs.worktree_root)
+                    .anchored_git_dir(&dirs.git_dir)
+                    .args(["hash-object", "-w", "--stdin"])
+                    .stdin_bytes(target.as_bytes())
+                    .run_stdout_string()?
+                    .trim()
+                    .to_string();
+                update_index_exact_entry(
+                    &dirs.worktree_root,
+                    &dirs.git_dir,
+                    "120000",
+                    &oid,
+                    rel_path,
+                )?;
+                checkout_index_entry(&dirs.worktree_root, &dirs.git_dir, rel_path)?;
+                return Ok(());
+            }
+            if has_symlink_stage && is_symlink_or_reparse(&leaf_path) {
+                let _ = std::fs::remove_file(&leaf_path);
+            }
+            let full_path = resolve_nofollow_leaf(&dirs.worktree_root, rel_path)?;
             write_file_ensuring_parent(&full_path, content.as_bytes())?;
         }
     }
@@ -758,9 +906,9 @@ pub fn continue_in_progress_op(
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
     if kind == InProgressOpKind::SquashMerge {
-        let remaining = list_conflicted_files(&dirs.worktree_root)?;
+        let remaining = list_conflicted_files_with_dirs(&dirs)?;
         if !remaining.is_empty()
-            && let Some(state) = detect_in_progress_op(&dirs.worktree_root)?
+            && let Some(state) = detect_in_progress_op_with_dirs(&dirs)?
         {
             return Ok(OpRecoveryOutcome::StillConflicted(state));
         }
@@ -778,9 +926,9 @@ pub fn continue_in_progress_op(
     }
 
     if kind == InProgressOpKind::UnmergedIndex {
-        let remaining = list_conflicted_files(&dirs.worktree_root)?;
+        let remaining = list_conflicted_files_with_dirs(&dirs)?;
         if !remaining.is_empty()
-            && let Some(state) = detect_in_progress_op(&dirs.worktree_root)?
+            && let Some(state) = detect_in_progress_op_with_dirs(&dirs)?
         {
             return Ok(OpRecoveryOutcome::StillConflicted(state));
         }
@@ -808,7 +956,7 @@ pub fn continue_in_progress_op(
         .output()?;
 
     if out.success() {
-        if let Some(next_state) = detect_in_progress_op(&dirs.worktree_root)? {
+        if let Some(next_state) = detect_in_progress_op_with_dirs(&dirs)? {
             return Ok(OpRecoveryOutcome::StillConflicted(next_state));
         }
         if kind.is_rebase() {
@@ -817,7 +965,7 @@ pub fn continue_in_progress_op(
         return Ok(OpRecoveryOutcome::Completed);
     }
 
-    if let Some(state) = detect_in_progress_op(&dirs.worktree_root)?
+    if let Some(state) = detect_in_progress_op_with_dirs(&dirs)?
         && !state.conflicted_files.is_empty()
     {
         return Ok(OpRecoveryOutcome::StillConflicted(state));
@@ -867,7 +1015,7 @@ pub fn skip_in_progress_op(
         .output()?;
 
     if out.success() {
-        if let Some(next_state) = detect_in_progress_op(&dirs.worktree_root)? {
+        if let Some(next_state) = detect_in_progress_op_with_dirs(&dirs)? {
             return Ok(OpRecoveryOutcome::StillConflicted(next_state));
         }
         if kind.is_rebase() {
@@ -876,7 +1024,7 @@ pub fn skip_in_progress_op(
         return Ok(OpRecoveryOutcome::Completed);
     }
 
-    if let Some(state) = detect_in_progress_op(&dirs.worktree_root)?
+    if let Some(state) = detect_in_progress_op_with_dirs(&dirs)?
         && !state.conflicted_files.is_empty()
     {
         return Ok(OpRecoveryOutcome::StillConflicted(state));
@@ -976,10 +1124,12 @@ fn merge_both_three_way(
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
+    let seq = MERGE_BOTH_SEQ.fetch_add(1, Ordering::Relaxed);
     let temp_dir = std::env::temp_dir().join(format!(
-        "gitrust_merge_both_{}_{}",
+        "gitrust_merge_both_{}_{}_{}",
         std::process::id(),
-        stamp
+        stamp,
+        seq
     ));
     std::fs::create_dir_all(&temp_dir)
         .map_err(|e| CoreError::io("creating temp dir for 3-way conflict merge", e))?;
@@ -1010,9 +1160,9 @@ fn merge_both_three_way(
                 "-L",
                 "__GITRUST_CONFLICT_THEIRS__",
             ])
-            .arg(&ours_p)
-            .arg(&base_p)
-            .arg(&theirs_p)
+            .path_arg(&ours_p)
+            .path_arg(&base_p)
+            .path_arg(&theirs_p)
             .output()?;
 
         // `git merge-file` exits 0 on clean merge and 1..=127 on conflict count; >127 or <0 is error.
@@ -1046,6 +1196,7 @@ fn expand_both_conflict_blocks(merged_with_markers: &[u8], ours_first: bool) -> 
         InTheirs,
     }
 
+    let file_has_crlf = merged_with_markers.windows(2).any(|w| w == b"\r\n");
     let mut out = Vec::with_capacity(merged_with_markers.len());
     let mut ours_buf = Vec::new();
     let mut theirs_buf = Vec::new();
@@ -1086,9 +1237,19 @@ fn expand_both_conflict_blocks(merged_with_markers: &[u8], ours_first: bool) -> 
                     } else {
                         (&theirs_buf, &ours_buf)
                     };
-                    out.extend_from_slice(first);
-                    if !first.is_empty() && !first.ends_with(b"\n") && !second.is_empty() {
-                        out.push(b'\n');
+                    let first_slice = if file_has_crlf
+                        && first.ends_with(b"\n")
+                        && !first.ends_with(b"\r\n")
+                        && !second.is_empty()
+                    {
+                        &first[..first.len() - 1]
+                    } else {
+                        first.as_slice()
+                    };
+                    out.extend_from_slice(first_slice);
+                    if !first_slice.is_empty() && !first_slice.ends_with(b"\n") && !second.is_empty()
+                    {
+                        out.extend_from_slice(if file_has_crlf { b"\r\n" } else { b"\n" });
                     }
                     out.extend_from_slice(second);
                     ours_buf.clear();
@@ -1111,10 +1272,13 @@ fn combine_two_byte_sides(first: &[u8], second: &[u8]) -> Vec<u8> {
     if second.is_empty() {
         return first.to_vec();
     }
-    let mut out = Vec::with_capacity(first.len() + second.len() + 1);
+    let has_crlf = first.windows(2).any(|w| w == b"\r\n")
+        || second.windows(2).any(|w| w == b"\r\n");
+    let sep: &[u8] = if has_crlf { b"\r\n" } else { b"\n" };
+    let mut out = Vec::with_capacity(first.len() + second.len() + sep.len());
     out.extend_from_slice(first);
     if !first.ends_with(b"\n") {
-        out.push(b'\n');
+        out.extend_from_slice(sep);
     }
     out.extend_from_slice(second);
     out
@@ -1314,5 +1478,141 @@ mod tests {
         assert!(detect_in_progress_op(&repo).expect("after abort").is_none());
 
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn detects_single_partial_conflict_markers_and_reftable_common_dir_and_crlf_expansion() {
+        // Partial / single leftover conflict marker lines must be rejected.
+        assert!(has_conflict_markers("top\n<<<<<<< HEAD\nours\n=======\ntheirs\n"));
+        assert!(has_conflict_markers("top\n=======\nbottom\n"));
+        assert!(has_conflict_markers("top\n>>>>>>> feature\n"));
+        assert!(has_conflict_markers("<<<<<<<\n"));
+        assert!(!has_conflict_markers("normal\n===\n========\n"));
+
+        // Linked worktree `reftable` lives under `common_dir/reftable`, referenced via `commondir`.
+        let tmp = std::env::temp_dir().join(format!("gitrust_reftable_wt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let common = tmp.join(".git");
+        let wt_git_dir = common.join("worktrees").join("wt1");
+        std::fs::create_dir_all(common.join("reftable")).expect("mkdir reftable");
+        std::fs::create_dir_all(&wt_git_dir).expect("mkdir wt git dir");
+        std::fs::write(wt_git_dir.join("commondir"), "../..\n").expect("write commondir");
+        assert!(is_reftable_repo(&wt_git_dir));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // CRLF preservation in `expand_both_conflict_blocks` and `combine_two_byte_sides`.
+        let combined = combine_two_byte_sides(b"a\r\nb", b"c\r\nd");
+        assert_eq!(combined, b"a\r\nb\r\nc\r\nd");
+        let expanded = expand_both_conflict_blocks(
+            b"top\r\n<<<<<<< __GITRUST_CONFLICT_OURS__\nours_eof\n=======\ntheirs_eof\r\n>>>>>>> __GITRUST_CONFLICT_THEIRS__\n",
+            true,
+        );
+        assert_eq!(expanded, b"top\r\nours_eof\r\ntheirs_eof\r\n");
+    }
+
+    #[test]
+    fn resolve_conflict_preserves_symlink_120000_mode() {
+        let dir = std::env::temp_dir().join(format!("gitrust_symlink_conflict_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        GitCommand::in_repo(&dir)
+            .args(["init", "-b", "main"])
+            .run_checked()
+            .expect("init");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.email", "test@gitrust.dev"])
+            .run_checked()
+            .expect("email");
+        GitCommand::in_repo(&dir)
+            .args(["config", "user.name", "GitRust Test"])
+            .run_checked()
+            .expect("name");
+
+        let hash_blob = |data: &str| -> String {
+            GitCommand::in_repo(&dir)
+                .args(["hash-object", "-w", "--stdin"])
+                .stdin_bytes(data.as_bytes())
+                .run_stdout_string()
+                .expect("hash-object")
+                .trim()
+                .to_string()
+        };
+
+        let base_oid = hash_blob("target_base.txt");
+        let ours_oid = hash_blob("target_ours.txt");
+        let theirs_oid = hash_blob("target_theirs.txt");
+
+        // Commit base symlink via update-index so test works even without Windows symlink privileges.
+        GitCommand::in_repo(&dir)
+            .args(["update-index", "--add", "--cacheinfo", &format!("120000,{base_oid},link.txt")])
+            .run_checked()
+            .expect("add base symlink");
+        GitCommand::in_repo(&dir)
+            .args(["checkout-index", "-f", "--", "link.txt"])
+            .run_checked()
+            .expect("checkout base");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "base symlink"])
+            .run_checked()
+            .expect("commit base");
+
+        GitCommand::in_repo(&dir)
+            .args(["checkout", "-b", "feature"])
+            .run_checked()
+            .expect("branch feature");
+        GitCommand::in_repo(&dir)
+            .args(["update-index", "--cacheinfo", &format!("120000,{theirs_oid},link.txt")])
+            .run_checked()
+            .expect("update theirs symlink");
+        GitCommand::in_repo(&dir)
+            .args(["checkout-index", "-f", "--", "link.txt"])
+            .run_checked()
+            .expect("checkout theirs");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "theirs symlink"])
+            .run_checked()
+            .expect("commit theirs");
+
+        GitCommand::in_repo(&dir)
+            .args(["checkout", "main"])
+            .run_checked()
+            .expect("checkout main");
+        GitCommand::in_repo(&dir)
+            .args(["update-index", "--cacheinfo", &format!("120000,{ours_oid},link.txt")])
+            .run_checked()
+            .expect("update ours symlink");
+        GitCommand::in_repo(&dir)
+            .args(["checkout-index", "-f", "--", "link.txt"])
+            .run_checked()
+            .expect("checkout ours");
+        GitCommand::in_repo(&dir)
+            .args(["commit", "-m", "ours symlink"])
+            .run_checked()
+            .expect("commit ours");
+
+        let merge_out = GitCommand::in_repo(&dir)
+            .args(["merge", "feature"])
+            .output()
+            .expect("merge");
+        assert!(!merge_out.success(), "expected symlink conflict");
+
+        // AcceptBoth must be rejected for symlinks.
+        assert!(resolve_conflict(&dir, "link.txt", &ConflictResolution::AcceptBothOursFirst).is_err());
+
+        // AcceptTheirs must preserve mode `120000` and exact `theirs_oid` in the index!
+        resolve_conflict(&dir, "link.txt", &ConflictResolution::AcceptTheirs)
+            .expect("resolve symlink with theirs");
+
+        let stage_line = GitCommand::in_repo(&dir)
+            .args(["ls-files", "--stage", "--", "link.txt"])
+            .run_stdout_string()
+            .expect("ls-files stage");
+        assert!(
+            stage_line.starts_with(&format!("120000 {theirs_oid} 0\tlink.txt")),
+            "expected preserved 120000 symlink mode, got: {stage_line}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

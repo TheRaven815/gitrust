@@ -24,6 +24,7 @@ pub mod perf;
 pub mod platform;
 pub mod preferences;
 pub mod project_files;
+pub mod proxy;
 pub mod registry;
 pub mod remote_sync;
 pub mod repo_mgmt;
@@ -49,10 +50,10 @@ pub use advanced_git::{
 };
 pub use analysis::{
     BlameLine, CompareSummary, CompareTarget, EditorGutterHunk, FileGutterDiff, GutterMarkerKind,
-    MarkdownDocBlock, MultiCommitSummary, ProjectFileEntry, compare_revisions, list_project_files,
-    load_compare_file_diff, load_file_blame, load_file_gutter_diff, load_file_history,
-    load_multi_commit_file_diff, load_multi_commit_summary, parse_blame_porcelain,
-    parse_markdown_document, read_project_file, revert_editor_hunk, write_project_file,
+    MultiCommitSummary, ProjectFileEntry, compare_revisions, load_compare_file_diff,
+    load_file_blame, load_file_gutter_diff, load_file_history, load_multi_commit_file_diff,
+    load_multi_commit_summary, parse_blame_porcelain, read_project_file, rollback_hunk_in_text,
+    write_project_file,
 };
 pub use conflicts::{
     BlockSideChoice, ConflictBlock, ConflictKind, ConflictResolution, InProgressOpKind,
@@ -92,10 +93,10 @@ pub use git_env::{
 pub use github_api::{
     CheckRunInfo, CiAggregateState, CiStatusSummary, CreateGitHubRepoRequest,
     CreatePullRequestRequest, GitHubClient, GitHubRepoCategory, GitHubRepoInfo, GitHubRepoParent,
-    MarkdownBlock, PrFilter, PrLabel, PrReviewEntry, PrReviewState, PublishedRepoOutcome,
-    PullRequestDetail, PullRequestFile, PullRequestSummary, SyncForkResult, aggregate_ci_status,
+    PrFilter, PrLabel, PrReviewEntry, PrReviewState, PublishedRepoOutcome, PullRequestDetail,
+    PullRequestFile, PullRequestSummary, SyncForkResult, aggregate_ci_status,
     checkout_pull_request_locally, ensure_upstream_remote_for_fork, filter_pull_requests,
-    load_pull_request_template, parse_simple_markdown, publish_local_repo_to_github,
+    load_pull_request_template, publish_local_repo_to_github,
 };
 pub use github_auth::{
     DEFAULT_GITHUB_HOST, DEFAULT_GITHUB_OAUTH_CLIENT_ID, DEFAULT_OAUTH_SCOPE, DeviceCodeResponse,
@@ -118,9 +119,9 @@ pub use highlight::{
 pub use history::{
     CommitDetail, CommitFileChange, CommitRecord, CommitRefKind, DEFAULT_HISTORY_PAGE_SIZE,
     GraphEdge, GraphRowLayout, HistoryPage, HistoryQuery, HistoryScope, compute_commit_graph,
-    current_unix_secs, format_relative_timestamp, load_commit_detail,
-    load_commit_files_against_parent, load_commit_history, parse_nul_git_log,
-    split_conventional_prefix,
+    compute_commit_graph_iter, current_unix_secs, format_relative_timestamp, load_commit_detail,
+    load_commit_files_against_parent, load_commit_history, load_commit_history_raw,
+    parse_nul_git_log, split_conventional_prefix,
 };
 pub use history_ops::{
     ApplyCommitFilesOutcome, DropCommitFilesOutcome, ExtractCommitFilesOutcome,

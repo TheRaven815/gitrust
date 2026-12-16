@@ -10,19 +10,18 @@
 //! 7. Create a binary-safe patch from selected commit files (`git diff --binary`).
 //! 8. Read a file's repository version at any revision (`git show <rev>:<path>`).
 
-use std::collections::BTreeSet;
-use std::path::{Component, Path, PathBuf};
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::commit::ensure_ordinary_commit;
+use crate::commit::ensure_ordinary_commit_with_dirs;
 use crate::diff::{ComputedDiff, DiffOptions, parse_unified_diff};
 use crate::error::{CoreError, CoreResult};
-use crate::git_cli::GitCommand;
+use crate::git_cli::{GitCommand, empty_tree_oid};
 use crate::platform::resolve_nofollow_leaf;
 use crate::runtime::repo_write_lock;
 use crate::worktree::resolve_git_dirs;
 
-const EMPTY_TREE_OID: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 static SURGICAL_IDX_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct TempIndexGuard(PathBuf);
@@ -81,19 +80,7 @@ fn validate_rel_path(path: &str) -> CoreResult<()> {
     if path.trim().is_empty() {
         return Err(CoreError::invalid_input("File path cannot be empty"));
     }
-    for comp in Path::new(path).components() {
-        let Component::Normal(seg) = comp else {
-            return Err(CoreError::invalid_input(format!(
-                "Path must stay inside repository root: {path}"
-            )));
-        };
-        if seg == ".git" {
-            return Err(CoreError::invalid_input(
-                "Cannot operate on internal .git directory",
-            ));
-        }
-    }
-    Ok(())
+    crate::platform::validate_worktree_relative_path(path).map(|_| ())
 }
 
 fn is_valid_oid(s: &str) -> bool {
@@ -165,10 +152,10 @@ fn resolve_base_ref_for_commit(
         return Ok(parent.trim().to_string());
     }
     let parents = commit_parents(worktree_root, git_dir, commit_oid)?;
-    Ok(parents
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| EMPTY_TREE_OID.to_string()))
+    match parents.into_iter().next() {
+        Some(parent) => Ok(parent),
+        None => empty_tree_oid(worktree_root, git_dir),
+    }
 }
 
 struct RawCommitMeta {
@@ -269,6 +256,7 @@ fn commit_tree_with_meta(
     Ok(oid)
 }
 
+#[allow(clippy::too_many_lines)]
 fn build_tree_without_selected_paths(
     worktree_root: &Path,
     git_dir: &Path,
@@ -293,12 +281,23 @@ fn build_tree_without_selected_paths(
     let mut index_info_lines = Vec::<u8>::new();
     let mut to_remove_set = BTreeSet::<String>::new();
 
-    for path in affected_paths {
-        let commit_ls = GitCommand::in_repo(worktree_root)
+    for chunk in affected_paths.chunks(200) {
+        let mut commit_cmd = GitCommand::in_repo(worktree_root)
             .anchored_git_dir(git_dir)
             .read_only()
-            .args(["ls-tree", "--full-tree", "-r", "-z", commit_oid, "--", path])
-            .run_checked()?;
+            .args([
+                "--literal-pathspecs",
+                "ls-tree",
+                "--full-tree",
+                "-r",
+                "-z",
+                commit_oid,
+                "--",
+            ]);
+        for path in chunk {
+            commit_cmd = commit_cmd.arg(path);
+        }
+        let commit_ls = commit_cmd.run_checked()?;
         for entry in commit_ls
             .stdout
             .split(|&b| b == 0)
@@ -316,11 +315,22 @@ fn build_tree_without_selected_paths(
         }
 
         if let Some(parent) = parent_oid {
-            let parent_ls = GitCommand::in_repo(worktree_root)
+            let mut parent_cmd = GitCommand::in_repo(worktree_root)
                 .anchored_git_dir(git_dir)
                 .read_only()
-                .args(["ls-tree", "--full-tree", "-r", "-z", parent, "--", path])
-                .run_checked()?;
+                .args([
+                    "--literal-pathspecs",
+                    "ls-tree",
+                    "--full-tree",
+                    "-r",
+                    "-z",
+                    parent,
+                    "--",
+                ]);
+            for path in chunk {
+                parent_cmd = parent_cmd.arg(path);
+            }
+            let parent_ls = parent_cmd.run_checked()?;
             for entry in parent_ls
                 .stdout
                 .split(|&b| b == 0)
@@ -461,7 +471,7 @@ pub fn extract_commit_files_to_new_commit(
     let _guard = repo_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    ensure_ordinary_commit(&dirs.worktree_root)?;
+    ensure_ordinary_commit_with_dirs(&dirs)?;
 
     let head_oid = resolve_full_oid(&dirs.worktree_root, &dirs.git_dir, "HEAD")?;
     let commit_oid = resolve_full_oid(&dirs.worktree_root, &dirs.git_dir, commit_sha)?;
@@ -561,7 +571,7 @@ pub fn drop_commit_files_from_commit(
     let _guard = repo_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    ensure_ordinary_commit(&dirs.worktree_root)?;
+    ensure_ordinary_commit_with_dirs(&dirs)?;
 
     let head_oid = resolve_full_oid(&dirs.worktree_root, &dirs.git_dir, "HEAD")?;
     let commit_oid = resolve_full_oid(&dirs.worktree_root, &dirs.git_dir, commit_sha)?;
@@ -640,29 +650,71 @@ pub fn drop_commit_files_from_commit(
             ])
             .run_checked()?;
 
+        let mut existing_in_target: HashSet<String> = HashSet::new();
+        for chunk in paths.chunks(200) {
+            let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+                .anchored_git_dir(&dirs.git_dir)
+                .read_only()
+                .args([
+                    "--literal-pathspecs",
+                    "ls-tree",
+                    "--full-tree",
+                    "-r",
+                    "-z",
+                    "--name-only",
+                    &new_target_commit,
+                    "--",
+                ]);
+            for path in chunk {
+                cmd = cmd.arg(path);
+            }
+            let out = cmd.run_checked()?;
+            for slice in out.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+                existing_in_target.insert(String::from_utf8_lossy(slice).into_owned());
+            }
+        }
+
+        let mut to_restore: Vec<&str> = Vec::new();
+        let mut to_remove: Vec<&str> = Vec::new();
         for path in paths {
-            if revision_has_file(&dirs.worktree_root, &dirs.git_dir, &new_target_commit, path)? {
-                GitCommand::in_repo(&dirs.worktree_root)
-                    .anchored_git_dir(&dirs.git_dir)
-                    .args([
-                        "restore",
-                        "--source=HEAD",
-                        "--staged",
-                        "--worktree",
-                        "--",
-                        path,
-                    ])
-                    .run_checked()?;
+            if existing_in_target.contains(path.as_str()) {
+                to_restore.push(path.as_str());
             } else {
-                GitCommand::in_repo(&dirs.worktree_root)
-                    .anchored_git_dir(&dirs.git_dir)
-                    .args(["rm", "-f", "--ignore-unmatch", "--", path])
-                    .run_checked()?;
-                if let Ok(abs) = resolve_nofollow_leaf(&dirs.worktree_root, path)
-                    && abs.is_file()
-                {
-                    let _ = std::fs::remove_file(abs);
-                }
+                to_remove.push(path.as_str());
+            }
+        }
+
+        for chunk in to_restore.chunks(200) {
+            let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+                .anchored_git_dir(&dirs.git_dir)
+                .args([
+                    "--literal-pathspecs",
+                    "restore",
+                    "--source=HEAD",
+                    "--staged",
+                    "--worktree",
+                    "--",
+                ]);
+            for path in chunk {
+                cmd = cmd.arg(path);
+            }
+            cmd.run_checked()?;
+        }
+
+        for chunk in to_remove.chunks(200) {
+            let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
+                .anchored_git_dir(&dirs.git_dir)
+                .args(["--literal-pathspecs", "rm", "-f", "--ignore-unmatch", "--"]);
+            for path in chunk {
+                cmd = cmd.arg(path);
+            }
+            cmd.run_checked()?;
+        }
+        for path in to_remove {
+            if let Ok(abs) = resolve_nofollow_leaf(&dirs.worktree_root, path)
+                && abs.is_file()
+            {
+                let _ = std::fs::remove_file(abs);
             }
         }
 
@@ -706,7 +758,7 @@ pub fn apply_commit_file_changes(
     let _guard = repo_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    ensure_ordinary_commit(&dirs.worktree_root)?;
+    ensure_ordinary_commit_with_dirs(&dirs)?;
 
     let patch_bytes = create_patch_from_commit_files_inner(
         &dirs.worktree_root,
@@ -765,7 +817,7 @@ pub fn checkout_file_from_revision(repo_root: &Path, rev: &str, path: &str) -> C
     let _guard = repo_lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    ensure_ordinary_commit(&dirs.worktree_root)?;
+    ensure_ordinary_commit_with_dirs(&dirs)?;
 
     let commit_oid = resolve_full_oid(&dirs.worktree_root, &dirs.git_dir, rev)?;
     let short: String = commit_oid.chars().take(7).collect();

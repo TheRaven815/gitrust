@@ -49,6 +49,9 @@ jobs:
       - name: Full workspace test suite (locked)
         run: cargo test --locked --workspace
 
+      - name: Release performance budget tests (locked)
+        run: cargo test --locked --release -p gitrust-core --test integration perf_budgets
+
       - name: Desktop binary build & packaging smoke test
         shell: pwsh
         run: |
@@ -68,3 +71,43 @@ jobs:
             -Arch "x64" `
             -Target "x86_64-pc-windows-msvc" `
             -OutDir "dist-ci"
+
+  unix-check:
+    name: Cross-platform check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux GUI system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcb1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libvulkan-dev \
+            libssl-dev \
+            libdbus-1-dev \
+            libsecret-1-dev
+
+      - name: Check workspace & headless builds (locked)
+        run: |
+          cargo check --locked --workspace --all-targets
+          cargo check --locked -p gitrust-app --no-default-features
+
+      - name: Run core unit tests (locked)
+        run: cargo test --locked -p gitrust-core --lib

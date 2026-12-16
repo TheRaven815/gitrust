@@ -13,10 +13,10 @@ use gitrust_core::{
     UnifiedSelection, WorktreeId, WorktreeSyncPlan, WorktreeSyncStrategy,
 };
 
-use crate::fuzzy::rank_fuzzy;
+use crate::fuzzy::PreparedQuery;
 use crate::keymap::format_keystroke_for_platform;
 use crate::strings::UiStrings;
-use crate::workspace::model::CenterTab;
+use crate::workspace::model::{BranchEntry, CenterTab, RefKind, RepoSummary};
 
 /// Per-modal owned text input handle (`Entity<TextField>` in GUI builds, `String` in headless tests).
 ///
@@ -116,6 +116,7 @@ pub enum CommandId {
     CopyFilePath(String),
     // Commit & Undo
     UndoLastCommit,
+    ExecuteUndoLastCommit,
     // Branch, Tag & Sync Dialogs
     OpenCreateBranchDialog,
     OpenCreateBranchAtCommit(String),
@@ -185,6 +186,7 @@ pub enum CommandId {
         current_name: String,
     },
     DeleteGroup(i64),
+    ExecuteDeleteGroup(i64),
     ToggleGroupCollapsed(i64),
     AddRepoToGroup {
         group_id: i64,
@@ -456,6 +458,33 @@ pub struct ContextMenuBounds {
     pub estimated_height: f32,
 }
 
+/// Estimates the vertical height (in pixels) of a single context menu item, matching the visual
+/// metrics used by [`compute_context_menu_bounds`].
+pub const fn estimate_context_menu_item_height(item: &ContextMenuItem) -> f32 {
+    match item {
+        ContextMenuItem::Header(_) => 20.0,
+        ContextMenuItem::Action { subtitle, .. } => {
+            if subtitle.is_some() {
+                38.0
+            } else {
+                25.0
+            }
+        }
+        ContextMenuItem::Submenu { .. } => 25.0,
+        ContextMenuItem::Separator => 7.0,
+    }
+}
+
+/// Computes the vertical Y offset (in pixels from the top of the menu card) for `items[target_idx]`,
+/// accounting for heterogeneous row heights (`Header`, `Separator`, subtitle actions, and 1px gaps).
+pub fn estimate_context_menu_item_offset_y(items: &[ContextMenuItem], target_idx: usize) -> f32 {
+    let mut y = 5.0_f32; // matches `.p(px(5.0))` top padding
+    for item in items.iter().take(target_idx) {
+        y += estimate_context_menu_item_height(item) + 1.0; // 1px flex gap
+    }
+    y
+}
+
 /// Computes clamped context menu position and dimensions so the popup never overflows the viewport.
 pub fn compute_context_menu_bounds(
     anchor_x: f32,
@@ -472,7 +501,6 @@ pub fn compute_context_menu_bounds(
             ContextMenuItem::Header(title) => {
                 let w = (title.chars().count() as f32) * 6.6 + 24.0;
                 est_w = est_w.max(w);
-                est_h += 20.0;
             }
             ContextMenuItem::Action {
                 label,
@@ -490,17 +518,14 @@ pub fn compute_context_menu_bounds(
                     .as_ref()
                     .map_or(0.0, |s| (s.chars().count() as f32) * 6.0 + chk_w + 30.0);
                 est_w = est_w.max(label_w).max(sub_w);
-                est_h += if subtitle.is_some() { 38.0 } else { 25.0 };
             }
             ContextMenuItem::Submenu { label, .. } => {
                 let w = (label.chars().count() as f32) * 7.2 + 48.0;
                 est_w = est_w.max(w);
-                est_h += 25.0;
             }
-            ContextMenuItem::Separator => {
-                est_h += 7.0;
-            }
+            ContextMenuItem::Separator => {}
         }
+        est_h += estimate_context_menu_item_height(item);
     }
     let width = est_w
         .clamp(244.0, 360.0)
@@ -536,7 +561,7 @@ pub struct ContextMenuState {
     pub x: f32,
     pub y: f32,
     pub items: Vec<ContextMenuItem>,
-    pub open_submenu_idx: Option<usize>,
+    pub open_submenu_path: Vec<usize>,
 }
 
 /// Kind of quick-picker popover currently open.
@@ -666,6 +691,7 @@ pub enum ActiveOverlay {
     },
     PushTagDialog {
         tag: String,
+        remotes: Vec<String>,
         selected_remote: String,
     },
     GitHubAuthDialog {
@@ -1243,7 +1269,11 @@ pub fn build_command_palette_items(locale: Locale) -> Vec<PickerRow> {
             } else {
                 "Open 3-Way Conflict Resolver"
             },
-            "Conflicts",
+            if locale == Locale::Tr {
+                "Çakışmalar"
+            } else {
+                "Conflicts"
+            },
             None,
         ),
         (
@@ -1286,7 +1316,11 @@ pub fn build_command_palette_items(locale: Locale) -> Vec<PickerRow> {
             } else {
                 "Compare Revisions"
             },
-            "Compare",
+            if locale == Locale::Tr {
+                "Karşılaştır"
+            } else {
+                "Compare"
+            },
             None,
         ),
         (
@@ -1296,7 +1330,11 @@ pub fn build_command_palette_items(locale: Locale) -> Vec<PickerRow> {
             } else {
                 "Repo Management: Remotes, Git LFS & Submodules"
             },
-            "Repo",
+            if locale == Locale::Tr {
+                "Depo"
+            } else {
+                "Repo"
+            },
             None,
         ),
         (
@@ -1342,11 +1380,180 @@ pub fn build_command_palette_items(locale: Locale) -> Vec<PickerRow> {
         .collect()
 }
 
+/// Builds repository picker rows ordered by MRU `recent_repos` recency, falling back to the
+/// registry order for repositories not yet in `recent_repos`.
+pub fn build_repo_picker_rows(
+    repos: &[RepoSummary],
+    recent_repos: &[String],
+    active_repo_idx: usize,
+) -> Vec<PickerRow> {
+    let normalize = |raw: &str| -> String {
+        raw.trim()
+            .trim_end_matches(['/', '\\'])
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+    };
+    let normalized_recent: Vec<String> = recent_repos.iter().map(|p| normalize(p)).collect();
+
+    let mut ordered: Vec<(usize, usize)> = repos
+        .iter()
+        .enumerate()
+        .map(|(idx, repo)| {
+            let norm = normalize(&repo.path);
+            let rank = normalized_recent
+                .iter()
+                .position(|r| *r == norm)
+                .unwrap_or(usize::MAX);
+            (rank, idx)
+        })
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    ordered
+        .into_iter()
+        .map(|(_, idx)| {
+            let r = &repos[idx];
+            PickerRow {
+                id: CommandId::SwitchRepo(idx),
+                primary: r.name.clone(),
+                secondary: Some(r.path.clone()),
+                badge: Some(r.active_branch.clone()),
+                shortcut: None,
+                active: idx == active_repo_idx,
+            }
+        })
+        .collect()
+}
+
+/// Builds branch & tag picker rows including `HEAD`, local, remote, and tag refs in tier order.
+pub fn build_branch_picker_rows(branches: &[BranchEntry], locale: Locale) -> Vec<PickerRow> {
+    let tier = |kind: RefKind| match kind {
+        RefKind::Head => 0_u8,
+        RefKind::Local => 1_u8,
+        RefKind::Remote => 2_u8,
+        RefKind::Tag => 3_u8,
+    };
+    let mut ordered: Vec<(u8, usize)> = branches
+        .iter()
+        .enumerate()
+        .map(|(idx, b)| (tier(b.kind), idx))
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    ordered
+        .into_iter()
+        .map(|(_, idx)| {
+            let b = &branches[idx];
+            let badge = match b.kind {
+                RefKind::Head => "HEAD",
+                RefKind::Local => {
+                    if locale == Locale::Tr {
+                        "yerel"
+                    } else {
+                        "local"
+                    }
+                }
+                RefKind::Remote => {
+                    if locale == Locale::Tr {
+                        "uzak"
+                    } else {
+                        "remote"
+                    }
+                }
+                RefKind::Tag => {
+                    if locale == Locale::Tr {
+                        "etiket"
+                    } else {
+                        "tag"
+                    }
+                }
+            };
+            PickerRow {
+                id: CommandId::CheckoutBranch(b.name.clone()),
+                primary: b.name.clone(),
+                secondary: b.upstream.clone(),
+                badge: Some(badge.to_string()),
+                shortcut: None,
+                active: b.kind == RefKind::Head,
+            }
+        })
+        .collect()
+}
+
+/// Filters and fuzzy-ranks [`PickerRow`] indices against `query`, searching `primary`,
+/// `secondary` (category/path/upstream), `badge`, and `shortcut` while ranking primary matches
+/// highest and preserving original order when `query` is empty.
+pub fn filter_picker_row_indices(query: &str, rows: &[PickerRow]) -> Vec<usize> {
+    let prepared = PreparedQuery::new(query);
+    if prepared.is_empty() {
+        return (0..rows.len()).collect();
+    }
+
+    let mut scored: Vec<(usize, i32)> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, row)| {
+            let mut best: Option<i32> = None;
+            let update_best = |best: &mut Option<i32>, score: i32| {
+                *best = Some(best.map_or(score, |prev| prev.max(score)));
+            };
+
+            if let Some(m) = prepared.match_candidate(&row.primary) {
+                update_best(&mut best, m.score + 40);
+            }
+            if let Some(sec) = row.secondary.as_deref()
+                && let Some(m) = prepared.match_candidate(sec)
+            {
+                update_best(&mut best, m.score);
+            }
+            if let Some(badge) = row.badge.as_deref()
+                && let Some(m) = prepared.match_candidate(badge)
+            {
+                update_best(&mut best, m.score - 5);
+            }
+            if let Some(sc) = row.shortcut.as_deref()
+                && let Some(m) = prepared.match_candidate(sc)
+            {
+                update_best(&mut best, m.score - 10);
+            }
+
+            if best.is_none() {
+                let mut combined = row.primary.clone();
+                if let Some(sec) = row.secondary.as_deref() {
+                    combined.push(' ');
+                    combined.push_str(sec);
+                }
+                if let Some(badge) = row.badge.as_deref() {
+                    combined.push(' ');
+                    combined.push_str(badge);
+                }
+                if let Some(sc) = row.shortcut.as_deref() {
+                    combined.push(' ');
+                    combined.push_str(sc);
+                }
+                if let Some(m) = prepared.match_candidate(&combined) {
+                    update_best(&mut best, m.score - 20);
+                } else if let Some(sec) = row.secondary.as_deref() {
+                    let reversed = format!("{sec} {}", row.primary);
+                    if let Some(m) = prepared.match_candidate(&reversed) {
+                        update_best(&mut best, m.score - 20);
+                    }
+                }
+            }
+
+            best.map(|score| (idx, score))
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.into_iter().map(|(idx, _)| idx).collect()
+}
+
 /// Filters and fuzzy-ranks [`PickerRow`] entries against `query`.
 pub fn filter_picker_rows<'a>(query: &str, rows: &'a [PickerRow]) -> Vec<&'a PickerRow> {
-    rank_fuzzy(query, rows, |row| row.primary.as_str())
+    filter_picker_row_indices(query, rows)
         .into_iter()
-        .map(|(idx, _)| &rows[idx])
+        .map(|idx| &rows[idx])
         .collect()
 }
 
@@ -1398,7 +1605,11 @@ pub fn build_confirm_dialog(locale: Locale, action: CommandId) -> ConfirmDialogS
                 "Uncommitted working tree changes in the selected files will be permanently discarded."
                     .to_string()
             },
-            target_summary: Some("Working Tree → HEAD".to_string()),
+            target_summary: Some(if locale == Locale::Tr {
+                "Çalışma Ağacı → HEAD".to_string()
+            } else {
+                "Working Tree → HEAD".to_string()
+            }),
             safety_note: Some(if locale == Locale::Tr {
                 "İpucu: Geri dönebilmek için öncesinde Stash alabilirsiniz.".to_string()
             } else {
@@ -1425,7 +1636,11 @@ pub fn build_confirm_dialog(locale: Locale, action: CommandId) -> ConfirmDialogS
                 "Local commits will be pushed to the remote branch. Verify the target remote and branch below."
                     .to_string()
             },
-            target_summary: Some("origin/main (safe fast-forward)".to_string()),
+            target_summary: Some(if locale == Locale::Tr {
+                "Aktif uzak dal (güvenli fast-forward / --force-with-lease)".to_string()
+            } else {
+                "Active remote tracking branch (safe fast-forward / --force-with-lease)".to_string()
+            }),
             safety_note: Some(if locale == Locale::Tr {
                 "Güvenlik: Yalnızca --force-with-lease ile kilitli gönderim desteklenir."
                     .to_string()
@@ -1706,5 +1921,134 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn filter_picker_rows_matches_secondary_shortcut_and_combined_fields() {
+        let items = build_command_palette_items(Locale::En);
+        // Category (`secondary`) match: "Help" should find About & Shortcuts.
+        let by_category = filter_picker_rows("Help", &items);
+        assert!(
+            by_category
+                .iter()
+                .any(|r| r.id == CommandId::OpenAboutDialog)
+        );
+        assert!(
+            by_category
+                .iter()
+                .any(|r| r.id == CommandId::OpenShortcutsDialog)
+        );
+
+        // Shortcut match: platform-formatted shortcut for OpenShortcutsDialog (`Ctrl+/` or `Cmd+/`).
+        let shortcuts_row = items
+            .iter()
+            .find(|r| r.id == CommandId::OpenShortcutsDialog)
+            .expect("shortcuts item");
+        let sc = shortcuts_row.shortcut.as_deref().expect("shortcut badge");
+        let by_shortcut = filter_picker_rows(sc, &items);
+        assert!(
+            by_shortcut
+                .iter()
+                .any(|r| r.id == CommandId::OpenShortcutsDialog),
+            "expected shortcut query `{sc}` to match OpenShortcutsDialog"
+        );
+
+        // Combined cross-field match ("Help About").
+        let combined = filter_picker_rows("Help About", &items);
+        assert!(
+            combined.iter().any(|r| r.id == CommandId::OpenAboutDialog),
+            "expected cross-field query to match OpenAboutDialog"
+        );
+    }
+
+    #[test]
+    fn repo_picker_orders_by_recent_repos_mru() {
+        let make_repo = |name: &str, path: &str| RepoSummary {
+            worktree_id: None,
+            path_revision: gitrust_core::PathRevision(0),
+            common_dir: None,
+            name: name.to_string(),
+            path: path.to_string(),
+            active_branch: "main".to_string(),
+            linked_worktree: None,
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            dirty_count: 0,
+            last_fetched: None,
+            is_missing: false,
+            is_real_repo: true,
+        };
+        let repos = vec![
+            make_repo("alpha", r"C:\Code\alpha"),
+            make_repo("beta", r"C:\Code\beta"),
+            make_repo("gamma", r"C:\Code\gamma"),
+            make_repo("delta", r"C:\Code\delta"),
+        ];
+        let recent = vec![
+            "c:/code/gamma/".to_string(),
+            r"C:\Code\alpha".to_string(),
+        ];
+
+        let rows = build_repo_picker_rows(&repos, &recent, 2);
+        let names: Vec<&str> = rows.iter().map(|r| r.primary.as_str()).collect();
+        assert_eq!(names, vec!["gamma", "alpha", "beta", "delta"]);
+        assert_eq!(rows[0].id, CommandId::SwitchRepo(2));
+        assert!(rows[0].active);
+        assert_eq!(rows[1].id, CommandId::SwitchRepo(0));
+    }
+
+    #[test]
+    fn branch_picker_includes_head_local_remote_and_tags_in_order() {
+        let make_branch = |name: &str, kind: RefKind| BranchEntry {
+            name: name.to_string(),
+            kind,
+            favorite: false,
+            ahead: 0,
+            behind: 0,
+            upstream: None,
+            upstream_gone: false,
+            worktree_path: None,
+        };
+        let branches = vec![
+            make_branch("v1.0.0", RefKind::Tag),
+            make_branch("origin/feature", RefKind::Remote),
+            make_branch("dev", RefKind::Local),
+            make_branch("main", RefKind::Head),
+        ];
+
+        let rows = build_branch_picker_rows(&branches, Locale::En);
+        let summary: Vec<(&str, Option<&str>)> = rows
+            .iter()
+            .map(|r| (r.primary.as_str(), r.badge.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("main", Some("HEAD")),
+                ("dev", Some("local")),
+                ("origin/feature", Some("remote")),
+                ("v1.0.0", Some("tag")),
+            ]
+        );
+        assert!(rows[0].active);
+        assert!(!rows[1].active);
+    }
+
+    #[test]
+    fn context_menu_item_offset_y_accounts_for_headers_separators_and_subtitles() {
+        let items = vec![
+            ContextMenuItem::Header("Branch Actions".to_string()),
+            ContextMenuItem::Separator,
+            ContextMenuItem::disabled_action(
+                CommandId::UndoLastCommit,
+                "Disabled",
+                "Explanation subtitle",
+            ),
+            ContextMenuItem::submenu("More", vec![]),
+        ];
+        // 5px padding + (20+1) header + (7+1) separator + (38+1) subtitle action = 73px
+        let y = estimate_context_menu_item_offset_y(&items, 3);
+        assert!((y - 73.0).abs() < 0.01, "expected 73.0px, got {y}");
     }
 }

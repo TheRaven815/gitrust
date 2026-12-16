@@ -191,21 +191,21 @@ impl CoreError {
             (Self::GitCommandFailed { command, stderr, .. }, Locale::Tr) => {
                 let safe_cmd = redact_sensitive_text(command);
                 let safe_err = redact_sensitive_text(stderr);
-                let first_line = safe_err.lines().next().unwrap_or("").trim();
-                if first_line.is_empty() {
+                let headline = extract_git_error_headline(&safe_err);
+                if headline.is_empty() {
                     format!("Git komutu başarısız oldu (`{safe_cmd}`).")
                 } else {
-                    format!("Git komutu başarısız oldu (`{safe_cmd}`): {first_line}")
+                    format!("Git komutu başarısız oldu (`{safe_cmd}`): {headline}")
                 }
             }
             (Self::GitCommandFailed { command, stderr, .. }, Locale::En) => {
                 let safe_cmd = redact_sensitive_text(command);
                 let safe_err = redact_sensitive_text(stderr);
-                let first_line = safe_err.lines().next().unwrap_or("").trim();
-                if first_line.is_empty() {
+                let headline = extract_git_error_headline(&safe_err);
+                if headline.is_empty() {
                     format!("Git command failed (`{safe_cmd}`).")
                 } else {
-                    format!("Git command failed (`{safe_cmd}`): {first_line}")
+                    format!("Git command failed (`{safe_cmd}`): {headline}")
                 }
             }
 
@@ -231,10 +231,16 @@ impl CoreError {
             }
 
             (Self::InvalidInput { detail }, Locale::Tr) => {
-                format!("Geçersiz giriş veya yapılandırma: {detail}")
+                format!(
+                    "Geçersiz giriş veya yapılandırma: {}",
+                    redact_sensitive_text(detail)
+                )
             }
             (Self::InvalidInput { detail }, Locale::En) => {
-                format!("Invalid input or configuration: {detail}")
+                format!(
+                    "Invalid input or configuration: {}",
+                    redact_sensitive_text(detail)
+                )
             }
 
             (Self::Io { context, .. }, Locale::Tr) => {
@@ -290,25 +296,25 @@ impl CoreError {
 
             (Self::Network { status: Some(code), detail }, Locale::Tr) => {
                 format!(
-                    "GitHub API isteği başarısız oldu (HTTP {code}): {}",
+                    "Ağ isteği başarısız oldu (HTTP {code}): {}",
                     redact_sensitive_text(detail)
                 )
             }
             (Self::Network { status: Some(code), detail }, Locale::En) => {
                 format!(
-                    "GitHub API request failed (HTTP {code}): {}",
+                    "Network request failed (HTTP {code}): {}",
                     redact_sensitive_text(detail)
                 )
             }
             (Self::Network { status: None, detail }, Locale::Tr) => {
                 format!(
-                    "Ağ veya GitHub bağlantı hatası: {}",
+                    "Ağ bağlantı hatası: {}",
                     redact_sensitive_text(detail)
                 )
             }
             (Self::Network { status: None, detail }, Locale::En) => {
                 format!(
-                    "Network or GitHub connection error: {}",
+                    "Network connection error: {}",
                     redact_sensitive_text(detail)
                 )
             }
@@ -320,6 +326,41 @@ impl CoreError {
     pub fn technical_detail(&self) -> String {
         redact_sensitive_text(&self.to_string())
     }
+}
+
+/// Selects the most informative diagnostic line from Git `stderr`.
+///
+/// Prefers the first `fatal:` or `error:` line (and then rejected ref-update lines like `! [...]`)
+/// over informational headers such as `To https://...` or `From https://...`, falling back to
+/// the first non-empty line.
+fn extract_git_error_headline(stderr: &str) -> &str {
+    let mut first_non_empty: Option<&str> = None;
+    let mut first_rejected: Option<&str> = None;
+
+    for raw in stderr.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if first_non_empty.is_none() {
+            first_non_empty = Some(line);
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("fatal:")
+            || lower.starts_with("error:")
+            || lower.contains("fatal: ")
+            || lower.contains("error: ")
+        {
+            return line;
+        }
+        if first_rejected.is_none()
+            && (line.starts_with("! [") || lower.contains("[rejected]") || lower.contains("[remote rejected]"))
+        {
+            first_rejected = Some(line);
+        }
+    }
+
+    first_rejected.or(first_non_empty).unwrap_or("")
 }
 
 #[cfg(test)]
@@ -337,5 +378,27 @@ mod tests {
         assert!(err.user_message(Locale::Tr).contains("core.longpaths true"));
         assert!(err.user_message(Locale::En).contains("core.longpaths true"));
         assert!(err.technical_detail().contains("Filename too long"));
+    }
+
+    #[test]
+    fn git_command_failed_picks_fatal_line_and_invalid_input_redacts_secrets() {
+        let push_err = CoreError::GitCommandFailed {
+            command: "git push origin main".to_string(),
+            exit_code: Some(1),
+            stderr: "To https://github.com/org/repo.git\n ! [rejected] main -> main (non-fast-forward)\nfatal: failed to push some refs\n".to_string(),
+        };
+        let en = push_err.user_message(Locale::En);
+        assert!(en.contains("fatal: failed to push some refs"), "got: {en}");
+        assert!(!en.contains("To https://"), "got: {en}");
+
+        let invalid = CoreError::invalid_input(
+            "bad url https://alice:ghp_1234567890abcdef1234567890abcdef1234@example.com/repo.git",
+        );
+        let tr = invalid.user_message(Locale::Tr);
+        assert!(!tr.contains("ghp_1234567890abcdef1234567890abcdef1234"), "got: {tr}");
+
+        let net = CoreError::network(Some(503), "service unavailable");
+        assert!(!net.user_message(Locale::En).contains("GitHub"));
+        assert!(!net.user_message(Locale::Tr).contains("GitHub"));
     }
 }

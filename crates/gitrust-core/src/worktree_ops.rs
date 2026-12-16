@@ -5,13 +5,15 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::conflicts::{InProgressOpKind, detect_in_progress_op};
+use crate::conflicts::{
+    InProgressOpKind, detect_in_progress_op, detect_in_progress_op_with_dirs,
+};
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::{CancellationToken, GitCommand};
 use crate::platform::strip_verbatim_prefix;
-use crate::runtime::repo_write_lock;
+use crate::runtime::{repo_write_lock, with_repo_write_lock};
 use crate::status::{read_local_changes_count, read_working_tree_status};
-use crate::worktree::resolve_git_dirs;
+use crate::worktree::{ResolvedGitDirs, resolve_git_dirs};
 
 /// Rich metadata for a Git worktree discovered via `git worktree list --porcelain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,38 +325,32 @@ pub fn create_worktree(
             "worktree branch cannot be empty or start with '-'",
         ));
     }
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    let clean_target = strip_verbatim_prefix(target_path);
-    if let Some(parent) = clean_target.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| CoreError::io("creating parent directory for worktree", e))?;
-    }
-
-    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["worktree", "add"]);
-    if create_new_branch {
-        cmd = cmd.args(["-b", branch_trimmed, "--"]).arg(&clean_target);
-        if let Some(sp) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
-            if sp.starts_with('-') {
-                return Err(CoreError::invalid_input(
-                    "worktree start point cannot start with '-'",
-                ));
-            }
-            cmd = cmd.arg(sp);
+    with_repo_write_lock(repo_root, |dirs| {
+        let clean_target = strip_verbatim_prefix(target_path);
+        if let Some(parent) = clean_target.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| CoreError::io("creating parent directory for worktree", e))?;
         }
-    } else {
-        cmd = cmd.arg("--").arg(&clean_target).arg(branch_trimmed);
-    }
-    cmd.run_checked()?;
-    Ok(clean_target)
+
+        let mut cmd = dirs.git_command().args(["worktree", "add"]);
+        if create_new_branch {
+            cmd = cmd.args(["-b", branch_trimmed, "--"]).path_arg(&clean_target);
+            if let Some(sp) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
+                if sp.starts_with('-') {
+                    return Err(CoreError::invalid_input(
+                        "worktree start point cannot start with '-'",
+                    ));
+                }
+                cmd = cmd.arg(sp);
+            }
+        } else {
+            cmd = cmd.arg("--").path_arg(&clean_target).arg(branch_trimmed);
+        }
+        cmd.run_checked()?;
+        Ok(clean_target)
+    })
 }
 
 /// Locks a linked worktree to protect it from pruning or accidental removal.
@@ -363,51 +359,33 @@ pub fn lock_worktree(
     worktree_path: &Path,
     reason: Option<&str>,
 ) -> CoreResult<()> {
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["worktree", "lock"]);
-    if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
-        cmd = cmd.args(["--reason", r]);
-    }
-    cmd.arg("--").arg(worktree_path).run_checked()?;
-    Ok(())
+    with_repo_write_lock(repo_root, |dirs| {
+        let mut cmd = dirs.git_command().args(["worktree", "lock"]);
+        if let Some(r) = reason.map(str::trim).filter(|s| !s.is_empty()) {
+            cmd = cmd.args(["--reason", r]);
+        }
+        cmd.arg("--").path_arg(worktree_path).run_checked()?;
+        Ok(())
+    })
 }
 
 /// Unlocks a previously locked linked worktree.
 pub fn unlock_worktree(repo_root: &Path, worktree_path: &Path) -> CoreResult<()> {
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["worktree", "unlock", "--"])
-        .arg(worktree_path)
-        .run_checked()?;
-    Ok(())
+    with_repo_write_lock(repo_root, |dirs| {
+        dirs.git_command()
+            .args(["worktree", "unlock", "--"])
+            .path_arg(worktree_path)
+            .run_checked()?;
+        Ok(())
+    })
 }
 
 /// Prunes stale worktree administrative entries (`git worktree prune`).
 pub fn prune_worktrees(repo_root: &Path) -> CoreResult<()> {
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["worktree", "prune"])
-        .run_checked()?;
-    Ok(())
+    with_repo_write_lock(repo_root, |dirs| {
+        dirs.git_command().args(["worktree", "prune"]).run_checked()?;
+        Ok(())
+    })
 }
 
 /// Removes a linked worktree and optionally deletes its associated local branch.
@@ -417,36 +395,29 @@ pub fn remove_worktree(
     force: bool,
     delete_branch: Option<&str>,
 ) -> CoreResult<()> {
-    let dirs = resolve_git_dirs(repo_root)?;
-    let lock = repo_write_lock(&dirs.common_dir);
-    let _guard = lock
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-    let mut cmd = GitCommand::in_repo(&dirs.worktree_root)
-        .anchored_git_dir(&dirs.git_dir)
-        .args(["worktree", "remove"]);
-    if force {
-        cmd = cmd.arg("--force");
-    }
-    cmd.arg("--").arg(worktree_path).run_checked()?;
-
-    if let Some(branch) = delete_branch
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.starts_with("HEAD") && *s != "(bare)")
-    {
-        if branch.starts_with('-') {
-            return Err(CoreError::invalid_input(
-                "branch name cannot start with '-'",
-            ));
+    with_repo_write_lock(repo_root, |dirs| {
+        let mut cmd = dirs.git_command().args(["worktree", "remove"]);
+        if force {
+            cmd = cmd.arg("--force");
         }
-        let flag = if force { "-D" } else { "-d" };
-        GitCommand::in_repo(&dirs.worktree_root)
-            .anchored_git_dir(&dirs.git_dir)
-            .args(["branch", flag, "--", branch])
-            .run_checked()?;
-    }
-    Ok(())
+        cmd.arg("--").path_arg(worktree_path).run_checked()?;
+
+        if let Some(branch) = delete_branch
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "HEAD" && !s.starts_with("HEAD (") && *s != "(bare)")
+        {
+            if branch.starts_with('-') {
+                return Err(CoreError::invalid_input(
+                    "branch name cannot start with '-'",
+                ));
+            }
+            let flag = if force { "-D" } else { "-d" };
+            dirs.git_command()
+                .args(["branch", flag, "--", branch])
+                .run_checked()?;
+        }
+        Ok(())
+    })
 }
 
 /// Evaluates divergence between `worktree_path` and the primary worktree's branch (and its
@@ -455,31 +426,61 @@ pub fn plan_sync_with_main_worktree(
     worktree_path: &Path,
     main_repo_root: &Path,
 ) -> CoreResult<WorktreeSyncPlan> {
-    let worktree_branch = GitCommand::in_repo(worktree_path)
+    let worktree_dirs = resolve_git_dirs(worktree_path)?;
+    let main_dirs = resolve_git_dirs(main_repo_root)?;
+
+    let worktree_branch = GitCommand::in_repo(&worktree_dirs.worktree_root)
+        .anchored_git_dir(&worktree_dirs.git_dir)
+        .read_only()
         .args(["symbolic-ref", "--short", "HEAD"])
         .run_stdout_string()
         .map_or_else(|_| "HEAD".to_string(), |s| s.trim().to_string());
 
-    let main_branch = GitCommand::in_repo(main_repo_root)
+    let main_branch_sym = GitCommand::in_repo(&main_dirs.worktree_root)
+        .anchored_git_dir(&main_dirs.git_dir)
+        .read_only()
         .args(["symbolic-ref", "--short", "HEAD"])
-        .run_stdout_string()
-        .map_or_else(|_| "main".to_string(), |s| s.trim().to_string());
-
-    let (behind_main, ahead_of_main) = rev_list_left_right(worktree_path, &main_branch, "HEAD")?;
-
-    let remote_main_ref = GitCommand::in_repo(main_repo_root)
-        .args(["rev-parse", "--abbrev-ref", &format!("{main_branch}@{{u}}")])
         .run_stdout_string()
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let main_is_detached = main_branch_sym.is_none();
+    let main_branch = match main_branch_sym {
+        Some(branch) => branch,
+        None => GitCommand::in_repo(&main_dirs.worktree_root)
+            .anchored_git_dir(&main_dirs.git_dir)
+            .read_only()
+            .args(["rev-parse", "--verify", "HEAD"])
+            .run_stdout_string()?
+            .trim()
+            .to_string(),
+    };
+
+    let (behind_main, ahead_of_main) =
+        rev_list_left_right(&worktree_dirs.worktree_root, &main_branch, "HEAD")?;
+
+    let remote_main_ref = if main_is_detached {
+        None
+    } else {
+        GitCommand::in_repo(&main_dirs.worktree_root)
+            .anchored_git_dir(&main_dirs.git_dir)
+            .read_only()
+            .args(["rev-parse", "--abbrev-ref", &format!("{main_branch}@{{u}}")])
+            .run_stdout_string()
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    };
+
     let remote_main_ahead_of_local_main = remote_main_ref
         .as_deref()
-        .and_then(|remote_ref| rev_list_left_right(main_repo_root, &main_branch, remote_ref).ok())
+        .and_then(|remote_ref| {
+            rev_list_left_right(&main_dirs.worktree_root, &main_branch, remote_ref).ok()
+        })
         .map_or(0, |(_, ahead)| ahead);
 
-    let status = read_working_tree_status(worktree_path)?;
+    let status = read_working_tree_status(&worktree_dirs.worktree_root)?;
     let dirty_count = status.entries.len();
 
     let recommended = if ahead_of_main == 0 && dirty_count == 0 {
@@ -489,10 +490,11 @@ pub fn plan_sync_with_main_worktree(
     } else {
         WorktreeSyncStrategy::Merge
     };
-    let (incoming_commits, merge_conflict_preview) = preview_sync(worktree_path, &main_branch)?;
+    let (incoming_commits, merge_conflict_preview) =
+        preview_sync(&worktree_dirs, &main_branch, &worktree_branch, dirty_count)?;
     let (remote_incoming_commits, remote_merge_conflict_preview) = remote_main_ref
         .as_deref()
-        .map(|target| preview_sync(worktree_path, target))
+        .map(|target| preview_sync(&worktree_dirs, target, &worktree_branch, dirty_count))
         .transpose()?
         .unwrap_or_default();
 
@@ -514,14 +516,25 @@ pub fn plan_sync_with_main_worktree(
 }
 
 fn preview_sync(
-    repo: &Path,
+    dirs: &ResolvedGitDirs,
     target: &str,
+    worktree_branch: &str,
+    dirty_count: usize,
 ) -> CoreResult<(Vec<crate::history::CommitRecord>, Option<bool>)> {
-    let preview = crate::advanced_git::preview_merge(repo, target)?;
+    let preview = crate::advanced_git::preview_merge_with_context(
+        dirs,
+        target,
+        Some(worktree_branch),
+        Some(dirty_count),
+    )?;
     if preview.can_fast_forward || preview.already_up_to_date {
         return Ok((preview.commits_to_merge, Some(false)));
     }
-    let target_oid = GitCommand::in_repo(repo)
+    let git = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .read_only();
+    let target_oid = git
+        .clone()
         .args([
             "rev-parse",
             "--verify",
@@ -529,8 +542,7 @@ fn preview_sync(
             &format!("{target}^{{commit}}"),
         ])
         .run_stdout_string()?;
-    let out = GitCommand::in_repo(repo)
-        .read_only()
+    let out = git
         .args([
             "merge-tree",
             "--write-tree",
@@ -567,7 +579,7 @@ pub fn execute_sync_with_main_worktree(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    if detect_in_progress_op(&dirs.worktree_root)?.is_some() {
+    if detect_in_progress_op_with_dirs(&dirs)?.is_some() {
         return Err(CoreError::invalid_input(
             "finish the current Git operation before syncing worktrees",
         ));
@@ -635,4 +647,88 @@ fn rev_list_left_right(repo_root: &Path, left: &str, right: &str) -> CoreResult<
         .and_then(|s| s.parse::<u32>().ok())
         .unwrap_or(0);
     Ok((left_cnt, right_cnt))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_worktree_deletes_head_prefixed_branch_and_plan_sync_handles_detached_main() {
+        let base = std::env::temp_dir().join(format!("gitrust_wt_ops_81_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let main_repo = base.join("main_repo");
+        let wt_head_fix = base.join("wt_head_fix");
+        let wt_sync = base.join("wt_sync");
+        std::fs::create_dir_all(&main_repo).expect("mkdir main_repo");
+
+        // Use a non-`main` default branch (`trunk`) so detached HEAD cannot accidentally resolve `"main"`.
+        GitCommand::in_repo(&main_repo)
+            .args(["init", "-b", "trunk"])
+            .run_checked()
+            .expect("init");
+        GitCommand::in_repo(&main_repo)
+            .args(["config", "user.email", "test@gitrust.dev"])
+            .run_checked()
+            .expect("email");
+        GitCommand::in_repo(&main_repo)
+            .args(["config", "user.name", "GitRust Test"])
+            .run_checked()
+            .expect("name");
+        std::fs::write(main_repo.join("a.txt"), "v1\n").expect("write v1");
+        GitCommand::in_repo(&main_repo)
+            .args(["add", "."])
+            .run_checked()
+            .expect("add");
+        GitCommand::in_repo(&main_repo)
+            .args(["commit", "-m", "initial"])
+            .run_checked()
+            .expect("commit");
+
+        // 1. Linked worktree on branch `HEAD-fix` must delete that branch when `remove_worktree` is called.
+        GitCommand::in_repo(&main_repo)
+            .args(["worktree", "add", "-b", "HEAD-fix"])
+            .arg(&wt_head_fix)
+            .run_checked()
+            .expect("add HEAD-fix worktree");
+        remove_worktree(&main_repo, &wt_head_fix, true, Some("HEAD-fix"))
+            .expect("remove HEAD-fix worktree and branch");
+        let branch_exists = GitCommand::in_repo(&main_repo)
+            .args(["show-ref", "--verify", "--quiet", "refs/heads/HEAD-fix"])
+            .output()
+            .expect("show-ref")
+            .success();
+        assert!(!branch_exists, "branch `HEAD-fix` must be deleted");
+
+        // 2. `plan_sync_with_main_worktree` must work when main worktree is detached on a repo without `main`.
+        GitCommand::in_repo(&main_repo)
+            .args(["worktree", "add", "-b", "feature"])
+            .arg(&wt_sync)
+            .run_checked()
+            .expect("add feature worktree");
+        std::fs::write(main_repo.join("a.txt"), "v2\n").expect("write v2");
+        GitCommand::in_repo(&main_repo)
+            .args(["commit", "-am", "advance trunk"])
+            .run_checked()
+            .expect("commit v2");
+        let main_head_oid = GitCommand::in_repo(&main_repo)
+            .args(["rev-parse", "HEAD"])
+            .run_stdout_string()
+            .expect("rev-parse HEAD")
+            .trim()
+            .to_string();
+        GitCommand::in_repo(&main_repo)
+            .args(["checkout", "--detach", "HEAD"])
+            .run_checked()
+            .expect("detach main_repo");
+
+        let plan = plan_sync_with_main_worktree(&wt_sync, &main_repo)
+            .expect("plan sync with detached main worktree");
+        assert_eq!(plan.main_branch, main_head_oid);
+        assert_eq!(plan.behind_main, 1);
+        assert_eq!(plan.ahead_of_main, 0);
+        assert!(plan.remote_main_ref.is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

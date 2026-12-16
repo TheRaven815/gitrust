@@ -167,8 +167,12 @@ impl UnifiedSelection {
     /// Synchronizes selection with a freshly refreshed status list: drops disappeared paths while
     /// preserving existing toggles and optionally auto-selecting newly appeared files.
     pub fn reconcile(&mut self, entries: &[StatusEntry], known_paths: &BTreeSet<String>) {
-        let current_set: BTreeSet<&str> = entries.iter().map(|e| e.path.as_str()).collect();
-        self.selected.retain(|p| current_set.contains(p.as_str()));
+        let selectable_set: BTreeSet<&str> = entries
+            .iter()
+            .filter(|e| !e.is_conflicted)
+            .map(|e| e.path.as_str())
+            .collect();
+        self.selected.retain(|p| selectable_set.contains(p.as_str()));
         for entry in entries {
             if !entry.is_conflicted && !known_paths.contains(&entry.path) {
                 self.selected.insert(entry.path.clone());
@@ -523,20 +527,21 @@ pub fn compact_status_tree(nodes: Vec<StatusTreeNode>) -> Vec<StatusTreeNode> {
                 mut children,
             } => {
                 children = compact_status_tree(children);
-                while children.len() == 1 {
+                while children.len() == 1
+                    && matches!(children.first(), Some(StatusTreeNode::Directory { .. }))
+                {
                     if let Some(StatusTreeNode::Directory {
                         name: child_name,
                         full_path: child_full,
                         check_state: child_state,
                         children: grand_children,
-                    }) = children.first().cloned()
+                    }) = children.pop()
                     {
-                        name = format!("{name}/{child_name}");
+                        name.push('/');
+                        name.push_str(&child_name);
                         full_path = child_full;
                         check_state = child_state;
                         children = grand_children;
-                    } else {
-                        break;
                     }
                 }
                 StatusTreeNode::Directory {
@@ -559,39 +564,78 @@ pub fn build_filtered_compacted_status_tree<F>(
 where
     F: Fn(&StatusEntry) -> TriCheckState,
 {
-    fn remap_indices(
-        nodes: Vec<StatusTreeNode>,
-        map: &[(usize, &StatusEntry)],
-    ) -> Vec<StatusTreeNode> {
-        nodes
-            .into_iter()
-            .map(|n| match n {
-                StatusTreeNode::Directory {
-                    name,
+    #[derive(Default)]
+    struct DirBuilder {
+        dirs: BTreeMap<String, DirBuilder>,
+        files: Vec<(String, usize, TriCheckState)>,
+    }
+
+    impl DirBuilder {
+        fn build(self, prefix: &str) -> (Vec<StatusTreeNode>, TriCheckState) {
+            let mut nodes = Vec::new();
+            let mut saw_checked = false;
+            let mut saw_unchecked = false;
+            let mut saw_partial = false;
+
+            for (dir_name, child) in self.dirs {
+                let full_path = if prefix.is_empty() {
+                    dir_name.clone()
+                } else {
+                    format!("{prefix}/{dir_name}")
+                };
+                let (children, state) = child.build(&full_path);
+                record_state(
+                    state,
+                    &mut saw_checked,
+                    &mut saw_unchecked,
+                    &mut saw_partial,
+                );
+                nodes.push(StatusTreeNode::Directory {
+                    name: dir_name,
                     full_path,
-                    check_state,
+                    check_state: state,
                     children,
-                } => StatusTreeNode::Directory {
-                    name,
-                    full_path,
-                    check_state,
-                    children: remap_indices(children, map),
-                },
-                StatusTreeNode::File {
+                });
+            }
+
+            let mut files = self.files;
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, entry_index, state) in files {
+                record_state(
+                    state,
+                    &mut saw_checked,
+                    &mut saw_unchecked,
+                    &mut saw_partial,
+                );
+                nodes.push(StatusTreeNode::File {
                     name,
                     entry_index,
-                    check_state,
-                } => StatusTreeNode::File {
-                    name,
-                    entry_index: map.get(entry_index).map_or(entry_index, |(orig, _)| *orig),
-                    check_state,
-                },
-            })
-            .collect()
+                    check_state: state,
+                });
+            }
+
+            let combined = combine_states(saw_checked, saw_unchecked, saw_partial);
+            (nodes, combined)
+        }
     }
-    let subset: Vec<StatusEntry> = indexed_entries.iter().map(|(_, e)| (*e).clone()).collect();
-    let raw = build_status_tree(&subset, file_check_state);
-    compact_status_tree(remap_indices(raw, indexed_entries))
+
+    let mut root = DirBuilder::default();
+    for &(orig_idx, entry) in indexed_entries {
+        let state = file_check_state(entry);
+        let segments: Vec<&str> = entry.path.split('/').filter(|s| !s.is_empty()).collect();
+        let Some((file_name, dirs)) = segments.split_last() else {
+            continue;
+        };
+        let mut cursor = &mut root;
+        for &dir in dirs {
+            cursor = cursor.dirs.entry(dir.to_string()).or_default();
+        }
+        cursor
+            .files
+            .push(((*file_name).to_string(), orig_idx, state));
+    }
+
+    compact_status_tree(root.build("").0)
 }
 
 const fn record_state(
@@ -964,8 +1008,12 @@ pub fn add_to_gitignore(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-    let normalized = relative_path.trim().replace('\\', "/");
-    if normalized.is_empty() || normalized.contains('\n') || normalized.contains('\r') {
+    let normalized = relative_path.replace('\\', "/");
+    if normalized.is_empty()
+        || normalized.trim().is_empty()
+        || normalized.contains('\n')
+        || normalized.contains('\r')
+    {
         return Err(CoreError::invalid_input(
             "path for .gitignore is empty or contains newlines",
         ));
@@ -982,7 +1030,12 @@ pub fn add_to_gitignore(
             })?;
         format!("*.{}", escape_gitignore_glob_chars(ext))
     } else {
-        escape_gitignore_pattern(&normalized)
+        let escaped = escape_gitignore_pattern(&normalized);
+        if normalized.contains('/') {
+            escaped
+        } else {
+            format!("/{escaped}")
+        }
     };
 
     let gitignore_path = resolve_nofollow_leaf(&dirs.worktree_root, ".gitignore")?;
@@ -993,7 +1046,7 @@ pub fn add_to_gitignore(
         String::new()
     };
 
-    if existing.lines().any(|line| line.trim() == pattern) {
+    if existing.lines().any(|line| line == pattern) {
         return Ok(pattern);
     }
 
@@ -1163,6 +1216,31 @@ mod tests {
         assert_eq!(sel.len(), 2);
         sel.toggle_directory("src", &entries);
         assert!(sel.is_empty());
+
+        // Reconcile must drop any previously selected file that becomes conflicted.
+        let mut sel2 = UnifiedSelection::select_all_from(&entries);
+        assert!(sel2.is_selected("src/a.rs"));
+        let mut conflicted_entries = entries.clone();
+        conflicted_entries[0].is_conflicted = true;
+        let known: BTreeSet<String> = entries.iter().map(|e| e.path.clone()).collect();
+        sel2.reconcile(&conflicted_entries, &known);
+        assert!(!sel2.is_selected("src/a.rs"));
+        assert!(sel2.is_selected("src/b.rs"));
+    }
+
+    #[test]
+    fn add_to_gitignore_anchors_root_files_and_preserves_trailing_space() {
+        let repo = create_test_repo("gitignore_root_anchor");
+        let p_root = add_to_gitignore(&repo, "secret.env", false).expect("root file");
+        assert_eq!(p_root, "/secret.env");
+
+        let p_nested = add_to_gitignore(&repo, "src/local.env", false).expect("nested file");
+        assert_eq!(p_nested, "src/local.env");
+
+        let p_trailing = add_to_gitignore(&repo, "notes ", false).expect("trailing space");
+        assert_eq!(p_trailing, r"/notes\ ");
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]

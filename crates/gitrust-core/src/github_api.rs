@@ -10,28 +10,16 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-
-/// RFC 3986 unreserved characters stay literal; every other byte (including `/`, `#`, `?`, `%`,
-/// `&`, whitespace, and control characters) is percent-encoded so a single URL path segment or
-/// query parameter value cannot inject extra path segments, query strings, or fragments.
-const PATH_SEGMENT_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~');
-
-fn encode_url_segment(segment: &str) -> String {
-    utf8_percent_encode(segment, PATH_SEGMENT_ENCODE_SET).to_string()
-}
 
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
 use crate::github_auth::{
-    build_http_agent, github_api_base, github_web_base, map_ureq_error, normalize_github_host,
+    build_http_agent_for_url, encode_query_component as encode_url_segment, github_api_base,
+    github_web_base, normalize_github_host,
 };
+use crate::proxy::map_ureq_error;
 
 /// Category bucket for repositories shown in the "Clone from GitHub" picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -182,6 +170,9 @@ pub struct PullRequestDetail {
     pub files: Vec<PullRequestFile>,
     pub reviews: Vec<PrReviewEntry>,
     pub checks: Option<CiStatusSummary>,
+    /// Non-fatal errors from sub-requests (`files`, `reviews`, `checks`) so the UI can warn the
+    /// user instead of silently presenting empty sections.
+    pub partial_errors: Vec<String>,
 }
 
 /// Parameters for creating a Pull Request from inside `GitRust`.
@@ -248,27 +239,6 @@ pub struct CiStatusSummary {
     pub actions_url: String,
 }
 
-/// Structured Markdown block for rendering PR descriptions cleanly in GPUI.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MarkdownBlock {
-    Heading {
-        level: u8,
-        text: String,
-    },
-    Paragraph(String),
-    BulletItem(String),
-    TaskItem {
-        checked: bool,
-        text: String,
-    },
-    Quote(String),
-    CodeBlock {
-        language: Option<String>,
-        code: String,
-    },
-    Divider,
-}
-
 /// Synchronous GitHub REST API v3 client (designed for `CoreRuntime` / GPUI background workers).
 #[derive(Clone)]
 pub struct GitHubClient {
@@ -295,29 +265,35 @@ impl GitHubClient {
         let norm_host = normalize_github_host(host)?;
         let api_base = github_api_base(&norm_host);
         let web_base = github_web_base(&norm_host);
+        let agent = build_http_agent_for_url(&api_base);
         Ok(Self {
             host: norm_host,
             api_base,
             web_base,
             token: token.filter(|t| !t.trim().is_empty()),
-            agent: build_http_agent(),
+            agent,
         })
     }
 
     /// Creates a client pointing at an explicit base URL (for deterministic local mock tests).
     pub fn with_api_base(api_base: impl Into<String>, token: Option<String>) -> Self {
         let base = api_base.into().trim_end_matches('/').to_string();
+        let agent = build_http_agent_for_url(&base);
         Self {
             host: base.clone(),
             web_base: base.clone(),
             api_base: base,
             token: token.filter(|t| !t.trim().is_empty()),
-            agent: build_http_agent(),
+            agent,
         }
     }
 
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.token.is_some()
     }
 
     fn apply_headers(&self, mut req: ureq::Request) -> ureq::Request {
@@ -330,16 +306,57 @@ impl GitHubClient {
         req
     }
 
-    fn get_json(&self, path: &str) -> CoreResult<serde_json::Value> {
-        let url = format!("{}{}", self.api_base, path);
+    fn get_json_with_next_link(
+        &self,
+        url: &str,
+        context_label: &str,
+    ) -> CoreResult<(serde_json::Value, Option<String>)> {
         let resp = self
-            .apply_headers(self.agent.get(&url))
+            .apply_headers(self.agent.get(url))
             .call()
             .map_err(map_ureq_error)?;
-        resp.into_json().map_err(|e| CoreError::Serialization {
-            context: format!("decoding GitHub GET {path}"),
+        let next_link = resp
+            .header("Link")
+            .and_then(|hdr| parse_next_link(hdr, &self.api_base));
+        let json = resp.into_json().map_err(|e| CoreError::Serialization {
+            context: format!("decoding GitHub GET {context_label}"),
             detail: e.to_string(),
-        })
+        })?;
+        Ok((json, next_link))
+    }
+
+    fn get_json(&self, path: &str) -> CoreResult<serde_json::Value> {
+        let url = format!("{}{}", self.api_base, path);
+        let (json, _) = self.get_json_with_next_link(&url, path)?;
+        Ok(json)
+    }
+
+    fn get_json_paginated_array(
+        &self,
+        path: &str,
+        max_pages: usize,
+    ) -> CoreResult<Vec<serde_json::Value>> {
+        let mut url = format!("{}{}", self.api_base, path);
+        let mut seen = HashSet::new();
+        let mut all = Vec::new();
+        let limit = max_pages.max(1);
+
+        for _ in 0..limit {
+            if !seen.insert(url.clone()) {
+                break;
+            }
+            let (val, next_link) = self.get_json_with_next_link(&url, path)?;
+            let arr = val.as_array().ok_or_else(|| CoreError::Serialization {
+                context: format!("parsing {path}"),
+                detail: "expected JSON array".to_string(),
+            })?;
+            all.extend(arr.iter().cloned());
+            match next_link {
+                Some(next) => url = next,
+                None => break,
+            }
+        }
+        Ok(all)
     }
 
     fn post_json(&self, path: &str, payload: &serde_json::Value) -> CoreResult<serde_json::Value> {
@@ -354,20 +371,20 @@ impl GitHubClient {
         })
     }
 
-    /// Lists authenticated user's own & organization repositories (`GET /user/repos`).
+    /// Lists authenticated user's own & organization repositories (`GET /user/repos`), following
+    /// `Link: rel="next"` pagination up to 10 pages.
     pub fn list_user_repos(
         &self,
         current_login: &str,
         per_page: u32,
     ) -> CoreResult<Vec<GitHubRepoInfo>> {
         let limit = per_page.clamp(1, 100);
-        let val = self.get_json(&format!(
-            "/user/repos?affiliation=owner,collaborator,organization_member&sort=updated&per_page={limit}"
-        ))?;
-        let arr = val.as_array().ok_or_else(|| CoreError::Serialization {
-            context: "parsing /user/repos".to_string(),
-            detail: "expected JSON array".to_string(),
-        })?;
+        let arr = self.get_json_paginated_array(
+            &format!(
+                "/user/repos?affiliation=owner,collaborator,organization_member&sort=updated&per_page={limit}"
+            ),
+            10,
+        )?;
         Ok(arr
             .iter()
             .filter_map(|item| {
@@ -394,14 +411,14 @@ impl GitHubClient {
             .collect())
     }
 
-    /// Lists authenticated user's starred repositories (`GET /user/starred`).
+    /// Lists authenticated user's starred repositories (`GET /user/starred`), following
+    /// `Link: rel="next"` pagination up to 10 pages.
     pub fn list_starred_repos(&self, per_page: u32) -> CoreResult<Vec<GitHubRepoInfo>> {
         let limit = per_page.clamp(1, 100);
-        let val = self.get_json(&format!("/user/starred?sort=updated&per_page={limit}"))?;
-        let arr = val.as_array().ok_or_else(|| CoreError::Serialization {
-            context: "parsing /user/starred".to_string(),
-            detail: "expected JSON array".to_string(),
-        })?;
+        let arr = self.get_json_paginated_array(
+            &format!("/user/starred?sort=updated&per_page={limit}"),
+            10,
+        )?;
         Ok(arr
             .iter()
             .filter_map(|item| parse_repo_json(item, GitHubRepoCategory::Starred))
@@ -409,14 +426,26 @@ impl GitHubClient {
     }
 
     /// Fetches combined, deduplicated list of Owned, Organization, and Starred repos for the
-    /// "Clone from GitHub" browser.
+    /// "Clone from GitHub" browser in parallel.
     pub fn list_all_cloneable_repos(&self, current_login: &str) -> CoreResult<Vec<GitHubRepoInfo>> {
-        let mut repos = self.list_user_repos(current_login, 100)?;
+        let (user_res, starred_res) = std::thread::scope(|s| {
+            let user_handle = s.spawn(|| self.list_user_repos(current_login, 100));
+            let starred_handle = s.spawn(|| self.list_starred_repos(60));
+            let user_res = user_handle.join().unwrap_or_else(|_| {
+                Err(CoreError::network(
+                    None,
+                    "GitHub user repositories worker panicked",
+                ))
+            });
+            let starred_res = starred_handle.join().ok().and_then(Result::ok);
+            (user_res, starred_res)
+        });
+        let mut repos = user_res?;
         let mut seen: HashSet<String> = repos
             .iter()
             .map(|r| r.full_name.to_ascii_lowercase())
             .collect();
-        if let Ok(starred) = self.list_starred_repos(60) {
+        if let Some(starred) = starred_res {
             for r in starred {
                 if seen.insert(r.full_name.to_ascii_lowercase()) {
                     repos.push(r);
@@ -494,7 +523,8 @@ impl GitHubClient {
         })
     }
 
-    /// Lists Pull Requests for `owner/repo` (`state`: `"open"`, `"closed"`, or `"all"`).
+    /// Lists Pull Requests for `owner/repo` (`state`: `"open"`, `"closed"`, or `"all"`),
+    /// following `Link: rel="next"` pagination up to 10 pages.
     pub fn list_pull_requests(
         &self,
         owner: &str,
@@ -504,20 +534,20 @@ impl GitHubClient {
         let owner_enc = encode_url_segment(owner);
         let repo_enc = encode_url_segment(repo);
         let state_enc = encode_url_segment(state);
-        let val = self.get_json(&format!(
-            "/repos/{owner_enc}/{repo_enc}/pulls?state={state_enc}&sort=updated&direction=desc&per_page=50"
-        ))?;
-        let arr = val.as_array().ok_or_else(|| CoreError::Serialization {
-            context: "parsing pull requests list".to_string(),
-            detail: "expected JSON array".to_string(),
-        })?;
+        let arr = self.get_json_paginated_array(
+            &format!(
+                "/repos/{owner_enc}/{repo_enc}/pulls?state={state_enc}&sort=updated&direction=desc&per_page=100"
+            ),
+            10,
+        )?;
         Ok(arr
             .iter()
             .filter_map(|item| parse_pr_summary(item, owner, repo))
             .collect())
     }
 
-    /// Loads full PR detail: PR metadata, changed files, review states, and head SHA CI checks.
+    /// Loads full PR detail: PR metadata, paginated changed files, paginated review states, and
+    /// head SHA CI checks. Non-fatal sub-request failures are reported in `partial_errors`.
     pub fn get_pull_request_detail(
         &self,
         owner: &str,
@@ -533,30 +563,77 @@ impl GitHubClient {
                 detail: "missing required PR fields".to_string(),
             })?;
 
-        let files = self
-            .get_json(&format!(
-                "/repos/{owner_enc}/{repo_enc}/pulls/{number}/files?per_page=100"
-            ))
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .map_or_default(|arr| arr.iter().filter_map(parse_pr_file).collect());
+        let head_sha = summary.head_sha.clone();
+        let files_path = format!("/repos/{owner_enc}/{repo_enc}/pulls/{number}/files?per_page=100");
+        let reviews_path =
+            format!("/repos/{owner_enc}/{repo_enc}/pulls/{number}/reviews?per_page=100");
 
-        let reviews: Vec<PrReviewEntry> = self
-            .get_json(&format!(
-                "/repos/{owner_enc}/{repo_enc}/pulls/{number}/reviews?per_page=50"
-            ))
-            .ok()
-            .and_then(|v| v.as_array().cloned())
-            .map_or_default(|arr| arr.iter().filter_map(parse_pr_review).collect());
+        let (files_res, reviews_res, checks_res) = std::thread::scope(|s| {
+            let files_handle = s.spawn(|| {
+                self.get_json_paginated_array(&files_path, 10)
+                    .map(|arr| arr.iter().filter_map(parse_pr_file).collect::<Vec<_>>())
+            });
+            let reviews_handle = s.spawn(|| {
+                self.get_json_paginated_array(&reviews_path, 10)
+                    .map(|arr| arr.iter().filter_map(parse_pr_review).collect::<Vec<_>>())
+            });
+            let checks_handle = s.spawn(|| {
+                if head_sha.is_empty() {
+                    None
+                } else {
+                    Some(self.get_commit_ci_status(owner, repo, &head_sha))
+                }
+            });
+
+            let files_res = files_handle.join().unwrap_or_else(|_| {
+                Err(CoreError::network(
+                    None,
+                    "PR changed-files worker panicked",
+                ))
+            });
+            let reviews_res = reviews_handle.join().unwrap_or_else(|_| {
+                Err(CoreError::network(None, "PR reviews worker panicked"))
+            });
+            let checks_res = checks_handle.join().unwrap_or_else(|_| {
+                Some(Err(CoreError::network(
+                    None,
+                    "PR CI checks worker panicked",
+                )))
+            });
+            (files_res, reviews_res, checks_res)
+        });
+
+        let mut partial_errors = Vec::new();
+        let files = match files_res {
+            Ok(items) => items,
+            Err(err) => {
+                partial_errors.push(format!(
+                    "Changed files unavailable: {}",
+                    err.user_message_active()
+                ));
+                Vec::new()
+            }
+        };
+        let reviews = match reviews_res {
+            Ok(items) => items,
+            Err(err) => {
+                partial_errors.push(format!("Reviews unavailable: {}", err.user_message_active()));
+                Vec::new()
+            }
+        };
+        let checks = match checks_res {
+            Some(Ok(summary)) => Some(summary),
+            Some(Err(err)) => {
+                partial_errors.push(format!(
+                    "CI checks unavailable: {}",
+                    err.user_message_active()
+                ));
+                None
+            }
+            None => None,
+        };
 
         summary.review_state = aggregate_review_state(&reviews);
-
-        let checks = if summary.head_sha.is_empty() {
-            None
-        } else {
-            self.get_commit_ci_status(owner, repo, &summary.head_sha)
-                .ok()
-        };
         if let Some(ref c) = checks {
             summary.ci_state = Some(c.state);
         }
@@ -566,6 +643,7 @@ impl GitHubClient {
             files,
             reviews,
             checks,
+            partial_errors,
         })
     }
 
@@ -598,7 +676,8 @@ impl GitHubClient {
         })
     }
 
-    /// Fetches GitHub Check Runs / Actions workflow status for a commit SHA or branch name.
+    /// Fetches GitHub Check Runs / Actions workflow status for a commit SHA or branch name,
+    /// following `Link: rel="next"` pagination up to 5 pages.
     pub fn get_commit_ci_status(
         &self,
         owner: &str,
@@ -609,17 +688,58 @@ impl GitHubClient {
         let owner_enc = encode_url_segment(owner);
         let repo_enc = encode_url_segment(repo);
         let ref_enc = encode_url_segment(trimmed);
-        let val = self.get_json(&format!(
-            "/repos/{owner_enc}/{repo_enc}/commits/{ref_enc}/check-runs?per_page=50"
-        ))?;
-        let runs: Vec<CheckRunInfo> = val
-            .get("check_runs")
-            .and_then(serde_json::Value::as_array)
-            .map_or_default(|arr| arr.iter().filter_map(parse_check_run).collect());
+        let path = format!("/repos/{owner_enc}/{repo_enc}/commits/{ref_enc}/check-runs?per_page=50");
+        let mut url = format!("{}{}", self.api_base, path);
+        let mut seen = HashSet::new();
+        let mut runs = Vec::new();
+
+        for _ in 0..5 {
+            if !seen.insert(url.clone()) {
+                break;
+            }
+            let (val, next_link) = self.get_json_with_next_link(&url, &path)?;
+            if let Some(arr) = val.get("check_runs").and_then(serde_json::Value::as_array) {
+                runs.extend(arr.iter().filter_map(parse_check_run));
+            }
+            match next_link {
+                Some(next) => url = next,
+                None => break,
+            }
+        }
 
         let actions_url = format!("{}/{owner_enc}/{repo_enc}/actions", self.web_base);
         Ok(aggregate_ci_status(trimmed, runs, actions_url))
     }
+}
+
+/// Extracts the `rel="next"` URL from a GitHub HTTP `Link` header if it stays under `api_base`
+/// (preventing cross-origin credential leakage).
+fn parse_next_link(header: &str, api_base: &str) -> Option<String> {
+    let base = api_base.trim_end_matches('/');
+    for part in header.split(',') {
+        let mut segments = part.split(';');
+        let raw_url = segments.next()?.trim();
+        let is_next = segments.any(|param| {
+            let trimmed = param.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                k.trim().eq_ignore_ascii_case("rel")
+                    && v.trim().trim_matches('"').eq_ignore_ascii_case("next")
+            } else {
+                false
+            }
+        });
+        if !is_next {
+            continue;
+        }
+        let url = raw_url.strip_prefix('<')?.strip_suffix('>')?.trim();
+        let same_origin = url.strip_prefix(base).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with('/') || rest.starts_with('?')
+        });
+        if same_origin {
+            return Some(url.to_string());
+        }
+    }
+    None
 }
 
 /// Aggregates raw [`CheckRunInfo`] items into a single [`CiStatusSummary`] with counts and
@@ -742,15 +862,27 @@ pub fn load_pull_request_template(repo_path: &Path) -> Option<String> {
 }
 
 /// Publishes a local Git repository to GitHub in 1 click:
-/// 1. Creates the remote GitHub repository (Public or Private).
-/// 2. Adds or updates the `origin` remote.
-/// 3. Pushes the active branch with `-u origin <branch>`.
+/// 1. Refuses to overwrite an already configured `origin` remote (before creating any remote repo).
+/// 2. Creates the remote GitHub repository (Public or Private).
+/// 3. Adds the `origin` remote.
+/// 4. Pushes the active branch with `-u origin <branch>`.
 pub fn publish_local_repo_to_github(
     repo_path: &Path,
     client: &GitHubClient,
     req: &CreateGitHubRepoRequest,
     use_ssh: bool,
 ) -> CoreResult<PublishedRepoOutcome> {
+    // Guard against silently clobbering an existing `origin` remote before creating anything on GitHub.
+    let existing_origin = GitCommand::new(Some(repo_path))
+        .args(["remote", "get-url", "origin"])
+        .output()?;
+    if existing_origin.success() {
+        let existing_url = existing_origin.stdout_lossy().trim().to_string();
+        return Err(CoreError::invalid_input(format!(
+            "remote `origin` already exists ({existing_url}); remove or rename `origin` before publishing to GitHub"
+        )));
+    }
+
     let created = client.create_repository(req)?;
     let remote_url = if use_ssh && !created.ssh_url.is_empty() {
         created.ssh_url.clone()
@@ -769,20 +901,9 @@ pub fn publish_local_repo_to_github(
         active_branch
     };
 
-    // Add or update `origin` remote
-    let has_origin = GitCommand::new(Some(repo_path))
-        .args(["remote", "get-url", "origin"])
-        .run_checked()
-        .is_ok();
-    if has_origin {
-        GitCommand::new(Some(repo_path))
-            .args(["remote", "set-url", "origin", &remote_url])
-            .run_checked()?;
-    } else {
-        GitCommand::new(Some(repo_path))
-            .args(["remote", "add", "origin", &remote_url])
-            .run_checked()?;
-    }
+    GitCommand::new(Some(repo_path))
+        .args(["remote", "add", "origin", &remote_url])
+        .run_checked()?;
 
     // Push if there is at least one commit on HEAD.
     let has_head_commit = GitCommand::new(Some(repo_path))
@@ -825,8 +946,43 @@ pub fn ensure_upstream_remote_for_fork(
     Ok(url)
 }
 
+/// Strictly sanitizes a Pull Request head ref into a valid Git branch name suffix, removing
+/// `..` sequences, trailing `.lock`, leading/trailing dots or dashes, and disallowed characters.
+fn sanitize_pr_branch_slug(head_ref: &str) -> String {
+    let mut slug: String = head_ref
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while slug.contains("..") {
+        slug = slug.replace("..", "-");
+    }
+    while slug.contains("--") {
+        slug = slug.replace("--", "-");
+    }
+    slug = slug.chars().take(48).collect();
+    loop {
+        let prev_len = slug.len();
+        slug = slug.trim_end_matches(['-', '.', '_']).to_string();
+        if slug.len() >= 5 && slug[slug.len() - 5..].eq_ignore_ascii_case(".lock") {
+            slug.truncate(slug.len() - 5);
+        }
+        slug = slug.trim_start_matches(['-', '.', '_']).to_string();
+        if slug.len() == prev_len {
+            break;
+        }
+    }
+    slug
+}
+
 /// Checks out a GitHub Pull Request locally (including fork PRs!) by fetching
-/// `+refs/pull/<id>/head:refs/heads/pr/<id>-<slug>` and switching to that local branch.
+/// `refs/pull/<id>/head` into `FETCH_HEAD` and creating or fast-forwarding
+/// `refs/heads/pr/<id>-<slug>` without force-overwriting diverged local commits.
 pub fn checkout_pull_request_locally(
     repo_path: &Path,
     remote_name: &str,
@@ -838,164 +994,63 @@ pub fn checkout_pull_request_locally(
     } else {
         remote_name.trim()
     };
-    let slug: String = head_ref
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '-'
-            }
-        })
-        .collect::<String>()
-        .trim_matches('-')
-        .chars()
-        .take(48)
-        .collect();
+    let slug = sanitize_pr_branch_slug(head_ref);
     let local_branch = if slug.is_empty() {
         format!("pr/{pr_number}")
     } else {
         format!("pr/{pr_number}-{slug}")
     };
-    let refspec = format!("+refs/pull/{pr_number}/head:refs/heads/{local_branch}");
+    let fetch_ref = format!("refs/pull/{pr_number}/head");
 
     GitCommand::new(Some(repo_path))
-        .args(["fetch", remote, &refspec])
+        .args(["fetch", remote, &fetch_ref])
         .run_checked()?;
-    GitCommand::new(Some(repo_path))
-        .args(["checkout", &local_branch])
-        .run_checked()?;
+
+    let full_local_ref = format!("refs/heads/{local_branch}");
+    let branch_exists = GitCommand::new(Some(repo_path))
+        .args(["show-ref", "--verify", "--quiet", &full_local_ref])
+        .output()?
+        .success();
+
+    if !branch_exists {
+        GitCommand::new(Some(repo_path))
+            .args(["checkout", "-b", &local_branch, "FETCH_HEAD"])
+            .run_checked()?;
+        return Ok(local_branch);
+    }
+
+    // Only advance an existing local PR branch if it is strictly fast-forwardable to `FETCH_HEAD`
+    // so local commits on `pr/<id>-...` are never silently destroyed.
+    let can_ff = GitCommand::new(Some(repo_path))
+        .args(["merge-base", "--is-ancestor", &full_local_ref, "FETCH_HEAD"])
+        .output()?
+        .success();
+    if !can_ff {
+        return Err(CoreError::invalid_input(format!(
+            "local branch `{local_branch}` already exists and has local commits that differ from PR #{pr_number}; rename or delete it before checking out again"
+        )));
+    }
+
+    let current_branch = GitCommand::new(Some(repo_path))
+        .args(["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(crate::git_cli::GitOutput::success)
+        .map(|o| o.stdout_lossy().trim().to_string());
+
+    if current_branch.as_deref() == Some(local_branch.as_str()) {
+        GitCommand::new(Some(repo_path))
+            .args(["merge", "--ff-only", "FETCH_HEAD"])
+            .run_checked()?;
+    } else {
+        GitCommand::new(Some(repo_path))
+            .args(["branch", "-f", &local_branch, "FETCH_HEAD"])
+            .run_checked()?;
+        GitCommand::new(Some(repo_path))
+            .args(["checkout", &local_branch])
+            .run_checked()?;
+    }
     Ok(local_branch)
-}
-
-/// Parses lightweight GitHub-flavored Markdown (headings, bullets, task checkboxes, blockquotes,
-/// fenced code blocks, dividers, and paragraphs) for the PR Detail view.
-#[allow(clippy::too_many_lines)]
-pub fn parse_simple_markdown(input: &str) -> Vec<MarkdownBlock> {
-    let mut blocks = Vec::new();
-    let mut in_code = false;
-    let mut code_lang: Option<String> = None;
-    let mut code_lines: Vec<String> = Vec::new();
-    let mut para_lines: Vec<String> = Vec::new();
-
-    let flush_para = |para_lines: &mut Vec<String>, blocks: &mut Vec<MarkdownBlock>| {
-        if !para_lines.is_empty() {
-            blocks.push(MarkdownBlock::Paragraph(para_lines.join(" ")));
-            para_lines.clear();
-        }
-    };
-
-    for raw_line in input.lines() {
-        let trimmed = raw_line.trim();
-        if let Some(fence_rest) = trimmed.strip_prefix("```") {
-            flush_para(&mut para_lines, &mut blocks);
-            if in_code {
-                blocks.push(MarkdownBlock::CodeBlock {
-                    language: code_lang.take(),
-                    code: code_lines.join("\n"),
-                });
-                code_lines.clear();
-                in_code = false;
-            } else {
-                in_code = true;
-                let lang = fence_rest.trim();
-                code_lang = (!lang.is_empty()).then(|| lang.to_string());
-            }
-            continue;
-        }
-
-        if in_code {
-            code_lines.push(raw_line.to_string());
-            continue;
-        }
-
-        if trimmed.is_empty() {
-            flush_para(&mut para_lines, &mut blocks);
-            continue;
-        }
-
-        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::Divider);
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("### ") {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::Heading {
-                level: 3,
-                text: rest.trim().to_string(),
-            });
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("## ") {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::Heading {
-                level: 2,
-                text: rest.trim().to_string(),
-            });
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix("# ") {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::Heading {
-                level: 1,
-                text: rest.trim().to_string(),
-            });
-            continue;
-        }
-
-        if let Some(rest) = trimmed
-            .strip_prefix("- [x] ")
-            .or_else(|| trimmed.strip_prefix("- [X] "))
-            .or_else(|| trimmed.strip_prefix("* [x] "))
-            .or_else(|| trimmed.strip_prefix("* [X] "))
-        {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::TaskItem {
-                checked: true,
-                text: rest.trim().to_string(),
-            });
-            continue;
-        }
-        if let Some(rest) = trimmed
-            .strip_prefix("- [ ] ")
-            .or_else(|| trimmed.strip_prefix("* [ ] "))
-        {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::TaskItem {
-                checked: false,
-                text: rest.trim().to_string(),
-            });
-            continue;
-        }
-
-        if let Some(rest) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-        {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::BulletItem(rest.trim().to_string()));
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("> ") {
-            flush_para(&mut para_lines, &mut blocks);
-            blocks.push(MarkdownBlock::Quote(rest.trim().to_string()));
-            continue;
-        }
-
-        para_lines.push(trimmed.to_string());
-    }
-
-    if in_code {
-        blocks.push(MarkdownBlock::CodeBlock {
-            language: code_lang.take(),
-            code: code_lines.join("\n"),
-        });
-    }
-    flush_para(&mut para_lines, &mut blocks);
-    blocks
 }
 
 fn parse_repo_json(
@@ -1357,9 +1412,11 @@ fn parse_check_run(val: &serde_json::Value) -> Option<CheckRunInfo> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::net::TcpListener;
     use std::thread;
+
+    use crate::proxy::read_http_request;
 
     use super::*;
 
@@ -1485,14 +1542,15 @@ mod tests {
         .expect("write template");
 
         let loaded = load_pull_request_template(&work).expect("load PR template");
-        let md = parse_simple_markdown(&loaded);
-        assert!(matches!(md[0], MarkdownBlock::Heading { level: 2, .. }));
+        let doc = crate::markdown::parse_document(&loaded, true);
         assert!(matches!(
-            md[1],
-            MarkdownBlock::TaskItem { checked: false, .. }
+            doc.blocks[0],
+            crate::markdown::Block::Heading { level: 2, .. }
         ));
-        assert!(matches!(md[2], MarkdownBlock::Quote(_)));
-        assert!(matches!(md[3], MarkdownBlock::CodeBlock { .. }));
+        assert!(doc.blocks.iter().any(|b| matches!(
+            b,
+            crate::markdown::Block::Code { language, .. } if language == "rust"
+        )));
 
         // Commit, push `main`, and simulate a GitHub `refs/pull/7/head` ref on bare remote.
         GitCommand::new(Some(&work))
@@ -1517,39 +1575,6 @@ mod tests {
         assert_eq!(local_br, "pr/7-feat-fork-pr");
 
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
-        let mut data = Vec::new();
-        let mut buf = [0u8; 2048];
-        let mut content_len: usize = 0;
-        let mut header_end: Option<usize> = None;
-
-        while let Ok(n) = stream.read(&mut buf) {
-            if n == 0 {
-                break;
-            }
-            data.extend_from_slice(&buf[..n]);
-            if header_end.is_none()
-                && let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n")
-            {
-                header_end = Some(pos + 4);
-                let hdr = String::from_utf8_lossy(&data[..pos]);
-                for line in hdr.lines() {
-                    if let Some((k, v)) = line.split_once(':')
-                        && k.trim().eq_ignore_ascii_case("content-length")
-                    {
-                        content_len = v.trim().parse().unwrap_or(0);
-                    }
-                }
-            }
-            if let Some(end) = header_end
-                && data.len() >= end + content_len
-            {
-                break;
-            }
-        }
-        String::from_utf8_lossy(&data).into_owned()
     }
 
     #[test]
@@ -1614,5 +1639,189 @@ mod tests {
             "unexpected org request line: {}",
             lines[1]
         );
+    }
+
+    #[test]
+    fn paginates_link_next_headers_and_surfaces_pr_detail_partial_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let addr = listener.local_addr().expect("addr");
+        let base = format!("http://{addr}");
+        let base_srv = base.clone();
+
+        // Cross-origin `Link: next` must be ignored so Bearer tokens never leak.
+        assert_eq!(
+            parse_next_link(
+                r#"<https://evil.example/user/repos?page=2>; rel="next""#,
+                &base
+            ),
+            None
+        );
+        assert_eq!(
+            parse_next_link(
+                &format!(r#"<{base}/user/repos?page=2>; rel="next", <{base}/user/repos?page=5>; rel="last""#),
+                &base
+            ),
+            Some(format!("{base}/user/repos?page=2"))
+        );
+
+        let server = thread::spawn(move || {
+            for _ in 0..6 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let req = read_http_request(&mut stream);
+                let first_line = req.lines().next().unwrap_or("");
+
+                let (status, extra_hdr, body) = if first_line.starts_with("GET /user/repos?")
+                    && !first_line.contains("page=2")
+                {
+                    (
+                        "200 OK",
+                        format!("Link: <{base_srv}/user/repos?page=2>; rel=\"next\"\r\n"),
+                        r#"[{"id":1,"full_name":"alex/r1","name":"r1","owner":{"login":"alex","type":"User"},"private":false,"fork":false,"default_branch":"main","clone_url":"https://github.com/alex/r1.git","ssh_url":"git@github.com:alex/r1.git","html_url":"https://github.com/alex/r1","stargazers_count":1,"updated_at":"2026-12-09T10:00:00Z"}]"#,
+                    )
+                } else if first_line.starts_with("GET /user/repos?page=2") {
+                    (
+                        "200 OK",
+                        String::new(),
+                        r#"[{"id":2,"full_name":"alex/r2","name":"r2","owner":{"login":"alex","type":"User"},"private":false,"fork":false,"default_branch":"main","clone_url":"https://github.com/alex/r2.git","ssh_url":"git@github.com:alex/r2.git","html_url":"https://github.com/alex/r2","stargazers_count":2,"updated_at":"2026-12-09T09:00:00Z"}]"#,
+                    )
+                } else if first_line.starts_with("GET /repos/alex/r1/pulls/9 ") {
+                    (
+                        "200 OK",
+                        String::new(),
+                        r#"{"number":9,"title":"Partial failure PR","state":"open","draft":false,"user":{"login":"alex"},"head":{"ref":"feat/p","sha":"abc1234","repo":{"full_name":"alex/r1"}},"base":{"ref":"main"},"html_url":"https://github.com/alex/r1/pull/9","updated_at":"2026-12-09T11:00:00Z","body":""}"#,
+                    )
+                } else if first_line.starts_with("GET /repos/alex/r1/pulls/9/files") {
+                    ("500 Internal Server Error", String::new(), r#"{"message":"files boom"}"#)
+                } else if first_line.starts_with("GET /repos/alex/r1/pulls/9/reviews") {
+                    ("200 OK", String::new(), "[]")
+                } else {
+                    ("500 Internal Server Error", String::new(), r#"{"message":"checks boom"}"#)
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let client = GitHubClient::with_api_base(base, Some("ghp_test".to_string()));
+        let repos = client.list_user_repos("alex", 1).expect("paginated repos");
+        assert_eq!(repos.len(), 2);
+        assert_eq!(repos[0].full_name, "alex/r1");
+        assert_eq!(repos[1].full_name, "alex/r2");
+
+        let detail = client
+            .get_pull_request_detail("alex", "r1", 9)
+            .expect("detail with partial errors");
+        assert_eq!(detail.files.len(), 0);
+        assert_eq!(detail.checks, None);
+        assert_eq!(
+            detail.partial_errors.len(),
+            2,
+            "expected files & checks partial errors, got: {:?}",
+            detail.partial_errors
+        );
+
+        server.join().expect("server");
+    }
+
+    #[test]
+    fn sanitizes_pr_slugs_protects_diverged_pr_branch_and_guards_existing_origin() {
+        assert_eq!(sanitize_pr_branch_slug("feat..evil.lock"), "feat-evil");
+        assert_eq!(sanitize_pr_branch_slug("..foo.LOCK.."), "foo");
+        assert_eq!(sanitize_pr_branch_slug(".lock"), "");
+        assert_eq!(sanitize_pr_branch_slug("feat/a--b/c."), "feat-a-b-c");
+
+        let root = std::env::temp_dir().join(format!("gitrust_pr_safe_{}", std::process::id()));
+        let bare = root.join("remote.git");
+        let work = root.join("work");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&bare).expect("mkdir bare");
+        std::fs::create_dir_all(&work).expect("mkdir work");
+
+        GitCommand::new(Some(&bare))
+            .args(["init", "--bare"])
+            .run_checked()
+            .expect("bare init");
+        GitCommand::new(Some(&work))
+            .args(["init", "-b", "main"])
+            .run_checked()
+            .expect("work init");
+        GitCommand::new(Some(&work))
+            .args(["config", "user.name", "Tester"])
+            .run_checked()
+            .expect("name");
+        GitCommand::new(Some(&work))
+            .args(["config", "user.email", "t@example.com"])
+            .run_checked()
+            .expect("email");
+        std::fs::write(work.join("a.txt"), "v1\n").expect("write v1");
+        GitCommand::new(Some(&work))
+            .args(["add", "."])
+            .run_checked()
+            .expect("add");
+        GitCommand::new(Some(&work))
+            .args(["commit", "-m", "v1"])
+            .run_checked()
+            .expect("commit v1");
+        GitCommand::new(Some(&work))
+            .args(["remote", "add", "origin", &bare.to_string_lossy()])
+            .run_checked()
+            .expect("remote add");
+        GitCommand::new(Some(&work))
+            .args(["push", "origin", "HEAD:refs/pull/12/head"])
+            .run_checked()
+            .expect("push pr ref");
+
+        // Publish must refuse before touching HTTP when `origin` already exists.
+        let dummy_client = GitHubClient::with_api_base("http://127.0.0.1:1", None);
+        let pub_err = publish_local_repo_to_github(
+            &work,
+            &dummy_client,
+            &CreateGitHubRepoRequest {
+                name: "demo".to_string(),
+                description: None,
+                private: true,
+                organization: None,
+            },
+            false,
+        )
+        .expect_err("existing origin must block publish");
+        assert!(
+            pub_err.to_string().contains("origin"),
+            "unexpected error: {pub_err}"
+        );
+
+        // Checkout with tricky `..` and `.lock` head_ref succeeds with sanitized name.
+        let local_br = checkout_pull_request_locally(&work, "origin", 12, "feat..bad.lock")
+            .expect("initial checkout");
+        assert_eq!(local_br, "pr/12-feat-bad");
+
+        // Make a local commit on the PR branch so it diverges from `refs/pull/12/head`.
+        std::fs::write(work.join("local.txt"), "keep me\n").expect("write local");
+        GitCommand::new(Some(&work))
+            .args(["add", "."])
+            .run_checked()
+            .expect("add local");
+        GitCommand::new(Some(&work))
+            .args(["commit", "-m", "local work"])
+            .run_checked()
+            .expect("commit local");
+        GitCommand::new(Some(&work))
+            .args(["checkout", "main"])
+            .run_checked()
+            .expect("back to main");
+
+        // Re-checking out PR #12 must refuse instead of force-overwriting local work.
+        let err = checkout_pull_request_locally(&work, "origin", 12, "feat..bad.lock")
+            .expect_err("must refuse overwriting diverged local PR branch");
+        assert!(
+            err.to_string().contains(&local_br),
+            "unexpected checkout error: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

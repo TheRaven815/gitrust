@@ -6,7 +6,7 @@ use std::cmp::{Ordering as CmpOrdering, Reverse};
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -137,68 +137,125 @@ type BoxedTask = Box<dyn FnOnce() + Send + 'static>;
 struct PoolQueue {
     tasks: VecDeque<BoxedTask>,
     closed: bool,
+    spawned: usize,
+    spawning: usize,
+    idle: usize,
+}
+
+struct PoolShared {
+    kind: PoolKind,
+    max_workers: usize,
+    queue: Mutex<PoolQueue>,
+    cvar: Condvar,
+    handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 #[derive(Clone)]
 struct PoolHandle {
-    state: Arc<(Mutex<PoolQueue>, Condvar)>,
+    shared: Arc<PoolShared>,
 }
 
 impl PoolHandle {
     fn enqueue(&self, task: BoxedTask) -> bool {
-        let (lock, cvar) = &*self.state;
-        let mut queue = match lock.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
+        let spawn_idx = {
+            let mut queue = match self.shared.queue.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if queue.closed {
+                return false;
+            }
+            queue.tasks.push_back(task);
+            if queue.idle > 0 {
+                self.shared.cvar.notify_one();
+                None
+            } else if queue.spawned < self.shared.max_workers {
+                let idx = queue.spawned;
+                queue.spawned += 1;
+                queue.spawning += 1;
+                Some(idx)
+            } else {
+                self.shared.cvar.notify_one();
+                None
+            }
         };
-        if queue.closed {
-            return false;
+
+        if let Some(idx) = spawn_idx {
+            let shared_for_thread = Arc::clone(&self.shared);
+            let name = format!("{}-{idx}", self.shared.kind.thread_name_prefix());
+            let spawn_res = thread::Builder::new()
+                .name(name)
+                .spawn(move || worker_loop(&shared_for_thread));
+            if let Ok(handle) = spawn_res {
+                let mut handles = match self.shared.handles.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                handles.push(handle);
+                drop(handles);
+                let mut queue = match self.shared.queue.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                queue.spawning = queue.spawning.saturating_sub(1);
+                if queue.closed && queue.spawning == 0 {
+                    self.shared.cvar.notify_all();
+                }
+            } else {
+                let mut queue = match self.shared.queue.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                queue.spawned = queue.spawned.saturating_sub(1);
+                queue.spawning = queue.spawning.saturating_sub(1);
+                self.shared.cvar.notify_all();
+            }
         }
-        queue.tasks.push_back(task);
-        cvar.notify_one();
         true
     }
 }
 
 struct WorkerPool {
-    state: Arc<(Mutex<PoolQueue>, Condvar)>,
-    handles: Vec<JoinHandle<()>>,
+    shared: Arc<PoolShared>,
 }
 
 impl WorkerPool {
+    /// Creates a lazy worker pool that spawns up to `worker_count` OS threads on demand.
     fn new(kind: PoolKind, worker_count: usize) -> Self {
-        let count = worker_count.max(1);
-        let state = Arc::new((
-            Mutex::new(PoolQueue {
+        let max_workers = worker_count.max(1);
+        let shared = Arc::new(PoolShared {
+            kind,
+            max_workers,
+            queue: Mutex::new(PoolQueue {
                 tasks: VecDeque::new(),
                 closed: false,
+                spawned: 0,
+                spawning: 0,
+                idle: 0,
             }),
-            Condvar::new(),
-        ));
-
-        let mut handles = Vec::with_capacity(count);
-        for idx in 0..count {
-            let shared = Arc::clone(&state);
-            let name = format!("{}-{idx}", kind.thread_name_prefix());
-            let handle = thread::Builder::new()
-                .name(name)
-                .spawn(move || worker_loop(&shared))
-                .expect("failed to spawn runtime worker thread");
-            handles.push(handle);
-        }
-
-        Self { state, handles }
+            cvar: Condvar::new(),
+            handles: Mutex::new(Vec::new()),
+        });
+        Self { shared }
     }
 
     fn handle(&self) -> PoolHandle {
         PoolHandle {
-            state: Arc::clone(&self.state),
+            shared: Arc::clone(&self.shared),
         }
     }
 
+    #[cfg(test)]
+    fn spawned_worker_count(&self) -> usize {
+        let queue = match self.shared.queue.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        queue.spawned
+    }
+
     fn close(&self, discard_pending: bool) {
-        let (lock, cvar) = &*self.state;
-        let mut queue = match lock.lock() {
+        let mut queue = match self.shared.queue.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
@@ -206,36 +263,56 @@ impl WorkerPool {
         if discard_pending {
             queue.tasks.clear();
         }
-        cvar.notify_all();
+        self.shared.cvar.notify_all();
     }
 
     fn join(&mut self) {
-        for handle in self.handles.drain(..) {
+        // Wait for any in-flight lazy thread spawn to register its JoinHandle.
+        {
+            let mut queue = match self.shared.queue.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            while queue.spawning > 0 {
+                queue = match self.shared.cvar.wait(queue) {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+            }
+        }
+        let drained: Vec<JoinHandle<()>> = {
+            let mut handles = match self.shared.handles.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            handles.drain(..).collect()
+        };
+        for handle in drained {
             let _ = handle.join();
         }
     }
 }
 
-fn worker_loop(shared: &(Mutex<PoolQueue>, Condvar)) {
-    let (lock, cvar) = shared;
+fn worker_loop(shared: &PoolShared) {
     loop {
         let next_task = {
-            let mut queue = match lock.lock() {
+            let mut queue = match shared.queue.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            while queue.tasks.is_empty() && !queue.closed {
-                queue = match cvar.wait(queue) {
+            loop {
+                if let Some(task) = queue.tasks.pop_front() {
+                    break Some(task);
+                }
+                if queue.closed {
+                    break None;
+                }
+                queue.idle += 1;
+                queue = match shared.cvar.wait(queue) {
                     Ok(g) => g,
                     Err(poisoned) => poisoned.into_inner(),
                 };
-            }
-            if let Some(task) = queue.tasks.pop_front() {
-                Some(task)
-            } else if queue.closed {
-                None
-            } else {
-                continue;
+                queue.idle = queue.idle.saturating_sub(1);
             }
         };
 
@@ -249,9 +326,12 @@ fn worker_loop(shared: &(Mutex<PoolQueue>, Condvar)) {
 
 /// Per-repository (`git-common-dir`) lock table enabling parallel writes across distinct repos
 /// while strictly serializing concurrent mutations targeting the same repo or linked worktrees.
+///
+/// Entries are held via [`Weak`] references so removed/inactive repositories release their mutexes
+/// automatically instead of accumulating indefinitely.
 #[derive(Debug, Default)]
 pub struct RepoLockTable {
-    locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
 }
 
 impl RepoLockTable {
@@ -261,7 +341,24 @@ impl RepoLockTable {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        Arc::clone(map.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            return existing;
+        }
+        if map.len() >= 64 {
+            map.retain(|_, weak| weak.strong_count() > 0);
+        }
+        let arc = Arc::new(Mutex::new(()));
+        map.insert(key, Arc::downgrade(&arc));
+        arc
+    }
+
+    #[cfg(test)]
+    fn entry_count(&self) -> usize {
+        let map = match self.locks.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.len()
     }
 }
 
@@ -276,6 +373,20 @@ fn global_repo_locks() -> &'static Arc<RepoLockTable> {
 /// scratch-index staging and commits) so linked worktrees never race on `.git/index` or refs.
 pub fn repo_write_lock(repo_or_common_dir: &Path) -> Arc<Mutex<()>> {
     global_repo_locks().lock_for(repo_or_common_dir)
+}
+
+/// Resolves `repo_path`'s Git directories, acquires the shared per-repository write lock on
+/// `common_dir`, and runs `op` while holding the lock.
+pub(crate) fn with_repo_write_lock<T>(
+    repo_path: &Path,
+    op: impl FnOnce(&crate::worktree::ResolvedGitDirs) -> crate::error::CoreResult<T>,
+) -> crate::error::CoreResult<T> {
+    let dirs = crate::worktree::resolve_git_dirs(repo_path)?;
+    let lock = repo_write_lock(&dirs.common_dir);
+    let _guard = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    op(&dirs)
 }
 
 #[derive(Default)]
@@ -358,13 +469,14 @@ struct DebounceState {
     heap: BinaryHeap<Reverse<ScheduledDebounce>>,
     latest_seq: HashMap<String, u64>,
     draining: bool,
+    spawned: bool,
 }
 
 /// Dedicated single-thread timer wheel for debounced tasks so worker pool threads are never
-/// occupied by sleep loops.
+/// occupied by sleep loops. The timer thread is spawned lazily on the first debounced task.
 struct DebounceScheduler {
     state: Arc<(Mutex<DebounceState>, Condvar)>,
-    handle: Option<JoinHandle<()>>,
+    handle: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl DebounceScheduler {
@@ -374,18 +486,14 @@ impl DebounceScheduler {
                 heap: BinaryHeap::new(),
                 latest_seq: HashMap::new(),
                 draining: false,
+                spawned: false,
             }),
             Condvar::new(),
         ));
-        let shared = Arc::clone(&state);
-        let handle = thread::Builder::new()
-            .name("gitrust-debounce".to_string())
-            .spawn(move || debounce_loop(&shared))
-            .expect("failed to spawn runtime debounce thread");
 
         Self {
             state,
-            handle: Some(handle),
+            handle: Mutex::new(None),
         }
     }
 
@@ -398,22 +506,50 @@ impl DebounceScheduler {
         dispatch: BoxedTask,
     ) -> bool {
         let (lock, cvar) = &*self.state;
-        let mut st = match lock.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
+        let should_spawn = {
+            let mut st = match lock.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if st.draining {
+                return false;
+            }
+            st.latest_seq.insert(key.clone(), seq);
+            st.heap.push(Reverse(ScheduledDebounce {
+                deadline: Instant::now() + delay,
+                seq,
+                key,
+                dispatch,
+                ownership,
+            }));
+            cvar.notify_one();
+            if st.spawned {
+                false
+            } else {
+                st.spawned = true;
+                true
+            }
         };
-        if st.draining {
-            return false;
+        if should_spawn {
+            let shared = Arc::clone(&self.state);
+            if let Ok(handle) = thread::Builder::new()
+                .name("gitrust-debounce".to_string())
+                .spawn(move || debounce_loop(&shared))
+            {
+                let mut slot = match self.handle.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                *slot = Some(handle);
+            } else {
+                let mut st = match lock.lock() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                st.spawned = false;
+                return false;
+            }
         }
-        st.latest_seq.insert(key.clone(), seq);
-        st.heap.push(Reverse(ScheduledDebounce {
-            deadline: Instant::now() + delay,
-            seq,
-            key,
-            dispatch,
-            ownership,
-        }));
-        cvar.notify_one();
         true
     }
 
@@ -429,7 +565,14 @@ impl DebounceScheduler {
             st.latest_seq.clear();
             cvar.notify_all();
         }
-        if let Some(handle) = self.handle.take() {
+        let handle = {
+            let mut slot = match self.handle.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            slot.take()
+        };
+        if let Some(handle) = handle {
             let _ = handle.join();
         }
     }
@@ -1156,5 +1299,54 @@ mod tests {
         );
         assert!(!debounce_ran.load(Ordering::SeqCst));
         assert!(!queued_prefetch_ran.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn lazy_worker_pools_start_with_zero_threads_and_repo_lock_table_reclaims_weak_entries() {
+        let mut runtime = CoreRuntime::with_defaults();
+        assert_eq!(runtime.status.spawned_worker_count(), 0);
+        assert_eq!(runtime.scan.spawned_worker_count(), 0);
+        assert_eq!(runtime.auto_fetch.spawned_worker_count(), 0);
+        assert_eq!(runtime.prefetch.spawned_worker_count(), 0);
+
+        let done = Arc::new((Mutex::new(false), Condvar::new()));
+        let done_w = Arc::clone(&done);
+        assert_eq!(
+            runtime.submit(PoolKind::Status, TaskOptions::default(), move || {
+                let (lock, cvar) = &*done_w;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }),
+            SubmitOutcome::Queued
+        );
+        {
+            let (lock, cvar) = &*done;
+            let mut g = lock.lock().unwrap();
+            while !*g {
+                g = cvar.wait(g).unwrap();
+            }
+        }
+        assert_eq!(runtime.status.spawned_worker_count(), 1);
+        assert_eq!(runtime.scan.spawned_worker_count(), 0);
+        runtime.shutdown();
+
+        // RepoLockTable shares the same Arc while held and prunes dead weak refs once dropped.
+        let table = RepoLockTable::default();
+        let p0 = PathBuf::from("/tmp/repo-0");
+        let a1 = table.lock_for(&p0);
+        let a2 = table.lock_for(&p0);
+        assert!(Arc::ptr_eq(&a1, &a2));
+        drop(a1);
+        drop(a2);
+
+        // Insert > 64 transient repo paths and drop them immediately; pruning keeps the map tiny.
+        for i in 1..=80 {
+            let _tmp = table.lock_for(&PathBuf::from(format!("/tmp/ephemeral-repo-{i}")));
+        }
+        assert!(
+            table.entry_count() < 64,
+            "expected dead Weak repo locks to be pruned, got {}",
+            table.entry_count()
+        );
     }
 }

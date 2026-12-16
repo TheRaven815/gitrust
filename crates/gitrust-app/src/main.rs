@@ -12,9 +12,9 @@ use std::process::ExitCode;
 
 use gitrust_app::workspace::model::RepoSummary;
 use gitrust_core::platform::default_app_data_dir;
-use gitrust_core::{
-    PreferencesStore, RegistryHandle, active_locale, probe_git_executable, resolve_git_executable,
-};
+#[cfg(not(feature = "gui"))]
+use gitrust_core::{probe_git_executable, resolve_git_executable};
+use gitrust_core::{PreferencesStore, RegistryHandle, active_locale};
 
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
@@ -96,8 +96,6 @@ fn launch_gui() -> gitrust_core::CoreResult<()> {
     let db_path = data_dir.join("registry.db");
 
     let prefs_store = PreferencesStore::open(&prefs_path)?;
-    let git_bin = resolve_git_executable(None);
-    let _ = probe_git_executable(&git_bin);
     let registry = RegistryHandle::open(&db_path)?;
     let mut worktrees = registry.list_worktrees().unwrap_or_default();
     if worktrees.is_empty()

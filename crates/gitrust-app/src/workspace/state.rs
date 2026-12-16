@@ -29,7 +29,7 @@ use crate::workspace::model::{
     ChangedFileEntry, ChangesListLayout, CommitEntry, SidebarTab, WorktreeItem,
 };
 #[cfg(feature = "gui")]
-use crate::workspace::{operations, repository_board, updater_ui};
+use crate::workspace::{operations, repository_board, sidebar, updater_ui};
 
 /// Sidebar tabs, repository board cache, branch drawer toggles, and filter inputs.
 #[cfg(feature = "gui")]
@@ -37,6 +37,9 @@ use crate::workspace::{operations, repository_board, updater_ui};
 pub(crate) struct SidebarUi {
     pub(crate) tab: SidebarTab,
     pub(crate) collapsed_branch_folders: BTreeSet<String>,
+    pub(crate) branches_rev: u64,
+    pub(crate) collapsed_branch_folders_rev: u64,
+    pub(crate) branch_cache: sidebar::BranchDrawerCache,
     pub(crate) branches_favorites_only: bool,
     pub(crate) branches_show_tags: bool,
     pub(crate) branches_group_by_slash: bool,
@@ -50,13 +53,29 @@ pub(crate) struct SidebarUi {
     pub(crate) branches_detached_list_state: VirtualListState,
 }
 
-/// Working-tree changes list, staging state, and commit composer toggles.
 #[cfg(feature = "gui")]
-#[allow(clippy::struct_excessive_bools)]
+impl SidebarUi {
+    #[inline]
+    pub(crate) fn bump_branches_rev(&mut self) {
+        self.branches_rev = self.branches_rev.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn bump_collapsed_branch_folders_rev(&mut self) {
+        self.collapsed_branch_folders_rev = self.collapsed_branch_folders_rev.wrapping_add(1);
+    }
+}
+
+/// Working-tree changes list and staging state.
+#[cfg(feature = "gui")]
 pub(crate) struct ChangesUi {
     pub(crate) working_files: Vec<ChangedFileEntry>,
     pub(crate) status_entries: Vec<StatusEntry>,
     pub(crate) unified_selection: UnifiedSelection,
+    pub(crate) status_rev: u64,
+    pub(crate) selection_rev: u64,
+    pub(crate) collapsed_dirs_rev: u64,
+    pub(crate) rows_cache: sidebar::ChangesRowsCache,
     pub(crate) staging_mode: StagingMode,
     pub(crate) changes_layout: ChangesListLayout,
     pub(crate) classic_staged_open: bool,
@@ -64,13 +83,26 @@ pub(crate) struct ChangesUi {
     pub(crate) collapsed_change_dirs: BTreeSet<String>,
     pub(crate) selected_hunks: BTreeSet<usize>,
     pub(crate) selected_change_idx: usize,
-    pub(crate) commit_amend: bool,
-    pub(crate) commit_signoff: bool,
-    pub(crate) commit_no_verify: bool,
-    pub(crate) show_co_author_input: bool,
-    pub(crate) show_recent_messages_menu: bool,
-    pub(crate) confirm_before_commit: bool,
+    pub(crate) filter_input: Entity<TextField>,
     pub(crate) files_list_state: VirtualListState,
+}
+
+#[cfg(feature = "gui")]
+impl ChangesUi {
+    #[inline]
+    pub(crate) fn bump_status_rev(&mut self) {
+        self.status_rev = self.status_rev.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn bump_selection_rev(&mut self) {
+        self.selection_rev = self.selection_rev.wrapping_add(1);
+    }
+
+    #[inline]
+    pub(crate) fn bump_collapsed_dirs_rev(&mut self) {
+        self.collapsed_dirs_rev = self.collapsed_dirs_rev.wrapping_add(1);
+    }
 }
 
 /// Commit graph history, pagination, search input, and commit inspector selection state.
@@ -78,7 +110,7 @@ pub(crate) struct ChangesUi {
 pub(crate) struct HistoryUi {
     pub(crate) scope: HistoryScope,
     pub(crate) commits: Vec<CommitEntry>,
-    pub(crate) commit_records: Vec<CommitRecord>,
+    pub(crate) commit_records: Arc<Vec<CommitRecord>>,
     pub(crate) has_more: bool,
     pub(crate) next_skip: usize,
     pub(crate) load_seq: u64,
@@ -90,11 +122,10 @@ pub(crate) struct HistoryUi {
     pub(crate) expanded_commit_body_sha: Option<String>,
     pub(crate) inspector_details_expanded: bool,
     pub(crate) log_list_state: VirtualListState,
-    pub(crate) log_scrollbar_hovered: bool,
-    pub(crate) log_scrollbar_grab_offset: f32,
     pub(crate) inspector_files_list_state: VirtualListState,
     pub(crate) inspector_multi_files_list_state: VirtualListState,
     pub(crate) search_input: Entity<TextField>,
+    pub(crate) search_debounce_task: Option<gpui::Task<()>>,
 }
 
 /// Multi-tab built-in code editor, search/replace inputs, gutter diff, and Markdown preview state.
@@ -141,11 +172,12 @@ pub(crate) struct WorktreesUi {
     pub(crate) metrics_cancel: CancellationToken,
 }
 
-/// Application update checker state and periodic auto-check generation counter.
+/// Application update checker state and periodic auto-check / download generation counters.
 #[cfg(feature = "gui")]
 pub(crate) struct UpdaterUi {
     pub(crate) state: updater_ui::AppUpdateState,
     pub(crate) auto_check_generation: u64,
+    pub(crate) download_generation: u64,
 }
 
 /// Monotonic sequence counters guarding asynchronous UI requests against stale or cross-repo

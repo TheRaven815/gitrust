@@ -2,7 +2,9 @@
 //! background serializer thread so UI interactions never block on disk I/O.
 
 use std::collections::BTreeMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -213,18 +215,28 @@ impl Default for AppPreferences {
     }
 }
 
+fn clamp_finite_f32(value: f32, default: f32, min: f32, max: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
+
 impl AppPreferences {
-    /// Clamps numeric fields into safe UI ranges.
+    /// Clamps numeric fields into safe UI ranges and resets non-finite (`NaN`/`inf`) floats to
+    /// their defaults.
     pub fn sanitize(&mut self) {
-        self.ui_scale = self.ui_scale.clamp(0.9, 1.3);
-        self.font_size = self.font_size.clamp(10.0, 24.0);
-        self.line_height = self.line_height.clamp(1.1, 2.2);
+        self.ui_scale = clamp_finite_f32(self.ui_scale, 1.0, 0.9, 1.3);
+        self.font_size = clamp_finite_f32(self.font_size, 13.0, 10.0, 24.0);
+        self.line_height = clamp_finite_f32(self.line_height, 1.45, 1.1, 2.2);
         self.tab_width = self.tab_width.clamp(2, 8);
-        self.sidebar_width = self.sidebar_width.clamp(196.0, 420.0);
-        self.branches_drawer_height = self.branches_drawer_height.clamp(96.0, 380.0);
-        self.inspector_width = self.inspector_width.clamp(232.0, 460.0);
-        self.inspector_height = self.inspector_height.clamp(140.0, 340.0);
-        self.commit_box_height = self.commit_box_height.clamp(110.0, 420.0);
+        self.sidebar_width = clamp_finite_f32(self.sidebar_width, 248.0, 196.0, 420.0);
+        self.branches_drawer_height =
+            clamp_finite_f32(self.branches_drawer_height, 184.0, 96.0, 380.0);
+        self.inspector_width = clamp_finite_f32(self.inspector_width, 288.0, 232.0, 460.0);
+        self.inspector_height = clamp_finite_f32(self.inspector_height, 196.0, 140.0, 340.0);
+        self.commit_box_height = clamp_finite_f32(self.commit_box_height, 168.0, 110.0, 420.0);
         self.recent_repos.truncate(20);
         if self.font_family.trim().is_empty() {
             self.font_family = "JetBrains Mono".to_string();
@@ -306,12 +318,21 @@ impl PreferencesStore {
     ) -> CoreResult<Self> {
         let clean_path = strip_verbatim_prefix(&path.into());
         let mut prefs = if clean_path.is_file() {
-            let content = std::fs::read_to_string(&clean_path)
-                .map_err(|e| CoreError::io("reading preferences.toml", e))?;
-            toml::from_str::<AppPreferences>(&content).map_err(|e| CoreError::Serialization {
-                context: "parsing preferences.toml".to_string(),
-                detail: e.to_string(),
-            })?
+            match std::fs::read_to_string(&clean_path) {
+                Ok(content) => {
+                    if let Ok(parsed) = toml::from_str::<AppPreferences>(&content) {
+                        parsed
+                    } else {
+                        backup_corrupt_preferences(&clean_path);
+                        AppPreferences::default()
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                    backup_corrupt_preferences(&clean_path);
+                    AppPreferences::default()
+                }
+                Err(err) => return Err(CoreError::io("reading preferences.toml", err)),
+            }
         } else {
             AppPreferences::default()
         };
@@ -514,11 +535,71 @@ fn writer_loop(path: &Path, coalesce_window: Duration, shared: &(Mutex<WriterSta
             Err(poisoned) => poisoned.into_inner(),
         };
         st.flushed_revision = st.flushed_revision.max(rev);
-        if let Err(err) = write_result {
-            st.last_error = Some(err.to_string());
+        match write_result {
+            Ok(()) => {
+                st.last_error = None;
+            }
+            Err(err) => {
+                st.last_error = Some(err.to_string());
+            }
         }
         cvar.notify_all();
     }
+}
+
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".corrupt");
+    PathBuf::from(os)
+}
+
+fn backup_corrupt_preferences(path: &Path) {
+    let backup = corrupt_backup_path(path);
+    if replace_file_atomic(path, &backup).is_err() && std::fs::copy(path, &backup).is_ok() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+fn unique_temp_path(path: &Path) -> PathBuf {
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("preferences.toml");
+    path.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"))
+}
+
+fn is_retryable_rename_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+        ) || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+pub(crate) fn replace_file_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    const RETRY_DELAYS_MS: [u64; 5] = [10, 25, 50, 100, 200];
+    for &delay_ms in &RETRY_DELAYS_MS {
+        match std::fs::rename(src, dst) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_retryable_rename_error(&err) => {
+                thread::sleep(Duration::from_millis(delay_ms));
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    std::fs::rename(src, dst)
 }
 
 fn write_preferences_atomic(path: &Path, prefs: &AppPreferences) -> CoreResult<()> {
@@ -534,15 +615,58 @@ fn write_preferences_atomic(path: &Path, prefs: &AppPreferences) -> CoreResult<(
         detail: e.to_string(),
     })?;
 
-    let tmp_path = path.with_extension("toml.tmp");
-    std::fs::write(&tmp_path, serialized)
-        .map_err(|e| CoreError::io("writing temporary preferences file", e))?;
+    let (tmp_path, mut tmp_file) = {
+        let mut created = None;
+        let mut last_err = None;
+        for _ in 0..8 {
+            let candidate = unique_temp_path(path);
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(file) => {
+                    created = Some((candidate, file));
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(err);
+                }
+                Err(err) => {
+                    return Err(CoreError::io("creating temporary preferences file", err));
+                }
+            }
+        }
+        match created {
+            Some(pair) => pair,
+            None => {
+                return Err(CoreError::io(
+                    "creating temporary preferences file",
+                    last_err.unwrap_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            "unable to allocate unique temporary preferences file",
+                        )
+                    }),
+                ));
+            }
+        }
+    };
 
-    // On Windows, `std::fs::rename` fails if the destination exists; fall back to copy/replace.
-    if std::fs::rename(&tmp_path, path).is_err() {
-        std::fs::copy(&tmp_path, path)
-            .map_err(|e| CoreError::io("replacing preferences.toml", e))?;
+    if let Err(err) = tmp_file
+        .write_all(serialized.as_bytes())
+        .and_then(|()| tmp_file.sync_all())
+    {
+        drop(tmp_file);
         let _ = std::fs::remove_file(&tmp_path);
+        return Err(CoreError::io("writing temporary preferences file", err));
+    }
+    // Close handle before renaming (required on Windows).
+    drop(tmp_file);
+
+    if let Err(err) = replace_file_atomic(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(CoreError::io("replacing preferences.toml", err));
     }
 
     Ok(())
@@ -620,6 +744,117 @@ mod tests {
         }
 
         set_active_locale(original_locale);
+        crate::git_env::reset_git_routing();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_replaces_non_finite_floats_with_safe_defaults() {
+        let mut prefs = AppPreferences {
+            ui_scale: f32::NAN,
+            font_size: f32::INFINITY,
+            line_height: f32::NEG_INFINITY,
+            sidebar_width: f32::NAN,
+            branches_drawer_height: f32::INFINITY,
+            inspector_width: f32::NEG_INFINITY,
+            inspector_height: f32::NAN,
+            commit_box_height: f32::INFINITY,
+            ..AppPreferences::default()
+        };
+        prefs.sanitize();
+
+        let defaults = AppPreferences::default();
+        assert_eq!(prefs.ui_scale, defaults.ui_scale);
+        assert_eq!(prefs.font_size, defaults.font_size);
+        assert_eq!(prefs.line_height, defaults.line_height);
+        assert_eq!(prefs.sidebar_width, defaults.sidebar_width);
+        assert_eq!(prefs.branches_drawer_height, defaults.branches_drawer_height);
+        assert_eq!(prefs.inspector_width, defaults.inspector_width);
+        assert_eq!(prefs.inspector_height, defaults.inspector_height);
+        assert_eq!(prefs.commit_box_height, defaults.commit_box_height);
+    }
+
+    #[test]
+    fn corrupt_preferences_toml_backs_up_to_corrupt_and_falls_back_to_defaults() {
+        let dir =
+            std::env::temp_dir().join(format!("gitrust_prefs_corrupt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let prefs_path = dir.join("preferences.toml");
+        let broken = "ui_scale = [not valid toml\n";
+        std::fs::write(&prefs_path, broken).expect("write corrupt toml");
+
+        {
+            let store =
+                PreferencesStore::open_with_coalesce(&prefs_path, Duration::from_millis(20))
+                    .expect("corrupt preferences should fall back to defaults");
+            assert_eq!(store.snapshot().ui_scale, AppPreferences::default().ui_scale);
+
+            let backup_path = corrupt_backup_path(&prefs_path);
+            assert!(backup_path.is_file(), "expected .corrupt backup file");
+            assert_eq!(
+                std::fs::read_to_string(&backup_path).expect("read backup"),
+                broken
+            );
+
+            store.update(|p| {
+                p.tab_width = 2;
+            });
+            store.flush().expect("flush clean prefs after recovery");
+        }
+
+        let reloaded = PreferencesStore::open(&prefs_path).expect("reload recovered prefs");
+        assert_eq!(reloaded.snapshot().tab_width, 2);
+
+        crate::git_env::reset_git_routing();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn successful_write_clears_previous_writer_error() {
+        let dir =
+            std::env::temp_dir().join(format!("gitrust_prefs_err_clear_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let prefs_path = dir.join("preferences.toml");
+
+        {
+            let store =
+                PreferencesStore::open_with_coalesce(&prefs_path, Duration::from_millis(10))
+                    .expect("open prefs store");
+
+            // Create a directory at `preferences.toml` so the background atomic rename fails.
+            std::fs::create_dir(&prefs_path).expect("block target with directory");
+            store.update(|p| {
+                p.tab_width = 6;
+            });
+            // Wait until the failed background write has been recorded without calling `flush()`.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let (lock, _) = &*store.writer_sync;
+                let st = lock.lock().expect("lock writer state");
+                if st.flushed_revision >= 1 {
+                    assert!(st.last_error.is_some(), "expected background write error");
+                    break;
+                }
+                drop(st);
+                assert!(Instant::now() < deadline, "timed out waiting for failed write");
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            // Remove the blocking directory and trigger a subsequent successful write.
+            std::fs::remove_dir(&prefs_path).expect("unblock target path");
+            store.update(|p| {
+                p.tab_width = 2;
+            });
+            store
+                .flush()
+                .expect("subsequent successful write must clear stale last_error");
+        }
+
+        let reloaded = PreferencesStore::open(&prefs_path).expect("reload after recovery");
+        assert_eq!(reloaded.snapshot().tab_width, 2);
+
         crate::git_env::reset_git_routing();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -2,6 +2,7 @@
 //! UTF-8 ↔ UTF-16 offset translation for OS IME composition (`marked_range`), undo/redo history,
 //! selection ranges, word-wise navigation, and clipboard cut/copy/paste operations.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -35,11 +36,13 @@ pub struct TextBuffer {
     /// Active IME marked (composing) UTF-8 byte range, if any.
     marked_range: Option<Range<usize>>,
     multiline: bool,
-    undo_stack: Vec<EditSnapshot>,
+    undo_stack: VecDeque<EditSnapshot>,
     redo_stack: Vec<EditSnapshot>,
     undo_bytes: usize,
     last_edit_at: Option<Instant>,
     last_edit_kind: Option<EditKind>,
+    /// Sticky column (in chars) preserved across consecutive vertical cursor moves.
+    preferred_col: Option<usize>,
 }
 
 impl TextBuffer {
@@ -52,11 +55,12 @@ impl TextBuffer {
             cursor_at_start: false,
             marked_range: None,
             multiline,
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             undo_bytes: 0,
             last_edit_at: None,
             last_edit_kind: None,
+            preferred_col: None,
         }
     }
 
@@ -79,11 +83,12 @@ impl TextBuffer {
             cursor_at_start: false,
             marked_range: None,
             multiline,
-            undo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
             redo_stack: Vec::new(),
             undo_bytes: 0,
             last_edit_at: None,
             last_edit_kind: None,
+            preferred_col: None,
         }
     }
 
@@ -137,6 +142,7 @@ impl TextBuffer {
     pub fn set_selection_utf8(&mut self, range: Range<usize>, cursor_at_start: bool) {
         self.selection = self.clamp_utf8_range(range);
         self.cursor_at_start = cursor_at_start;
+        self.preferred_col = None;
     }
 
     /// Returns the word byte range surrounding `offset` (for double-click selection).
@@ -199,12 +205,14 @@ impl TextBuffer {
         self.selection = end..end;
         self.cursor_at_start = false;
         self.marked_range = None;
+        self.preferred_col = None;
     }
 
     /// Selects the entire buffer.
     pub fn select_all(&mut self) {
         self.selection = 0..self.text.len();
         self.cursor_at_start = false;
+        self.preferred_col = None;
     }
 
     /// Replaces either an explicit UTF-8 range, active IME marked range, or current selection.
@@ -215,8 +223,16 @@ impl TextBuffer {
             sanitize_single_line(new_text)
         };
 
+        let active_marked = self.marked_range.take();
+        let replacing_marked = match (&range, &active_marked) {
+            (None, Some(_)) => true,
+            (Some(explicit), Some(marked)) => {
+                self.clamp_utf8_range(explicit.clone()) == self.clamp_utf8_range(marked.clone())
+            }
+            _ => false,
+        };
         let target = range
-            .or_else(|| self.marked_range.take())
+            .or(active_marked)
             .unwrap_or_else(|| self.selection.clone());
         let clamped = self.clamp_utf8_range(target);
         if clamped.is_empty() && cleaned.is_empty() {
@@ -231,12 +247,29 @@ impl TextBuffer {
             EditKind::Other
         };
 
-        self.push_undo(kind);
+        if replacing_marked {
+            self.redo_stack.clear();
+            self.last_edit_at = None;
+            self.last_edit_kind = None;
+        } else {
+            self.push_undo(kind);
+        }
         self.text.replace_range(clamped.clone(), &cleaned);
         let new_caret = clamped.start + cleaned.len();
         self.selection = new_caret..new_caret;
         self.cursor_at_start = false;
         self.marked_range = None;
+        self.preferred_col = None;
+
+        if replacing_marked
+            && self
+                .undo_stack
+                .back()
+                .is_some_and(|snap| snap.text == self.text)
+            && let Some(removed) = self.undo_stack.pop_back()
+        {
+            self.undo_bytes = self.undo_bytes.saturating_sub(removed.text.len());
+        }
     }
 
     /// IME composition update: replaces `range` (or marked/selection), marks the inserted text,
@@ -268,6 +301,15 @@ impl TextBuffer {
         let marked_end = clamped.start + cleaned.len();
         if cleaned.is_empty() {
             self.marked_range = None;
+            if was_marked
+                && self
+                    .undo_stack
+                    .back()
+                    .is_some_and(|snap| snap.text == self.text)
+                && let Some(removed) = self.undo_stack.pop_back()
+            {
+                self.undo_bytes = self.undo_bytes.saturating_sub(removed.text.len());
+            }
         } else {
             self.marked_range = Some(clamped.start..marked_end);
         }
@@ -283,6 +325,7 @@ impl TextBuffer {
             self.selection = marked_end..marked_end;
             self.cursor_at_start = false;
         }
+        self.preferred_col = None;
     }
 
     pub fn unmark_text(&mut self) {
@@ -328,6 +371,7 @@ impl TextBuffer {
             let pos = self.selection.start;
             self.selection = pos..pos;
             self.cursor_at_start = false;
+            self.preferred_col = None;
             return;
         }
         let cursor = self.cursor_utf8();
@@ -344,6 +388,7 @@ impl TextBuffer {
             let pos = self.selection.end;
             self.selection = pos..pos;
             self.cursor_at_start = false;
+            self.preferred_col = None;
             return;
         }
         let cursor = self.cursor_utf8();
@@ -369,7 +414,8 @@ impl TextBuffer {
         self.move_cursor_to(line_end, extend_selection);
     }
 
-    /// Moves caret up/down by one line in multi-line mode, preserving column offset.
+    /// Moves caret up/down by `delta_lines` in multi-line mode using local line scanning and a
+    /// sticky preferred column (no full-buffer newline scan).
     pub fn move_vertical(&mut self, delta_lines: isize, extend_selection: bool) {
         if !self.multiline {
             if delta_lines < 0 {
@@ -379,29 +425,42 @@ impl TextBuffer {
             }
             return;
         }
+        if delta_lines == 0 {
+            return;
+        }
 
         let cursor = self.cursor_utf8();
-        let line_starts: Vec<usize> = std::iter::once(0)
-            .chain(self.text.match_indices('\n').map(|(idx, _)| idx + 1))
-            .collect();
+        let mut line_start = self.text[..cursor].rfind('\n').map_or(0, |idx| idx + 1);
+        let mut line_end = self.text[cursor..]
+            .find('\n')
+            .map_or(self.text.len(), |rel| cursor + rel);
 
-        let current_line = line_starts
-            .partition_point(|&start| start <= cursor)
-            .saturating_sub(1);
-        let col_chars = self.text[line_starts[current_line]..cursor].chars().count();
+        let col_chars = self
+            .preferred_col
+            .unwrap_or_else(|| self.text[line_start..cursor].chars().count());
 
-        let target_line = if delta_lines < 0 {
-            current_line.saturating_sub(delta_lines.unsigned_abs())
+        if delta_lines < 0 {
+            for _ in 0..delta_lines.unsigned_abs() {
+                if line_start == 0 {
+                    break;
+                }
+                line_end = line_start - 1;
+                line_start = self.text[..line_end].rfind('\n').map_or(0, |idx| idx + 1);
+            }
         } else {
-            (current_line + delta_lines as usize).min(line_starts.len().saturating_sub(1))
-        };
+            for _ in 0..(delta_lines as usize) {
+                if line_end >= self.text.len() {
+                    break;
+                }
+                line_start = line_end + 1;
+                line_end = self.text[line_start..]
+                    .find('\n')
+                    .map_or(self.text.len(), |rel| line_start + rel);
+            }
+        }
 
-        let start = line_starts[target_line];
-        let end = line_starts
-            .get(target_line + 1)
-            .map_or(self.text.len(), |next| next.saturating_sub(1));
-        let line_slice = &self.text[start..end];
-        let mut target_offset = start;
+        let line_slice = &self.text[line_start..line_end];
+        let mut target_offset = line_start;
         for (idx, ch) in line_slice.chars().enumerate() {
             if idx >= col_chars {
                 break;
@@ -409,6 +468,7 @@ impl TextBuffer {
             target_offset += ch.len_utf8();
         }
         self.move_cursor_to(target_offset, extend_selection);
+        self.preferred_col = Some(col_chars);
     }
 
     /// Cuts current selection (returns cut string if non-empty).
@@ -423,7 +483,7 @@ impl TextBuffer {
 
     /// Undoes the last edit snapshot. Returns `true` if state changed.
     pub fn undo(&mut self) -> bool {
-        let Some(prev) = self.undo_stack.pop() else {
+        let Some(prev) = self.undo_stack.pop_back() else {
             return false;
         };
         self.undo_bytes = self.undo_bytes.saturating_sub(prev.text.len());
@@ -434,6 +494,7 @@ impl TextBuffer {
         self.marked_range = None;
         self.last_edit_at = None;
         self.last_edit_kind = None;
+        self.preferred_col = None;
         true
     }
 
@@ -444,7 +505,7 @@ impl TextBuffer {
         };
         let snap = self.snapshot();
         self.undo_bytes = self.undo_bytes.saturating_add(snap.text.len());
-        self.undo_stack.push(snap);
+        self.undo_stack.push_back(snap);
         self.trim_undo_stack();
         self.text = next.text;
         self.selection = next.selection;
@@ -452,6 +513,7 @@ impl TextBuffer {
         self.marked_range = None;
         self.last_edit_at = None;
         self.last_edit_kind = None;
+        self.preferred_col = None;
         true
     }
 
@@ -498,7 +560,7 @@ impl TextBuffer {
         }
         let snap = self.snapshot();
         self.undo_bytes = self.undo_bytes.saturating_add(snap.text.len());
-        self.undo_stack.push(snap);
+        self.undo_stack.push_back(snap);
         self.trim_undo_stack();
     }
 
@@ -506,12 +568,14 @@ impl TextBuffer {
         while self.undo_stack.len() > MAX_UNDO_HISTORY
             || (self.undo_stack.len() > 1 && self.undo_bytes > self.undo_byte_limit)
         {
-            let removed = self.undo_stack.remove(0);
-            self.undo_bytes = self.undo_bytes.saturating_sub(removed.text.len());
+            if let Some(removed) = self.undo_stack.pop_front() {
+                self.undo_bytes = self.undo_bytes.saturating_sub(removed.text.len());
+            }
         }
     }
 
     fn move_cursor_to(&mut self, target: usize, extend_selection: bool) {
+        self.preferred_col = None;
         let target = self.clamp_utf8_offset(target);
         if !extend_selection {
             self.selection = target..target;
@@ -602,7 +666,21 @@ impl TextBuffer {
 }
 
 fn sanitize_single_line(input: &str) -> String {
-    input.replace(['\r', '\n'], " ")
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push(' ');
+        } else if ch == '\n' {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn char_word_class(ch: char) -> u8 {
@@ -660,9 +738,36 @@ mod tests {
         assert_eq!(buf.text(), "feat: Türkçe 🎉ş");
         assert!(buf.marked_range_utf8().is_none());
 
+        // Undo must skip intermediate preedit text ("ğü") and return to pre-composition text.
         assert!(buf.undo());
+        assert_eq!(buf.text(), "feat: Türkçe 🎉");
         assert!(buf.redo());
         assert_eq!(buf.text(), "feat: Türkçe 🎉ş");
+    }
+
+    #[test]
+    fn ime_commit_and_cancel_do_not_pollute_undo_stack() {
+        let mut buf = TextBuffer::with_text("hello ", false);
+
+        // Multi-step preedit followed by explicit-range commit.
+        buf.replace_and_mark_utf16(None, "n", None);
+        buf.replace_and_mark_utf16(None, "ni", None);
+        let marked = buf.marked_range_utf8().expect("marked range");
+        buf.replace_utf8(Some(marked), "你");
+        assert_eq!(buf.text(), "hello 你");
+        assert_eq!(buf.undo_stack.len(), 1);
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "hello ");
+        assert!(buf.redo());
+        assert_eq!(buf.text(), "hello 你");
+
+        // Cancelled IME composition should not leave a redundant no-op undo snapshot.
+        buf.replace_and_mark_utf16(None, "hao", None);
+        assert_eq!(buf.text(), "hello 你hao");
+        buf.replace_utf8(None, "");
+        assert_eq!(buf.text(), "hello 你");
+        assert!(buf.undo());
+        assert_eq!(buf.text(), "hello ");
     }
 
     #[test]
@@ -682,8 +787,8 @@ mod tests {
     #[test]
     fn single_line_strips_newlines() {
         let mut buf = TextBuffer::new(false);
-        buf.replace_utf8(None, "hello\r\nworld");
-        assert_eq!(buf.text(), "hello  world");
+        buf.replace_utf8(None, "hello\r\nworld\nfoo\rbar");
+        assert_eq!(buf.text(), "hello world foo bar");
     }
 
     #[test]
@@ -709,5 +814,26 @@ mod tests {
             buf.set_text(format!("{i}{big}"));
         }
         assert!(buf.undo_bytes <= MAX_UNDO_BYTES);
+    }
+
+    #[test]
+    fn move_vertical_preserves_sticky_column_across_short_lines_and_resets_on_horizontal_move() {
+        let mut buf = TextBuffer::with_text("0123456789\nhi\nabcdefghij", true);
+        // Place caret at column 8 on line 0 (`"01234567|89"`).
+        buf.set_cursor_utf8(8, false);
+        assert_eq!(buf.cursor_utf8(), 8);
+
+        // Move down onto short line `"hi"` -> clamps to end of `"hi"` (col 2).
+        buf.move_vertical(1, false);
+        assert_eq!(buf.cursor_utf8(), "0123456789\nhi".len());
+
+        // Move down again onto `"abcdefghij"` -> restores sticky column 8 (`'i'`).
+        buf.move_vertical(1, false);
+        assert_eq!(buf.cursor_utf8(), "0123456789\nhi\nabcdefgh".len());
+
+        // Horizontal movement resets sticky column (col 7 -> col 7 on line 0).
+        buf.move_left(false, false);
+        buf.move_vertical(-2, false);
+        assert_eq!(buf.cursor_utf8(), 7);
     }
 }

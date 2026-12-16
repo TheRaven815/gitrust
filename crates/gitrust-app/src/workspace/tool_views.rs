@@ -9,7 +9,7 @@
 
 #[cfg(feature = "gui")]
 use gpui::{
-    Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 
@@ -251,9 +251,7 @@ impl CockpitWorkspace {
                                 .text_color(palette.text.gpui())
                                 .truncate()
                                 .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
+                                .on_click(cx.listener(move |this, _, _, cx| {
                                         this.load_conflict_file(&p_clone, cx);
                                     }),
                                 )
@@ -293,17 +291,16 @@ impl CockpitWorkspace {
                         conflict_count
                     )),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(conflict_list),
-            );
+            .child(self.wrap_virtual_list_scrollbar(
+                "conflict-file-scrollbar",
+                &self.conflict_files_list_state,
+                conflict_list,
+                27.0,
+                cx,
+            ));
 
         // Right 3-way resolution workspace
-        let right_pane = if let Some(conflict) = self.active_conflict.clone() {
+        let right_pane = if let Some(conflict) = self.active_conflict.as_ref() {
             let path = conflict.path.clone();
             let path_ours = path.clone();
             let path_theirs = path.clone();
@@ -325,8 +322,7 @@ impl CockpitWorkspace {
                 ConflictKind::BothDeleted => "Both Deleted",
             };
 
-            let editor_text = self.conflict_editor_input.read(cx).text().to_string();
-            let remaining_blocks = gitrust_core::unresolved_conflict_blocks(&editor_text);
+            let remaining_blocks = &self.active_conflict_blocks;
             let remaining_count = remaining_blocks.len();
 
             let action_bar = div()
@@ -524,9 +520,7 @@ impl CockpitWorkspace {
                                         palette.primary_text.gpui()
                                     })
                                     .when(!locked, Styled::cursor_pointer)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                             if locked {
                                                 this.push_warn_notice(
                                                     if is_tr {
@@ -559,35 +553,85 @@ impl CockpitWorkspace {
                         }),
                 );
 
-            let block_bar =
-                (!conflict.is_binary && remaining_count > 0).then(|| {
-                    let first_line = remaining_blocks.first().map_or(1, |b| b.start_line + 1);
-                    let has_diff3 = remaining_blocks.first().is_some_and(|b| b.base.is_some());
-                    let apply_block =
-                        |id: &'static str,
-                         label: &'static str,
-                         choice: gitrust_core::BlockSideChoice,
-                         cx: &mut Context<Self>| {
-                            Self::action_chip(
-                                id,
-                                label,
-                                false,
-                                false,
-                                cx.listener(move |this, _, _, cx| {
-                                    let cur =
-                                        this.conflict_editor_input.read(cx).text().to_string();
-                                    match gitrust_core::resolve_next_conflict_block(&cur, choice) {
-                                        Ok(updated) => {
-                                            this.conflict_editor_input
-                                                .update(cx, |f, cx| f.set_text(updated, cx));
-                                            cx.notify();
-                                        }
-                                        Err(err) => this.push_error_notice(err.to_string(), cx),
+            let block_bar = (!conflict.is_binary && remaining_count > 0).then(|| {
+                let selected_idx = self
+                    .active_conflict_block_idx
+                    .min(remaining_count.saturating_sub(1));
+                let active_blk = &remaining_blocks[selected_idx];
+                let block_line = active_blk.start_line + 1;
+                let has_diff3 = active_blk.base.is_some();
+                let apply_block =
+                    |id: &'static str,
+                     label: &'static str,
+                     choice: gitrust_core::BlockSideChoice,
+                     cx: &mut Context<Self>| {
+                        Self::action_chip(
+                            id,
+                            label,
+                            false,
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                let cur =
+                                    this.conflict_editor_input.read(cx).text().to_string();
+                                let blocks = gitrust_core::unresolved_conflict_blocks(&cur);
+                                let target_idx = this
+                                    .active_conflict_block_idx
+                                    .min(blocks.len().saturating_sub(1));
+                                match gitrust_core::resolve_conflict_block(
+                                    &cur, target_idx, choice,
+                                ) {
+                                    Ok(updated) => {
+                                        this.active_conflict_blocks =
+                                            gitrust_core::unresolved_conflict_blocks(&updated);
+                                        this.active_conflict_block_idx = this
+                                            .active_conflict_block_idx
+                                            .min(this.active_conflict_blocks.len().saturating_sub(1));
+                                        this.conflict_editor_input
+                                            .update(cx, |f, cx| f.set_text(updated, cx));
+                                        cx.notify();
                                     }
-                                }),
-                            )
-                        };
-                    div()
+                                    Err(err) => this.report_core_error(&err, cx),
+                                }
+                            }),
+                        )
+                    };
+                let mut block_nav = div().flex().items_center().gap(px(4.0));
+                if remaining_count > 1 {
+                    block_nav = block_nav
+                        .child(Self::action_chip(
+                            "cf-blk-prev",
+                            "◀",
+                            false,
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                let len = this.active_conflict_blocks.len();
+                                if len > 0 {
+                                    this.active_conflict_block_idx =
+                                        if this.active_conflict_block_idx == 0 {
+                                            len - 1
+                                        } else {
+                                            this.active_conflict_block_idx - 1
+                                        };
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                        .child(Self::action_chip(
+                            "cf-blk-next",
+                            "▶",
+                            false,
+                            false,
+                            cx.listener(move |this, _, _, cx| {
+                                let len = this.active_conflict_blocks.len();
+                                if len > 0 {
+                                    this.active_conflict_block_idx =
+                                        (this.active_conflict_block_idx + 1) % len;
+                                    cx.notify();
+                                }
+                            }),
+                        ));
+                }
+                div()
                     .w_full()
                     .px(px(8.0))
                     .py(px(4.0))
@@ -600,21 +644,25 @@ impl CockpitWorkspace {
                     .justify_between()
                     .gap(px(6.0))
                     .child(
-                        div()
-                            .text_size(px(10.5))
-                            .font_family(crate::theme::active_code_font())
-                            .text_color(palette.muted.gpui())
-                            .child(if is_tr {
-                                format!(
-                                    "Sıradaki Blok (1/{remaining_count}, satır {first_line}{}):",
-                                    if has_diff3 { ", diff3" } else { "" }
-                                )
-                            } else {
-                                format!(
-                                    "Next Block (1/{remaining_count}, line {first_line}{}):",
-                                    if has_diff3 { ", diff3" } else { "" }
-                                )
-                            }),
+                        block_nav.child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_family(crate::theme::active_code_font())
+                                .text_color(palette.muted.gpui())
+                                .child(if is_tr {
+                                    format!(
+                                        "Blok ({}/{remaining_count}, satır {block_line}{}):",
+                                        selected_idx + 1,
+                                        if has_diff3 { ", diff3" } else { "" }
+                                    )
+                                } else {
+                                    format!(
+                                        "Block ({}/{remaining_count}, line {block_line}{}):",
+                                        selected_idx + 1,
+                                        if has_diff3 { ", diff3" } else { "" }
+                                    )
+                                }),
+                        ),
                     )
                     .child(
                         div()
@@ -670,9 +718,8 @@ impl CockpitWorkspace {
             } else {
                 let stage_pane = |id: &'static str,
                                   title: String,
-                                  content: Option<String>,
+                                  body: gpui::SharedString,
                                   accent: gpui::Rgba| {
-                    let body = content.unwrap_or_else(|| "(file absent in this stage)".to_string());
                     div()
                         .flex_1()
                         .min_w_0()
@@ -725,20 +772,20 @@ impl CockpitWorkspace {
                             .flex_shrink_0()
                             .child(stage_pane(
                                 "cf-pane-ours",
-                                conflict.ours_label,
-                                conflict.ours_content,
+                                conflict.ours_label.clone(),
+                                self.active_conflict_panes.0.clone(),
                                 palette.success.gpui(),
                             ))
                             .child(stage_pane(
                                 "cf-pane-base",
-                                conflict.base_label,
-                                conflict.base_content,
+                                conflict.base_label.clone(),
+                                self.active_conflict_panes.1.clone(),
                                 palette.muted.gpui(),
                             ))
                             .child(stage_pane(
                                 "cf-pane-theirs",
-                                conflict.theirs_label,
-                                conflict.theirs_content,
+                                conflict.theirs_label.clone(),
+                                self.active_conflict_panes.2.clone(),
                                 palette.remote.gpui(),
                             )),
                     )
@@ -820,6 +867,12 @@ impl CockpitWorkspace {
                 Ok(path) => {
                     ws.active_conflict = None;
                     ws.active_conflict_path = None;
+                    ws.active_conflict_blocks.clear();
+                    ws.active_conflict_panes = (
+                        gpui::SharedString::default(),
+                        gpui::SharedString::default(),
+                        gpui::SharedString::default(),
+                    );
                     ws.push_ok_notice(format!("Resolved and staged {path}"), cx);
                     ws.refresh_active_repo(cx);
                 }
@@ -959,9 +1012,7 @@ impl CockpitWorkspace {
                                     palette.muted.gpui()
                                 })
                                 .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, _, cx| {
                                         this.stash_restore_index = !this.stash_restore_index;
                                         cx.notify();
                                     }),
@@ -1053,7 +1104,7 @@ impl CockpitWorkspace {
                         })
                         .into_any_element()
                 } else {
-                    build_virtual_list(
+                    let stash_vlist = build_virtual_list(
                         "stash-layer-files-vlist",
                         active_count,
                         &self.stash_files_list_state,
@@ -1097,9 +1148,7 @@ impl CockpitWorkspace {
                                             .text_color(palette.text.gpui())
                                             .truncate()
                                             .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.load_stash_layer_diff_for_file(
                                                         &sref,
                                                         active_layer,
@@ -1114,6 +1163,13 @@ impl CockpitWorkspace {
                             }
                             items
                         }),
+                    );
+                    self.wrap_virtual_list_scrollbar(
+                        "stash-layer-files-scrollbar",
+                        &self.stash_files_list_state,
+                        stash_vlist,
+                        24.0,
+                        cx,
                     )
                     .into_any_element()
                 });
@@ -1277,6 +1333,102 @@ impl CockpitWorkspace {
 
             let shelf_id_list = shelf.id.clone();
             let shelf_file_count = shelf.files.len();
+            let shelf_vlist = build_virtual_list(
+                "shelf-file-vlist",
+                shelf_file_count,
+                &self.shelf_files_list_state,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    let palette = active_palette();
+                    let mut items = Vec::with_capacity(range.len());
+                    let Some(active_shelf) = this.shelves.iter().find(|s| s.id == shelf_id_list)
+                    else {
+                        return items;
+                    };
+                    for idx in range {
+                        let Some(f) = active_shelf.files.get(idx) else {
+                            continue;
+                        };
+                        let sid = active_shelf.id.clone();
+                        let fpath = f.path.clone();
+                        let fpath_chk = f.path.clone();
+                        let is_sel = this.selected_stash_file.as_deref() == Some(f.path.as_str());
+                        let is_checked = this.selected_shelf_files.contains(&f.path);
+                        items.push(
+                            div().w_full().h(px(24.0)).pb(px(2.0)).child(
+                                div()
+                                    .id(("shelf-f-row", idx))
+                                    .w_full()
+                                    .h_full()
+                                    .px(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(if is_sel {
+                                        palette.select_soft.gpui()
+                                    } else {
+                                        gpui::rgba(0x0000_0000)
+                                    })
+                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.load_shelf_diff_for_file(&sid, &fpath, cx);
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("shelf-f-chk", idx))
+                                            .w(px(14.0))
+                                            .h(px(14.0))
+                                            .flex_shrink_0()
+                                            .rounded(px(3.0))
+                                            .bg(if is_checked {
+                                                palette.primary.gpui()
+                                            } else {
+                                                palette.card.gpui()
+                                            })
+                                            .border_1()
+                                            .border_color(if is_checked {
+                                                palette.primary.gpui()
+                                            } else {
+                                                palette.border.gpui()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(9.5))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(palette.primary_text.gpui())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if !this
+                                                        .selected_shelf_files
+                                                        .remove(&fpath_chk)
+                                                    {
+                                                        this.selected_shelf_files
+                                                            .insert(fpath_chk.clone());
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(if is_checked { "✓" } else { "" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_family(crate::theme::active_code_font())
+                                            .text_color(palette.text.gpui())
+                                            .child(format!("[{}] {}", f.status, f.path)),
+                                    ),
+                            ),
+                        );
+                    }
+                    items
+                }),
+            );
             let file_list = div()
                 .id("shelf-file-list")
                 .w(px(210.0))
@@ -1288,107 +1440,12 @@ impl CockpitWorkspace {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .child(build_virtual_list(
-                    "shelf-file-vlist",
-                    shelf_file_count,
+                .child(self.wrap_virtual_list_scrollbar(
+                    "shelf-file-scrollbar",
                     &self.shelf_files_list_state,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                        let palette = active_palette();
-                        let mut items = Vec::with_capacity(range.len());
-                        let Some(active_shelf) =
-                            this.shelves.iter().find(|s| s.id == shelf_id_list)
-                        else {
-                            return items;
-                        };
-                        for idx in range {
-                            let Some(f) = active_shelf.files.get(idx) else {
-                                continue;
-                            };
-                            let sid = active_shelf.id.clone();
-                            let fpath = f.path.clone();
-                            let fpath_chk = f.path.clone();
-                            let is_sel =
-                                this.selected_stash_file.as_deref() == Some(f.path.as_str());
-                            let is_checked = this.selected_shelf_files.contains(&f.path);
-                            items.push(
-                                div().w_full().h(px(24.0)).pb(px(2.0)).child(
-                                    div()
-                                        .id(("shelf-f-row", idx))
-                                        .w_full()
-                                        .h_full()
-                                        .px(px(6.0))
-                                        .rounded(px(4.0))
-                                        .bg(if is_sel {
-                                            palette.select_soft.gpui()
-                                        } else {
-                                            gpui::rgba(0x0000_0000)
-                                        })
-                                        .hover(|s| s.bg(palette.hover.gpui()))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.load_shelf_diff_for_file(&sid, &fpath, cx);
-                                            }),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("shelf-f-chk", idx))
-                                                .w(px(14.0))
-                                                .h(px(14.0))
-                                                .flex_shrink_0()
-                                                .rounded(px(3.0))
-                                                .bg(if is_checked {
-                                                    palette.primary.gpui()
-                                                } else {
-                                                    palette.card.gpui()
-                                                })
-                                                .border_1()
-                                                .border_color(if is_checked {
-                                                    palette.primary.gpui()
-                                                } else {
-                                                    palette.border.gpui()
-                                                })
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(px(9.5))
-                                                .font_weight(gpui::FontWeight::BOLD)
-                                                .text_color(palette.primary_text.gpui())
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        if !this
-                                                            .selected_shelf_files
-                                                            .remove(&fpath_chk)
-                                                        {
-                                                            this.selected_shelf_files
-                                                                .insert(fpath_chk.clone());
-                                                        }
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(if is_checked { "✓" } else { "" }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_xs()
-                                                .font_family(crate::theme::active_code_font())
-                                                .text_color(palette.text.gpui())
-                                                .child(format!("[{}] {}", f.status, f.path)),
-                                        ),
-                                ),
-                            );
-                        }
-                        items
-                    }),
+                    shelf_vlist,
+                    24.0,
+                    cx,
                 ));
 
             return div()
@@ -1560,227 +1617,250 @@ impl CockpitWorkspace {
                     })
                     .into_any_element()
             } else {
+                let blame_vlist = build_virtual_list(
+                    "blame-vlist",
+                    self.file_blame_lines.len(),
+                    &self.blame_list_state,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        let palette = active_palette();
+                        let mut items = Vec::with_capacity(range.len());
+                        for idx in range {
+                            let Some(line) = this.file_blame_lines.get(idx) else {
+                                continue;
+                            };
+                            let color_idx = line
+                                .sha
+                                .bytes()
+                                .fold(0_usize, |acc, b| acc.wrapping_add(b as usize))
+                                % palette.graph_lanes.len();
+                            let lane_color = palette.graph_lanes[color_idx].gpui();
+                            let rel = if line.is_group_start {
+                                format_relative_timestamp(line.author_time, now, "", locale)
+                            } else {
+                                String::new()
+                            };
+                            let sha = line.sha.clone();
+                            items.push(
+                                div()
+                                    .id(("blame-ln", idx))
+                                    .w_full()
+                                    .h(px(20.0))
+                                    .px(px(6.0))
+                                    .border_b_1()
+                                    .border_color(if line.is_group_start {
+                                        palette.border.gpui()
+                                    } else {
+                                        gpui::rgba(0x0000_0000)
+                                    })
+                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(3.0))
+                                            .h_full()
+                                            .bg(lane_color)
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("blame-jump", idx))
+                                            .w(px(196.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.jump_to_commit_sha(&sha, cx);
+                                                }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(50.0))
+                                                    .font_family(crate::theme::active_code_font())
+                                                    .text_size(px(10.5))
+                                                    .text_color(if line.is_group_start {
+                                                        palette.primary.gpui()
+                                                    } else {
+                                                        palette.subtle.gpui()
+                                                    })
+                                                    .child(if line.is_group_start {
+                                                        line.short_sha.clone()
+                                                    } else {
+                                                        String::new()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .text_size(px(10.5))
+                                                    .text_color(palette.muted.gpui())
+                                                    .truncate()
+                                                    .child(if line.is_group_start {
+                                                        line.author.clone()
+                                                    } else {
+                                                        String::new()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(56.0))
+                                                    .text_size(px(10.0))
+                                                    .text_color(palette.subtle.gpui())
+                                                    .truncate()
+                                                    .child(rel),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(36.0))
+                                            .flex_shrink_0()
+                                            .font_family(crate::theme::active_code_font())
+                                            .text_size(px(10.5))
+                                            .text_color(palette.subtle.gpui())
+                                            .child(format!("{}", line.line_no)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_family(crate::theme::active_code_font())
+                                            .text_size(px(11.5))
+                                            .text_color(palette.text.gpui())
+                                            .truncate()
+                                            .child(line.content.clone()),
+                                    ),
+                            );
+                        }
+                        items
+                    }),
+                );
                 div()
                     .id("blame-scroll")
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .flex()
                     .overflow_hidden()
-                    .child(build_virtual_list(
-                        "blame-vlist",
-                        self.file_blame_lines.len(),
+                    .child(self.wrap_virtual_list_scrollbar(
+                        "blame-scrollbar",
                         &self.blame_list_state,
-                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                            let palette = active_palette();
-                            let mut items = Vec::with_capacity(range.len());
-                            for idx in range {
-                                let Some(line) = this.file_blame_lines.get(idx) else {
-                                    continue;
-                                };
-                                let color_idx = line
-                                    .sha
-                                    .bytes()
-                                    .fold(0_usize, |acc, b| acc.wrapping_add(b as usize))
-                                    % palette.graph_lanes.len();
-                                let lane_color = palette.graph_lanes[color_idx].gpui();
-                                let rel = if line.is_group_start {
-                                    format_relative_timestamp(line.author_time, now, "", locale)
-                                } else {
-                                    String::new()
-                                };
-                                let sha = line.sha.clone();
-                                items.push(
-                                    div()
-                                        .id(("blame-ln", idx))
-                                        .w_full()
-                                        .h(px(20.0))
-                                        .px(px(6.0))
-                                        .border_b_1()
-                                        .border_color(if line.is_group_start {
-                                            palette.border.gpui()
-                                        } else {
-                                            gpui::rgba(0x0000_0000)
-                                        })
-                                        .hover(|s| s.bg(palette.hover.gpui()))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .w(px(3.0))
-                                                .h_full()
-                                                .bg(lane_color)
-                                                .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("blame-jump", idx))
-                                                .w(px(196.0))
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(5.0))
-                                                .cursor_pointer()
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, _, cx| {
-                                                        this.jump_to_commit_sha(&sha, cx);
-                                                    }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(50.0))
-                                                        .font_family(
-                                                            crate::theme::active_code_font(),
-                                                        )
-                                                        .text_size(px(10.5))
-                                                        .text_color(if line.is_group_start {
-                                                            palette.primary.gpui()
-                                                        } else {
-                                                            palette.subtle.gpui()
-                                                        })
-                                                        .child(if line.is_group_start {
-                                                            line.short_sha.clone()
-                                                        } else {
-                                                            String::new()
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .text_size(px(10.5))
-                                                        .text_color(palette.muted.gpui())
-                                                        .truncate()
-                                                        .child(if line.is_group_start {
-                                                            line.author.clone()
-                                                        } else {
-                                                            String::new()
-                                                        }),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(56.0))
-                                                        .text_size(px(10.0))
-                                                        .text_color(palette.subtle.gpui())
-                                                        .truncate()
-                                                        .child(rel),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(36.0))
-                                                .flex_shrink_0()
-                                                .font_family(crate::theme::active_code_font())
-                                                .text_size(px(10.5))
-                                                .text_color(palette.subtle.gpui())
-                                                .child(format!("{}", line.line_no)),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .font_family(crate::theme::active_code_font())
-                                                .text_size(px(11.5))
-                                                .text_color(palette.text.gpui())
-                                                .truncate()
-                                                .child(line.content.clone()),
-                                        ),
-                                );
-                            }
-                            items
-                        }),
+                        blame_vlist,
+                        20.0,
+                        cx,
                     ))
                     .into_any_element()
             }
+        } else if self.file_history_commits.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(16.0))
+                .text_xs()
+                .text_color(palette.subtle.gpui())
+                .child(if is_tr {
+                    "Bu dosya için commit geçmişi bulunamadı."
+                } else {
+                    "No commit history found for this file."
+                })
+                .into_any_element()
         } else {
+            let fhist_vlist = build_virtual_list(
+                "file-history-vlist",
+                self.file_history_commits.len(),
+                &self.file_history_list_state,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    let palette = active_palette();
+                    let mut items = Vec::with_capacity(range.len());
+                    for idx in range {
+                        let Some(commit) = this.file_history_commits.get(idx) else {
+                            continue;
+                        };
+                        let sha = commit.sha.clone();
+                        let rel = format_relative_timestamp(
+                            commit.author_timestamp,
+                            now,
+                            &commit.author_date_iso,
+                            locale,
+                        );
+                        items.push(
+                            div().w_full().h(px(30.0)).pb(px(3.0)).child(
+                                div()
+                                    .id(("fhist-row", idx))
+                                    .w_full()
+                                    .h_full()
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .bg(palette.card.gpui())
+                                    .border_1()
+                                    .border_color(palette.border.gpui())
+                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.jump_to_commit_sha(&sha, cx);
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .min_w_0()
+                                            .flex_1()
+                                            .child(
+                                                div()
+                                                    .font_family(crate::theme::active_code_font())
+                                                    .text_xs()
+                                                    .text_color(palette.primary.gpui())
+                                                    .child(commit.short_sha.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.text.gpui())
+                                                    .truncate()
+                                                    .child(commit.summary.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(palette.subtle.gpui())
+                                            .child(commit.author.clone())
+                                            .child(rel),
+                                    ),
+                            ),
+                        );
+                    }
+                    items
+                }),
+            );
             div()
                 .id("file-history-scroll")
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .p(px(6.0))
+                .flex()
                 .overflow_hidden()
-                .child(build_virtual_list(
-                    "file-history-vlist",
-                    self.file_history_commits.len(),
+                .child(self.wrap_virtual_list_scrollbar(
+                    "file-history-scrollbar",
                     &self.file_history_list_state,
-                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                        let palette = active_palette();
-                        let mut items = Vec::with_capacity(range.len());
-                        for idx in range {
-                            let Some(commit) = this.file_history_commits.get(idx) else {
-                                continue;
-                            };
-                            let sha = commit.sha.clone();
-                            let rel = format_relative_timestamp(
-                                commit.author_timestamp,
-                                now,
-                                &commit.author_date_iso,
-                                locale,
-                            );
-                            items.push(
-                                div().w_full().h(px(30.0)).pb(px(3.0)).child(
-                                    div()
-                                        .id(("fhist-row", idx))
-                                        .w_full()
-                                        .h_full()
-                                        .px(px(8.0))
-                                        .rounded(px(5.0))
-                                        .bg(palette.card.gpui())
-                                        .border_1()
-                                        .border_color(palette.border.gpui())
-                                        .hover(|s| s.bg(palette.hover.gpui()))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(8.0))
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.jump_to_commit_sha(&sha, cx);
-                                            }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .min_w_0()
-                                                .flex_1()
-                                                .child(
-                                                    div()
-                                                        .font_family(
-                                                            crate::theme::active_code_font(),
-                                                        )
-                                                        .text_xs()
-                                                        .text_color(palette.primary.gpui())
-                                                        .child(commit.short_sha.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(palette.text.gpui())
-                                                        .truncate()
-                                                        .child(commit.summary.clone()),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .flex_shrink_0()
-                                                .text_xs()
-                                                .text_color(palette.subtle.gpui())
-                                                .child(commit.author.clone())
-                                                .child(rel),
-                                        ),
-                                ),
-                            );
-                        }
-                        items
-                    }),
+                    fhist_vlist,
+                    30.0,
+                    cx,
                 ))
                 .into_any_element()
         };
@@ -1797,11 +1877,31 @@ impl CockpitWorkspace {
     }
 
     pub(crate) fn jump_to_commit_sha(&mut self, sha: &str, cx: &mut Context<Self>) {
-        self.center_tab = CenterTab::Log;
+        self.select_center_tab(CenterTab::Log, cx);
         if let Some(pos) = self.history.commits.iter().position(|c| c.sha == sha) {
             self.select_commit_row(pos, sha, cx);
+            self.history
+                .log_list_state
+                .select_centered(pos, self.history.commits.len());
         } else {
-            self.push_ok_notice(format!("Commit {}", &sha[..sha.len().min(7)]), cx);
+            let short = &sha[..sha.len().min(7)];
+            let target = sha.to_string();
+            self.history
+                .search_input
+                .update(cx, |f, cx| f.set_text(target, cx));
+            self.reload_commit_history(false, cx);
+            let is_tr = active_locale() == Locale::Tr;
+            self.status_bar.update(cx, |bar, cx| {
+                bar.push_notice(
+                    crate::components::status_bar::NoticeLevel::Info,
+                    if is_tr {
+                        format!("Commit {short} yüklü pencere dışında — geçmiş filtresiyle açılıyor…")
+                    } else {
+                        format!("Commit {short} is outside the loaded window — loading via history filter…")
+                    },
+                    cx,
+                );
+            });
         }
     }
 
@@ -1889,24 +1989,139 @@ impl CockpitWorkspace {
 
         if let Some(ref summary) = self.compare_summary {
             let cmp_file_count = summary.files.len();
+            let cmp_commit_count = summary.commits_between.len();
+            let show_commits = self.compare_show_commits;
             left_files = left_files
                 .child(
                     div()
                         .flex_shrink_0()
                         .pb(px(4.0))
-                        .text_size(px(10.5))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(palette.muted.gpui())
-                        .child(format!(
-                            "{} files · +{} -{} · {} commits",
-                            cmp_file_count,
-                            summary.total_additions,
-                            summary.total_deletions,
-                            summary.commits_between.len()
-                        )),
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.muted.gpui())
+                                .child(if is_tr {
+                                    format!(
+                                        "{cmp_file_count} dosya · +{} -{} · {cmp_commit_count} commit",
+                                        summary.total_additions, summary.total_deletions
+                                    )
+                                } else {
+                                    format!(
+                                        "{cmp_file_count} files · +{} -{} · {cmp_commit_count} commits",
+                                        summary.total_additions, summary.total_deletions
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(Self::action_chip(
+                                    "cmp-tab-files",
+                                    if is_tr { "Dosyalar" } else { "Files" },
+                                    !show_commits,
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.compare_show_commits = false;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(Self::action_chip(
+                                    "cmp-tab-commits",
+                                    if is_tr { "Commit'ler" } else { "Commits" },
+                                    show_commits,
+                                    false,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.compare_show_commits = true;
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
                 )
-                .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(
-                    build_virtual_list(
+                .child(if show_commits {
+                    if summary.commits_between.is_empty() {
+                        div()
+                            .p(px(8.0))
+                            .text_xs()
+                            .text_color(palette.subtle.gpui())
+                            .child(if is_tr {
+                                "Bu iki revizyon arasında commit yok."
+                            } else {
+                                "No commits between these revisions."
+                            })
+                            .into_any_element()
+                    } else {
+                        let mut commit_col = div()
+                            .id("cmp-commits-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0));
+                        for (c_idx, commit) in summary.commits_between.iter().enumerate() {
+                            let sha = commit.sha.clone();
+                            commit_col = commit_col.child(
+                                div()
+                                    .id(("cmp-commit-row", c_idx))
+                                    .w_full()
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(palette.card.gpui())
+                                    .border_1()
+                                    .border_color(palette.border.gpui())
+                                    .hover(|s| s.bg(palette.hover.gpui()))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.jump_to_commit_sha(&sha, cx);
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(crate::theme::active_code_font())
+                                                    .text_size(px(10.5))
+                                                    .text_color(palette.primary.gpui())
+                                                    .child(commit.short_sha.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(palette.text.gpui())
+                                                    .child(commit.summary.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(palette.subtle.gpui())
+                                            .truncate()
+                                            .child(commit.author.clone()),
+                                    ),
+                            );
+                        }
+                        commit_col.into_any_element()
+                    }
+                } else {
+                    let cmp_vlist = build_virtual_list(
                         "cmp-files-vlist",
                         cmp_file_count,
                         &self.compare_files_list_state,
@@ -1942,9 +2157,7 @@ impl CockpitWorkspace {
                                             .justify_between()
                                             .gap(px(4.0))
                                             .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
+                                            .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.select_compare_file(&fp, cx);
                                                 }),
                                             )
@@ -1974,8 +2187,16 @@ impl CockpitWorkspace {
                             }
                             items
                         }),
-                    ),
-                ));
+                    );
+                    self.wrap_virtual_list_scrollbar(
+                        "cmp-files-scrollbar",
+                        &self.compare_files_list_state,
+                        cmp_vlist,
+                        24.0,
+                        cx,
+                    )
+                    .into_any_element()
+                });
         } else {
             left_files = left_files.child(div().text_xs().text_color(palette.subtle.gpui()).child(
                 if is_tr {
@@ -2064,6 +2285,22 @@ impl CockpitWorkspace {
                         }),
                     )),
             );
+
+        if self.remotes.is_empty() {
+            remotes_card = remotes_card.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(5.0))
+                    .bg(palette.chrome.gpui())
+                    .text_xs()
+                    .text_color(palette.subtle.gpui())
+                    .child(if is_tr {
+                        "Yapılandırılmış uzak sunucu (remote) yok. Eklemek için '+ Remote Ekle'ye tıklayın."
+                    } else {
+                        "No remotes configured yet. Click '+ Add Remote' to connect a remote repository."
+                    }),
+            );
+        }
 
         for (i, rem) in self.remotes.iter().enumerate() {
             let n_edit = rem.name.clone();
@@ -2370,52 +2607,15 @@ impl CockpitWorkspace {
         label: &str,
         primary: bool,
         danger: bool,
-        handler: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+        handler: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
-        let palette = active_palette();
-        let (bg, border, fg) = if primary {
-            (
-                palette.primary.gpui(),
-                palette.primary.gpui(),
-                palette.primary_text.gpui(),
-            )
+        let style = if primary {
+            crate::components::modal::ModalButtonStyle::Primary
         } else if danger {
-            (
-                palette.card.gpui(),
-                palette.danger.gpui(),
-                palette.danger.gpui(),
-            )
+            crate::components::modal::ModalButtonStyle::Danger
         } else {
-            (
-                palette.card.gpui(),
-                palette.border.gpui(),
-                palette.text.gpui(),
-            )
+            crate::components::modal::ModalButtonStyle::Secondary
         };
-        div()
-            .id(id.into())
-            .px(px(7.0))
-            .py(px(2.5))
-            .rounded(px(4.0))
-            .bg(bg)
-            .border_1()
-            .border_color(border)
-            .hover(|s| {
-                if primary {
-                    s
-                } else {
-                    s.bg(palette.hover.gpui())
-                }
-            })
-            .text_size(px(11.0))
-            .font_weight(if primary {
-                gpui::FontWeight::SEMIBOLD
-            } else {
-                gpui::FontWeight::NORMAL
-            })
-            .text_color(fg)
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, handler)
-            .child(label.to_string())
+        crate::components::modal::action_chip(id, label.to_string(), style, handler)
     }
 }
