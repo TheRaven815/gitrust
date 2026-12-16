@@ -4,7 +4,7 @@
   MSI (WiX v4), NSIS setup, and .sha256 checksums.
 #>
 param(
-    [string]$Version = "0.5.0",
+    [string]$Version = "0.5.1",
     [ValidateSet("x64", "arm64")]
     [string]$Arch = "x64",
     [string]$Target = "x86_64-pc-windows-msvc",
@@ -63,21 +63,41 @@ try {
         $Parts = @($QuadVer -split '\.')
         while ($Parts.Count -lt 4) { $Parts += "0" }
         $ManifestQuad = ($Parts[0..3] -join '.')
-        $ManifestXml = Get-Content -Raw $AppManifestSrc
-        $ManifestXml = [regex]::Replace(
-            $ManifestXml,
-            '(?s)(<assemblyIdentity\b[^>]*?\bversion=")[^"]+(")',
-            "`${1}$ManifestQuad`${2}",
-            1
+        $Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        $ManifestXml = [System.IO.File]::ReadAllText($AppManifestSrc, $Utf8NoBom)
+        # Note: static `[regex]::Replace(input, pattern, replacement, 1)` treats `1` as
+        # `RegexOptions.IgnoreCase` and replaces EVERY `<assemblyIdentity>` (corrupting
+        # `Microsoft.Windows.Common-Controls` v6.0.0.0 into `$ManifestQuad` and triggering
+        # Windows Side-by-Side Event ID 33 at startup). Use the instance `.Replace(..., 1)`
+        # overload so only the top-level application `<assemblyIdentity>` is updated.
+        $IdentityRegex = [regex]::new('(?s)(<assemblyIdentity\b[^>]*?\bversion=")[^"]+(")')
+        $ManifestXml = $IdentityRegex.Replace($ManifestXml, "`${1}$ManifestQuad`${2}", 1)
+
+        # Validate the manifest XML before embedding so a broken edit can never ship.
+        [xml]$ParsedManifest = $ManifestXml
+        $NsMgr = New-Object System.Xml.XmlNamespaceManager($ParsedManifest.NameTable)
+        $NsMgr.AddNamespace("asm", "urn:schemas-microsoft-com:asm.v1")
+        $AppIdentity = $ParsedManifest.SelectSingleNode("/asm:assembly/asm:assemblyIdentity", $NsMgr)
+        if (-not $AppIdentity -or $AppIdentity.GetAttribute("version") -ne $ManifestQuad) {
+            throw "Failed to update top-level <assemblyIdentity> version to '$ManifestQuad' in app.manifest"
+        }
+        $ComCtlIdentity = $ParsedManifest.SelectSingleNode(
+            "/asm:assembly/asm:dependency/asm:dependentAssembly/asm:assemblyIdentity[@name='Microsoft.Windows.Common-Controls']",
+            $NsMgr
         )
+        if (-not $ComCtlIdentity -or $ComCtlIdentity.GetAttribute("version") -ne "6.0.0.0") {
+            $badVer = if ($ComCtlIdentity) { $ComCtlIdentity.GetAttribute("version") } else { "<missing>" }
+            throw "Corrupted Microsoft.Windows.Common-Controls dependency version '$badVer' in manifest (must be 6.0.0.0)"
+        }
+
         $TempManifest = Join-Path $env:TEMP "gitrust-release-$PID.manifest"
         try {
-            Set-Content -Path $TempManifest -Value $ManifestXml -Encoding UTF8
+            [System.IO.File]::WriteAllText($TempManifest, $ManifestXml, $Utf8NoBom)
             & $MtExe -nologo -manifest $TempManifest "-outputresource:$BinPath;#1"
             if ($LASTEXITCODE -ne 0) {
                 throw "mt.exe failed to embed app.manifest into $BinPath"
             }
-            Write-Host "[GitRust] Embedded synced app.manifest (v$ManifestQuad, longPathAware=true) via mt.exe"
+            Write-Host "[GitRust] Embedded synced app.manifest (v$ManifestQuad, Common-Controls=6.0.0.0, longPathAware=true) via mt.exe"
         } finally {
             Remove-Item -LiteralPath $TempManifest -Force -ErrorAction SilentlyContinue
         }

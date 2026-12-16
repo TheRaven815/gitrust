@@ -1148,10 +1148,9 @@ pub fn default_app_data_dir() -> PathBuf {
 }
 
 fn program_file_name_lower(program: &OsStr) -> Option<String> {
-    Path::new(program)
-        .file_name()
-        .and_then(OsStr::to_str)
-        .map(str::to_ascii_lowercase)
+    let leaf = Path::new(program).file_name().and_then(OsStr::to_str)?;
+    let leaf = leaf.rsplit(['/', '\\']).next().unwrap_or(leaf);
+    (!leaf.is_empty()).then(|| leaf.to_ascii_lowercase())
 }
 
 #[cfg(windows)]

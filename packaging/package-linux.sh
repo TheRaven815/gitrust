@@ -7,7 +7,7 @@ set -euo pipefail
 # - Portable .AppImage (when appimagetool is available)
 # - .sha256 sidecar checksums for every artifact
 
-VERSION="${1:-0.5.0}"
+VERSION="${1:-0.5.1}"
 ARCH="${2:-x64}"
 TARGET="${3:-x86_64-unknown-linux-gnu}"
 OUT_DIR="${4:-dist}"

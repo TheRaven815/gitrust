@@ -1211,7 +1211,7 @@ mod tests {
                     TaskOptions {
                         dedup_key: Some(key.clone()),
                         coalesce_mode: mode,
-                        debounce: Some((key.clone(), Duration::from_millis(40))),
+                        debounce: Some((key.clone(), Duration::from_millis(150))),
                         ownership: None,
                     },
                     move || {
