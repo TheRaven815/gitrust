@@ -4,10 +4,11 @@
   MSI (WiX v4), NSIS setup, and .sha256 checksums.
 #>
 param(
-    [string]$Version = "0.5.1",
+    [string]$Version = "0.5.2",
     [ValidateSet("x64", "arm64")]
     [string]$Arch = "x64",
     [string]$Target = "x86_64-pc-windows-msvc",
+    [string]$Profile = "release",
     [string]$OutDir = "dist",
     [switch]$SkipVersionCheck
 )
@@ -30,13 +31,32 @@ try {
         }
     }
 
-    Write-Host "[GitRust] Building release binary for $Target (--locked)..."
-    cargo build --locked --release --target $Target -p gitrust-app
+    $HostTriple = (& rustc -vV | Select-String '^host:\s*(.+)$' | ForEach-Object { $_.Matches[0].Groups[1].Value.Trim() } | Select-Object -First 1)
+    $UseTargetFlag = -not ($HostTriple -and $HostTriple -eq $Target)
+    $ProfileDir = if ($Profile -eq "dev") { "debug" } else { $Profile }
+
+    $CargoArgs = @("build", "--locked")
+    if ($Profile -eq "release") {
+        $CargoArgs += "--release"
+    } else {
+        $CargoArgs += @("--profile", $Profile)
+    }
+    if ($UseTargetFlag) {
+        $CargoArgs += @("--target", $Target)
+    }
+    $CargoArgs += @("-p", "gitrust-app")
+
+    Write-Host "[GitRust] Building binary for $Target (profile: $Profile, host-reuse: $(-not $UseTargetFlag), --locked)..."
+    & cargo @CargoArgs
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
-    $BinPath = Join-Path $RootDir "target\$Target\release\gitrust-app.exe"
+    $BinPath = if ($UseTargetFlag) {
+        Join-Path $RootDir "target\$Target\$ProfileDir\gitrust-app.exe"
+    } else {
+        Join-Path $RootDir "target\$ProfileDir\gitrust-app.exe"
+    }
     if (-not (Test-Path $BinPath)) {
-        throw "Release binary not found at $BinPath"
+        throw "Built binary not found at $BinPath"
     }
 
     function Find-MtExe {

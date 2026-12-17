@@ -4,83 +4,99 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]+"
-      - "v[0-9]+.[0-9]+.[0-9]+-*"
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+      - ".gitignore"
+      - ".gitattributes"
   pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - "LICENSE"
+      - ".gitignore"
+      - ".gitattributes"
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref_type != 'tag' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
-  windows:
-    name: Windows x64
+  windows-test:
+    name: Windows x64 — Clippy & Tests
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: clippy
 
       - uses: Swatinem/rust-cache@v2
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+        with:
+          shared-key: windows-ci
+          cache-on-failure: true
 
       - name: Clippy (workspace, all targets, locked)
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --profile ci --workspace --all-targets -- -D warnings
 
-      - name: Headless check & test (--no-default-features, locked)
-        shell: pwsh
-        run: |
-          cargo check --locked -p gitrust-app --no-default-features
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --workspace --no-default-features
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Headless app check & tests (--no-default-features, locked)
+        run: cargo test --locked --profile ci -p gitrust-app --no-default-features
 
       - name: Full workspace test suite (locked)
-        run: cargo test --locked --workspace
+        run: cargo test --locked --profile ci --workspace
 
-      - name: Release performance budget tests (locked)
-        run: cargo test --locked --release -p gitrust-core --test integration perf_budgets
-
-      - name: Desktop binary build & packaging smoke test
-        shell: pwsh
-        run: |
-          if ($env:GITHUB_REF_TYPE -eq "tag") {
-            $PackageVersion = $env:GITHUB_REF_NAME
-          } else {
-            $CargoToml = Get-Content -Raw "Cargo.toml"
-            if ($CargoToml -match '(?ms)\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
-              $PackageVersion = $Matches[1]
-            } else {
-              throw "Failed to read [workspace.package].version from Cargo.toml"
-            }
-          }
-
-          ./packaging/package-windows.ps1 `
-            -Version $PackageVersion `
-            -Arch "x64" `
-            -Target "x86_64-pc-windows-msvc" `
-            -OutDir "dist-ci"
-
-  linux-check:
-    name: Linux x64 check
-    runs-on: ubuntu-latest
+  windows-package:
+    name: Windows x64 — Perf & Packaging
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-ci-release
+          cache-on-failure: true
+
+      - name: Release performance budget tests (locked)
+        run: cargo test --locked --profile ci-release -p gitrust-core --test integration perf_budgets
+
+      - name: Desktop binary build & packaging smoke test
+        shell: pwsh
+        run: |
+          $CargoToml = Get-Content -Raw "Cargo.toml"
+          if ($CargoToml -match '(?ms)\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            $PackageVersion = $Matches[1]
+          } else {
+            throw "Failed to read [workspace.package].version from Cargo.toml"
+          }
+
+          ./packaging/package-windows.ps1 `
+            -Version $PackageVersion `
+            -Arch "x64" `
+            -Target "x86_64-pc-windows-msvc" `
+            -Profile "ci-release" `
+            -OutDir "dist-ci"
+
+  linux-check:
+    name: Linux x64 — Fmt & Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
 
       - name: Install Linux GUI system libraries
         run: |
@@ -99,10 +115,15 @@ jobs:
             libdbus-1-dev \
             libsecret-1-dev
 
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-ci
+          cache-on-failure: true
+
       - name: Check workspace & headless builds (locked)
         run: |
-          cargo check --locked --workspace --all-targets
-          cargo check --locked -p gitrust-app --no-default-features
+          cargo check --locked --profile ci --workspace --all-targets
+          cargo check --locked --profile ci -p gitrust-app --no-default-features
 
       - name: Run core unit tests (locked)
-        run: cargo test --locked -p gitrust-core --lib
+        run: cargo test --locked --profile ci -p gitrust-core --lib

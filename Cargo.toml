@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
@@ -58,3 +58,21 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Fast CI verification profile: keeps debug assertions while skipping `opt-level = 3`
+# dependency builds, debuginfo generation, and incremental cache bloat.
+[profile.ci]
+inherits = "dev"
+debug = 0
+incremental = false
+
+[profile.ci.package."*"]
+opt-level = 0
+
+# Fast CI release profile for performance budget tests and packaging smoke checks
+# without slow single-codegen-unit LTO (production releases still use `[profile.release]`).
+[profile.ci-release]
+inherits = "release"
+lto = false
+codegen-units = 16
+strip = false

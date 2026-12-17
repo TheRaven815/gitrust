@@ -14,7 +14,7 @@ use gitrust_core::{Locale, active_locale};
 #[cfg(feature = "gui")]
 use crate::components::overlays::{
     ActiveOverlay, BranchDialogMode, ConfirmSeverity, ContextMenuBounds, ContextMenuItem,
-    PickerRow, QuickPickerKind, build_branch_picker_rows, build_command_palette_items,
+    PickerRow, QuickPickerKind, build_branch_picker_rows_with_remotes, build_command_palette_items,
     build_repo_picker_rows, compute_context_menu_bounds, estimate_context_menu_item_offset_y,
 };
 #[cfg(feature = "gui")]
@@ -43,7 +43,10 @@ impl CockpitWorkspace {
                 let recent = self.prefs_store.snapshot().recent_repos;
                 build_repo_picker_rows(&self.repos, &recent, self.active_repo_idx)
             }
-            QuickPickerKind::BranchPicker => build_branch_picker_rows(&self.branches, locale),
+            QuickPickerKind::BranchPicker => {
+                let remotes = self.configured_remote_names_longest_first();
+                build_branch_picker_rows_with_remotes(&self.branches, &remotes, locale)
+            }
         }
     }
 

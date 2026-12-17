@@ -25,17 +25,18 @@ use gitrust_core::{
     CloneOptions, CommitRequest, DEFAULT_HISTORY_PAGE_SIZE, FocusRefreshDecision, GitCommand,
     GitProgress, HistoryQuery, Locale, PullOutcome, PullStrategy, PushPlan, RepoFileWatcher,
     SyntaxHighlightConfig, active_locale, add_local_repo, add_to_gitignore,
-    apply_working_tree_block, audit_registered_repos, checkout_branch, clone_repository,
-    configured_remotes, create_branch, create_commit, create_tag, delete_branch,
-    delete_remote_branch, delete_tag, discard_block, discard_hunk_with_snapshot, discard_paths,
-    execute_push, fast_forward_branch_in_place, fetch_remote, highlight_computed_diff,
-    init_repository, list_branches_and_tags, load_commit_detail, load_commit_file_diff,
-    load_commit_history, load_working_diff,
+    apply_working_tree_block, audit_registered_repos, checkout_branch,
+    checkout_remote_branch_with_strategy, clone_repository, configured_remotes, create_branch,
+    create_commit, create_tag, delete_branch, delete_remote_branch, delete_tag, discard_block,
+    discard_hunk_with_snapshot, discard_paths, execute_push, fast_forward_branch_in_place,
+    fetch_remote, highlight_computed_diff, init_repository, list_branches_and_tags,
+    load_commit_detail, load_commit_file_diff, load_commit_history, load_working_diff,
     platform::{open_in_external_editor, open_in_terminal, reveal_in_file_manager},
     prepare_commit_preview, prepare_push_plan, pull_with_strategy, push_branch_in_place, push_tag,
     read_working_tree_status, recent_commit_messages, remove_registered_repo, rename_branch,
-    repair_missing_repo, restore_working_tree_bytes, set_branch_upstream, stage_block, stage_hunk,
-    stage_paths, undo_last_commit, unstage_block, unstage_hunk, unstage_paths, update_index_hunks,
+    repair_missing_repo, restore_working_tree_bytes, set_branch_upstream,
+    split_remote_ref_with_remotes, stage_block, stage_hunk, stage_paths, undo_last_commit,
+    unstage_block, unstage_hunk, unstage_paths, update_index_hunks,
 };
 #[cfg(any(feature = "gui", test))]
 use gitrust_core::{CommitScope, StagingMode, StatusEntry, UnifiedSelection};
@@ -2297,6 +2298,14 @@ impl CockpitWorkspace {
         );
     }
 
+    /// Returns configured remote names sorted longest-first for safe remote-ref prefix matching
+    /// (including slashed remote names like `team/origin`).
+    pub(crate) fn configured_remote_names_longest_first(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.remotes.iter().map(|r| r.name.clone()).collect();
+        names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        names
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(crate) fn perform_branch_checkout(
         &mut self,
@@ -2304,6 +2313,14 @@ impl CockpitWorkspace {
         strategy: CheckoutDirtyStrategy,
         cx: &mut Context<Self>,
     ) {
+        enum CheckoutTarget {
+            Local(String),
+            Remote {
+                remote_ref: String,
+                local_name: String,
+            },
+        }
+
         let locale = active_locale();
         let entry_kind = self
             .branches
@@ -2349,62 +2366,55 @@ impl CockpitWorkspace {
             return;
         }
 
-        // Clicking a remote branch (e.g. `origin/main` or `origin/feature`) must NEVER
-        // automatically create a new local branch unless the user explicitly creates one.
-        let target_local_branch = if entry_kind == Some(RefKind::Remote) {
-            let suffix = branch_name.split_once('/').map_or("", |(_, rest)| rest);
-            if suffix.is_empty() {
+        // Clicking a remote branch switches to its matching local branch if one already exists,
+        // or creates and checks out a new tracking local branch (`git checkout --track -b`).
+        let target = if entry_kind == Some(RefKind::Remote) {
+            let remotes = self.configured_remote_names_longest_first();
+            let Some((_, suffix)) = split_remote_ref_with_remotes(branch_name, &remotes) else {
                 return;
-            }
-            if self
+            };
+            let existing_local = self
                 .branches
                 .iter()
-                .any(|b| b.name == suffix && b.kind == RefKind::Head)
-            {
-                let msg = if locale == Locale::Tr {
-                    format!("Zaten '{suffix}' ({branch_name}) yerel dalındasınız.")
-                } else {
-                    format!("Already on local branch '{suffix}' ({branch_name}).")
-                };
-                self.center_tab = CenterTab::Log;
-                self.status_bar.update(cx, |bar, cx| {
-                    bar.push_notice(NoticeLevel::Info, msg, cx);
+                .find(|b| matches!(b.kind, RefKind::Head | RefKind::Local) && b.name == suffix)
+                .or_else(|| {
+                    self.branches.iter().find(|b| {
+                        matches!(b.kind, RefKind::Head | RefKind::Local)
+                            && b.upstream.as_deref() == Some(branch_name)
+                    })
                 });
-                cx.notify();
-                return;
-            }
-            if self
-                .branches
-                .iter()
-                .any(|b| b.name == suffix && b.kind == RefKind::Local)
-            {
-                suffix.to_string()
+            if let Some(local) = existing_local {
+                if local.kind == RefKind::Head {
+                    let local_name = local.name.clone();
+                    let msg = if locale == Locale::Tr {
+                        format!("Zaten '{local_name}' ({branch_name}) yerel dalındasınız.")
+                    } else {
+                        format!("Already on local branch '{local_name}' ({branch_name}).")
+                    };
+                    self.center_tab = CenterTab::Log;
+                    self.status_bar.update(cx, |bar, cx| {
+                        bar.push_notice(NoticeLevel::Info, msg, cx);
+                    });
+                    cx.notify();
+                    return;
+                }
+                CheckoutTarget::Local(local.name.clone())
             } else {
-                let msg = if locale == Locale::Tr {
-                    format!(
-                        "'{branch_name}' yalnızca uzak sunucuda var; otomatik yerel dal oluşturulmadı. Açmak için sağ tıklayın veya '+ Dal' kullanın."
-                    )
-                } else {
-                    format!(
-                        "'{branch_name}' exists only on remote; no local branch was auto-created. Right-click or use '+ Branch' to create one."
-                    )
-                };
-                self.status_bar.update(cx, |bar, cx| {
-                    bar.push_notice(NoticeLevel::Info, msg, cx);
-                });
-                cx.notify();
-                return;
+                CheckoutTarget::Remote {
+                    remote_ref: branch_name.to_string(),
+                    local_name: suffix.to_string(),
+                }
             }
         } else if entry_kind == Some(RefKind::Local) {
-            branch_name.to_string()
+            CheckoutTarget::Local(branch_name.to_string())
         } else {
             let msg = if locale == Locale::Tr {
                 format!(
-                    "'{branch_name}' adlı yerel dal bulunamadı. Yeni dal açmak için '+ Dal' butonunu kullanın."
+                    "'{branch_name}' adlı dal bulunamadı. Yeni dal açmak için '+ Dal' butonunu kullanın."
                 )
             } else {
                 format!(
-                    "Local branch '{branch_name}' does not exist. Use '+ Branch' to create a new branch."
+                    "Branch '{branch_name}' does not exist. Use '+ Branch' to create a new branch."
                 )
             };
             self.status_bar.update(cx, |bar, cx| {
@@ -2420,12 +2430,36 @@ impl CockpitWorkspace {
                 if b.kind == RefKind::Head {
                     b.kind = RefKind::Local;
                 }
-                if b.name == target_local_branch && b.kind == RefKind::Local {
-                    b.kind = RefKind::Head;
-                }
             }
+            let active_name = match target {
+                CheckoutTarget::Local(local) => {
+                    for b in &mut self.branches {
+                        if b.name == local && b.kind == RefKind::Local {
+                            b.kind = RefKind::Head;
+                        }
+                    }
+                    local
+                }
+                CheckoutTarget::Remote {
+                    remote_ref,
+                    local_name,
+                } => {
+                    self.branches.push(BranchEntry {
+                        name: local_name.clone(),
+                        kind: RefKind::Head,
+                        favorite: false,
+                        ahead: 0,
+                        behind: 0,
+                        upstream: Some(remote_ref),
+                        upstream_gone: false,
+                        worktree_path: None,
+                    });
+                    local_name
+                }
+            };
+            self.sidebar.bump_branches_rev();
             if let Some(repo) = self.repos.get_mut(self.active_repo_idx) {
-                repo.active_branch = target_local_branch;
+                repo.active_branch = active_name;
             }
             cx.notify();
             return;
@@ -2433,11 +2467,15 @@ impl CockpitWorkspace {
 
         if strategy == CheckoutDirtyStrategy::FailIfDirty && !self.changes.working_files.is_empty()
         {
+            let modal_target = match &target {
+                CheckoutTarget::Local(local) => local.clone(),
+                CheckoutTarget::Remote { remote_ref, .. } => remote_ref.clone(),
+            };
             let primary_input = Self::new_modal_input("", "", false, cx);
             let secondary_input = Self::new_modal_input("", "", false, cx);
             self.overlay = Some(ActiveOverlay::BranchDialog {
                 mode: BranchDialogMode::DirtyCheckout {
-                    target_branch: target_local_branch,
+                    target_branch: modal_target,
                     dirty_count: self.changes.working_files.len(),
                 },
                 primary_input,
@@ -2447,20 +2485,54 @@ impl CockpitWorkspace {
             return;
         }
 
-        let target_for_bg = target_local_branch.clone();
-        let ok_msg = format!("HEAD → {target_local_branch}");
         let repo_for_check = repo_path.clone();
-        self.spawn_repo_write(
-            format!("Checking out {target_local_branch}..."),
-            move || checkout_branch(&repo_path, &target_for_bg, strategy).map(|_| ()),
-            move |ws, res, cx| {
-                ws.report_core_result(res, Some(ok_msg), cx);
-                if ws.active_real_repo_path().as_deref() == Some(repo_for_check.as_path()) {
-                    ws.refresh_active_repo(cx);
-                }
-            },
-            cx,
-        );
+        match target {
+            CheckoutTarget::Local(target_local_branch) => {
+                let target_for_bg = target_local_branch.clone();
+                let ok_msg = format!("HEAD → {target_local_branch}");
+                self.spawn_repo_write(
+                    format!("Checking out {target_local_branch}..."),
+                    move || checkout_branch(&repo_path, &target_for_bg, strategy).map(|_| ()),
+                    move |ws, res, cx| {
+                        ws.report_core_result(res, Some(ok_msg), cx);
+                        if ws.active_real_repo_path().as_deref() == Some(repo_for_check.as_path()) {
+                            ws.refresh_active_repo(cx);
+                        }
+                    },
+                    cx,
+                );
+            }
+            CheckoutTarget::Remote {
+                remote_ref,
+                local_name,
+            } => {
+                let remote_for_bg = remote_ref.clone();
+                let ok_msg = if locale == Locale::Tr {
+                    format!("HEAD → {local_name} ({remote_ref} takip ediliyor)")
+                } else {
+                    format!("HEAD → {local_name} (tracking {remote_ref})")
+                };
+                self.spawn_repo_write(
+                    format!("Checking out {remote_ref}..."),
+                    move || {
+                        checkout_remote_branch_with_strategy(
+                            &repo_path,
+                            &remote_for_bg,
+                            None,
+                            strategy,
+                        )
+                        .map(|_| ())
+                    },
+                    move |ws, res, cx| {
+                        ws.report_core_result(res, Some(ok_msg), cx);
+                        if ws.active_real_repo_path().as_deref() == Some(repo_for_check.as_path()) {
+                            ws.refresh_active_repo(cx);
+                        }
+                    },
+                    cx,
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -4290,9 +4362,15 @@ impl CockpitWorkspace {
                                         div()
                                             .text_xs()
                                             .text_color(palette.text.gpui())
-                                            .child(format!(
-                                                "{dirty_count} file(s) modified before switching to `{target_branch}`."
-                                            )),
+                                            .child(if locale == Locale::Tr {
+                                                format!(
+                                                    "`{target_branch}` dalına geçmeden önce {dirty_count} değiştirilmiş dosya var."
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{dirty_count} file(s) modified before switching to `{target_branch}`."
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()

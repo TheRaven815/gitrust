@@ -179,7 +179,7 @@ impl Render for QuickPickerView {
         let title = match self.kind {
             QuickPickerKind::CommandPalette => strings.command_palette_title,
             QuickPickerKind::RepoPicker => strings.tab_repos,
-            QuickPickerKind::BranchPicker => strings.branches_drawer_title,
+            QuickPickerKind::BranchPicker => strings.branch_picker_title,
         };
 
         let mut rows_col = div()

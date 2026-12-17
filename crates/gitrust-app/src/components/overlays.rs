@@ -4,6 +4,7 @@
 //! - Right-click **Context Menu**
 //! - **Confirmation Dialog** framework for destructive and remote Git operations
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gitrust_core::{
@@ -11,6 +12,7 @@ use gitrust_core::{
     GitHubRepoCategory, HistoryScope, Locale, MergeMode, MergePreview, PullStrategy, PushPlan,
     RebasePlanEntry, RebasePreview, ResetMode, ResetPreview, StagingMode, StatusEntry,
     UnifiedSelection, WorktreeId, WorktreeSyncPlan, WorktreeSyncStrategy,
+    split_remote_ref_with_remotes,
 };
 
 use crate::fuzzy::PreparedQuery;
@@ -1421,8 +1423,33 @@ pub fn build_repo_picker_rows(
         .collect()
 }
 
-/// Builds branch & tag picker rows including `HEAD`, local, remote, and tag refs in tier order.
+/// Builds branch picker rows (`HEAD`, local, and remote-only branches) in tier order.
+///
+/// Tags are intentionally excluded from the branch switcher, and remote branches that already
+/// correspond to an existing local/`HEAD` branch (either via tracked upstream or matching branch
+/// name) are deduplicated so the same branch is never shown as both local and remote.
 pub fn build_branch_picker_rows(branches: &[BranchEntry], locale: Locale) -> Vec<PickerRow> {
+    build_branch_picker_rows_with_remotes(branches, &[], locale)
+}
+
+/// Same as [`build_branch_picker_rows`], using `remotes_longest_first` so remote names containing
+/// `/` (such as `team/origin`) are split accurately when deduplicating against local branches.
+pub fn build_branch_picker_rows_with_remotes(
+    branches: &[BranchEntry],
+    remotes_longest_first: &[String],
+    locale: Locale,
+) -> Vec<PickerRow> {
+    let mut local_names: HashSet<&str> = HashSet::new();
+    let mut tracked_upstreams: HashSet<&str> = HashSet::new();
+    for b in branches {
+        if matches!(b.kind, RefKind::Head | RefKind::Local) {
+            local_names.insert(b.name.as_str());
+            if let Some(up) = b.upstream.as_deref() {
+                tracked_upstreams.insert(up);
+            }
+        }
+    }
+
     let tier = |kind: RefKind| match kind {
         RefKind::Head => 0_u8,
         RefKind::Local => 1_u8,
@@ -1432,6 +1459,17 @@ pub fn build_branch_picker_rows(branches: &[BranchEntry], locale: Locale) -> Vec
     let mut ordered: Vec<(u8, usize)> = branches
         .iter()
         .enumerate()
+        .filter(|(_, b)| match b.kind {
+            RefKind::Tag => false,
+            RefKind::Head | RefKind::Local => true,
+            RefKind::Remote => {
+                if tracked_upstreams.contains(b.name.as_str()) {
+                    return false;
+                }
+                split_remote_ref_with_remotes(&b.name, remotes_longest_first)
+                    .is_none_or(|(_, suffix)| !local_names.contains(suffix))
+            }
+        })
         .map(|(idx, b)| (tier(b.kind), idx))
         .collect();
     ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
@@ -1456,13 +1494,7 @@ pub fn build_branch_picker_rows(branches: &[BranchEntry], locale: Locale) -> Vec
                         "remote"
                     }
                 }
-                RefKind::Tag => {
-                    if locale == Locale::Tr {
-                        "etiket"
-                    } else {
-                        "tag"
-                    }
-                }
+                RefKind::Tag => unreachable!("tags are filtered out of branch picker"),
             };
             PickerRow {
                 id: CommandId::CheckoutBranch(b.name.clone()),
@@ -1992,40 +2024,72 @@ mod tests {
     }
 
     #[test]
-    fn branch_picker_includes_head_local_remote_and_tags_in_order() {
-        let make_branch = |name: &str, kind: RefKind| BranchEntry {
+    fn branch_picker_excludes_tags_and_deduplicates_remote_counterparts() {
+        let make_branch = |name: &str, kind: RefKind, upstream: Option<&str>| BranchEntry {
             name: name.to_string(),
             kind,
             favorite: false,
             ahead: 0,
             behind: 0,
-            upstream: None,
+            upstream: upstream.map(str::to_string),
             upstream_gone: false,
             worktree_path: None,
         };
         let branches = vec![
-            make_branch("v1.0.0", RefKind::Tag),
-            make_branch("origin/feature", RefKind::Remote),
-            make_branch("dev", RefKind::Local),
-            make_branch("main", RefKind::Head),
+            make_branch("v3.4.7", RefKind::Tag, None),
+            make_branch("v3.4.6", RefKind::Tag, None),
+            make_branch("origin/main", RefKind::Remote, None),
+            make_branch("origin/rust-rewrite", RefKind::Remote, None),
+            make_branch("origin/dev", RefKind::Remote, None),
+            make_branch("origin/custom-remote", RefKind::Remote, None),
+            make_branch("dev", RefKind::Local, None),
+            make_branch("local-alias", RefKind::Local, Some("origin/custom-remote")),
+            make_branch("main", RefKind::Head, Some("origin/main")),
         ];
 
         let rows = build_branch_picker_rows(&branches, Locale::En);
-        let summary: Vec<(&str, Option<&str>)> = rows
+        let summary: Vec<(&str, Option<&str>, Option<&str>)> = rows
             .iter()
-            .map(|r| (r.primary.as_str(), r.badge.as_deref()))
+            .map(|r| {
+                (
+                    r.primary.as_str(),
+                    r.secondary.as_deref(),
+                    r.badge.as_deref(),
+                )
+            })
             .collect();
         assert_eq!(
             summary,
             vec![
-                ("main", Some("HEAD")),
-                ("dev", Some("local")),
-                ("origin/feature", Some("remote")),
-                ("v1.0.0", Some("tag")),
+                ("main", Some("origin/main"), Some("HEAD")),
+                ("dev", None, Some("local")),
+                ("local-alias", Some("origin/custom-remote"), Some("local")),
+                ("origin/rust-rewrite", None, Some("remote")),
             ]
         );
         assert!(rows[0].active);
         assert!(!rows[1].active);
+
+        // Slashed remote names (`team/origin`) deduplicate accurately when remotes are provided.
+        let slashed_branches = vec![
+            make_branch("main", RefKind::Head, None),
+            make_branch("team/origin/main", RefKind::Remote, None),
+            make_branch("team/origin/feat/new", RefKind::Remote, None),
+        ];
+        let remotes = vec!["team/origin".to_string(), "origin".to_string()];
+        let slashed_rows =
+            build_branch_picker_rows_with_remotes(&slashed_branches, &remotes, Locale::Tr);
+        let slashed_summary: Vec<(&str, Option<&str>)> = slashed_rows
+            .iter()
+            .map(|r| (r.primary.as_str(), r.badge.as_deref()))
+            .collect();
+        assert_eq!(
+            slashed_summary,
+            vec![
+                ("main", Some("HEAD")),
+                ("team/origin/feat/new", Some("uzak")),
+            ]
+        );
     }
 
     #[test]

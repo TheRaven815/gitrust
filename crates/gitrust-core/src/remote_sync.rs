@@ -323,6 +323,38 @@ pub fn create_branch(
     Ok(())
 }
 
+fn apply_checkout_dirty_strategy(
+    dirs: &crate::worktree::ResolvedGitDirs,
+    target_label: &str,
+    strategy: CheckoutDirtyStrategy,
+) -> CoreResult<bool> {
+    let status = read_working_tree_status(&dirs.worktree_root)?;
+    if status.entries.is_empty() {
+        return Ok(false);
+    }
+    match strategy {
+        CheckoutDirtyStrategy::FailIfDirty => Err(CoreError::invalid_input(format!(
+            "working tree has {} uncommitted change(s); stash or carry changes before switching to `{target_label}`",
+            status.entries.len()
+        ))),
+        CheckoutDirtyStrategy::StashAndSwitch => {
+            GitCommand::in_repo(&dirs.worktree_root)
+                .anchored_git_dir(&dirs.git_dir)
+                .allow_magic_pathspecs()
+                .args([
+                    "stash",
+                    "push",
+                    "--include-untracked",
+                    "-m",
+                    &format!("GitRust auto-stash before switching to {target_label}"),
+                ])
+                .run_checked()?;
+            Ok(true)
+        }
+        CheckoutDirtyStrategy::CarryChanges => Ok(false),
+    }
+}
+
 /// Switches to an **existing** local `branch_name` with explicit dirty-worktree handling
 /// (Fail, Carry, or Stash & Switch). Never auto-creates missing branches (`--no-guess`).
 pub fn checkout_branch(
@@ -365,35 +397,7 @@ pub fn checkout_branch(
         )));
     }
 
-    let status = read_working_tree_status(&dirs.worktree_root)?;
-    let is_dirty = !status.entries.is_empty();
-    let mut stashed = false;
-
-    if is_dirty {
-        match strategy {
-            CheckoutDirtyStrategy::FailIfDirty => {
-                return Err(CoreError::invalid_input(format!(
-                    "working tree has {} uncommitted change(s); stash or carry changes before switching to `{target}`",
-                    status.entries.len()
-                )));
-            }
-            CheckoutDirtyStrategy::StashAndSwitch => {
-                GitCommand::in_repo(&dirs.worktree_root)
-                    .anchored_git_dir(&dirs.git_dir)
-                    .allow_magic_pathspecs()
-                    .args([
-                        "stash",
-                        "push",
-                        "--include-untracked",
-                        "-m",
-                        &format!("GitRust auto-stash before switching to {target}"),
-                    ])
-                    .run_checked()?;
-                stashed = true;
-            }
-            CheckoutDirtyStrategy::CarryChanges => {}
-        }
-    }
+    let stashed = apply_checkout_dirty_strategy(&dirs, target, strategy)?;
 
     GitCommand::in_repo(&dirs.worktree_root)
         .anchored_git_dir(&dirs.git_dir)
@@ -407,12 +411,14 @@ pub fn checkout_branch(
 }
 
 /// Checks out a remote tracking branch (e.g., `origin/feature/x` or `team/origin/feature/x`)
-/// into a tracking local branch.
-pub fn checkout_remote_branch(
+/// into a tracking local branch with explicit dirty-worktree handling (`FailIfDirty`,
+/// `CarryChanges`, or `StashAndSwitch`).
+pub fn checkout_remote_branch_with_strategy(
     repo_root: &Path,
     remote_ref: &str,
     local_name: Option<&str>,
-) -> CoreResult<String> {
+    strategy: CheckoutDirtyStrategy,
+) -> CoreResult<CheckoutOutcome> {
     let remote_ref = remote_ref.trim();
     if remote_ref.is_empty() || remote_ref.starts_with('-') || !remote_ref.contains('/') {
         return Err(CoreError::invalid_input(format!(
@@ -449,6 +455,41 @@ pub fn checkout_remote_branch(
     }
 
     let full_remote_ref = format!("refs/remotes/{remote_name}/{remote_branch}");
+    let remote_exists = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["show-ref", "--verify", "--quiet", &full_remote_ref])
+        .run_checked()
+        .is_ok();
+    if !remote_exists {
+        return Err(CoreError::invalid_input(format!(
+            "remote branch `{remote_ref}` does not exist"
+        )));
+    }
+
+    let local_ref = format!("refs/heads/{derived_local}");
+    let local_exists = GitCommand::in_repo(&dirs.worktree_root)
+        .anchored_git_dir(&dirs.git_dir)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["show-ref", "--verify", "--quiet", &local_ref])
+        .run_checked()
+        .is_ok();
+    if local_exists {
+        return Err(CoreError::invalid_input(format!(
+            "local branch `{derived_local}` already exists"
+        )));
+    }
+
+    if let Some(other_wt) =
+        branch_checked_out_elsewhere(&dirs.worktree_root, &dirs.git_dir, &derived_local)
+    {
+        return Err(CoreError::invalid_input(format!(
+            "branch `{derived_local}` is already checked out in another worktree: {other_wt}"
+        )));
+    }
+
+    let stashed = apply_checkout_dirty_strategy(&dirs, &derived_local, strategy)?;
+
     GitCommand::in_repo(&dirs.worktree_root)
         .anchored_git_dir(&dirs.git_dir)
         .args([
@@ -459,7 +500,26 @@ pub fn checkout_remote_branch(
             &full_remote_ref,
         ])
         .run_checked()?;
-    Ok(derived_local)
+    Ok(CheckoutOutcome {
+        branch: derived_local,
+        stashed,
+    })
+}
+
+/// Checks out a remote tracking branch (e.g., `origin/feature/x` or `team/origin/feature/x`)
+/// into a tracking local branch.
+pub fn checkout_remote_branch(
+    repo_root: &Path,
+    remote_ref: &str,
+    local_name: Option<&str>,
+) -> CoreResult<String> {
+    checkout_remote_branch_with_strategy(
+        repo_root,
+        remote_ref,
+        local_name,
+        CheckoutDirtyStrategy::CarryChanges,
+    )
+    .map(|outcome| outcome.branch)
 }
 
 /// Renames a local branch (`git branch -m -- <old> <new>`).
@@ -2233,5 +2293,104 @@ mod tests {
                 "refs/tags/v1.0.0".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn checkout_remote_branch_with_strategy_handles_clean_dirty_and_validation() {
+        let (root, _bare, work) = setup_repo_with_bare_remote("checkout_remote_strategy");
+
+        // Publish two remote-only branches (`rust-rewrite` and `dirty-target`) and drop local copies.
+        for br in ["rust-rewrite", "dirty-target"] {
+            GitCommand::in_repo(&work)
+                .args(["checkout", "-b", br])
+                .run_checked()
+                .expect("create branch");
+            std::fs::write(work.join(format!("{br}.txt")), format!("{br}\n")).expect("write");
+            GitCommand::in_repo(&work)
+                .args(["add", "."])
+                .run_checked()
+                .expect("add");
+            GitCommand::in_repo(&work)
+                .args(["commit", "-m", &format!("feat: {br}")])
+                .run_checked()
+                .expect("commit");
+            GitCommand::in_repo(&work)
+                .args(["push", "origin", br])
+                .run_checked()
+                .expect("push");
+            GitCommand::in_repo(&work)
+                .args(["checkout", "main"])
+                .run_checked()
+                .expect("back to main");
+            GitCommand::in_repo(&work)
+                .args(["branch", "-D", br])
+                .run_checked()
+                .expect("delete local");
+        }
+        fetch_remote(&work, Some("origin"), None, |_| {}).expect("fetch");
+
+        // Clean checkout while on `main` creates and tracks local `rust-rewrite`.
+        let clean = checkout_remote_branch_with_strategy(
+            &work,
+            "origin/rust-rewrite",
+            None,
+            CheckoutDirtyStrategy::FailIfDirty,
+        )
+        .expect("checkout origin/rust-rewrite");
+        assert_eq!(clean.branch, "rust-rewrite");
+        assert!(!clean.stashed);
+        let head = GitCommand::in_repo(&work)
+            .args(["symbolic-ref", "--short", "HEAD"])
+            .run_stdout_string()
+            .expect("head");
+        assert_eq!(head.trim(), "rust-rewrite");
+
+        // Dirty tree blocks `FailIfDirty` without creating the branch, and succeeds with `StashAndSwitch`.
+        std::fs::write(work.join("untracked_wip.txt"), "wip\n").expect("write dirty");
+        assert!(matches!(
+            checkout_remote_branch_with_strategy(
+                &work,
+                "origin/dirty-target",
+                None,
+                CheckoutDirtyStrategy::FailIfDirty,
+            ),
+            Err(CoreError::InvalidInput { .. })
+        ));
+        // Missing remote ref or already-existing local branch fails BEFORE stashing dirty edits.
+        assert!(matches!(
+            checkout_remote_branch_with_strategy(
+                &work,
+                "origin/does-not-exist",
+                None,
+                CheckoutDirtyStrategy::StashAndSwitch,
+            ),
+            Err(CoreError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            checkout_remote_branch_with_strategy(
+                &work,
+                "origin/main",
+                None,
+                CheckoutDirtyStrategy::StashAndSwitch,
+            ),
+            Err(CoreError::InvalidInput { .. })
+        ));
+        assert!(
+            work.join("untracked_wip.txt").exists(),
+            "failed pre-checks must never stash working tree changes"
+        );
+
+        let stashed = checkout_remote_branch_with_strategy(
+            &work,
+            "origin/dirty-target",
+            None,
+            CheckoutDirtyStrategy::StashAndSwitch,
+        )
+        .expect("stash and switch to remote branch");
+        assert_eq!(stashed.branch, "dirty-target");
+        assert!(stashed.stashed);
+        assert!(!work.join("untracked_wip.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

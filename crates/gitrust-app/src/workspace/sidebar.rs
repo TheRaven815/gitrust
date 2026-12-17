@@ -1925,12 +1925,12 @@ impl CockpitWorkspace {
                             None => {
                                 if loc == Locale::Tr {
                                     format!(
-                                        "Uzak dal {} — yerel dal oluşturmak için sağ tıklayın",
+                                        "Uzak dal {} — takip eden yerel dal oluşturup geçmek için tıklayın",
                                         branch.name
                                     )
                                 } else {
                                     format!(
-                                        "Remote {} — right-click to create a local branch",
+                                        "Remote {} — click to checkout as a local tracking branch",
                                         branch.name
                                     )
                                 }

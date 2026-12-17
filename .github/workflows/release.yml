@@ -7,10 +7,11 @@ on:
       - "v[0-9]+.[0-9]+.[0-9]+-*"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
   verify:
@@ -25,40 +26,38 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-ci
+          cache-on-failure: true
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
       - name: Clippy (workspace, all targets, locked)
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --profile ci --workspace --all-targets -- -D warnings
 
-      - name: Headless check & test (--no-default-features, locked)
-        shell: pwsh
-        run: |
-          cargo check --locked -p gitrust-app --no-default-features
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --locked --workspace --no-default-features
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Headless app check & tests (--no-default-features, locked)
+        run: cargo test --locked --profile ci -p gitrust-app --no-default-features
 
       - name: Full workspace test suite (locked)
-        run: cargo test --locked --workspace
+        run: cargo test --locked --profile ci --workspace
 
-      - name: Release performance budget tests (locked)
-        run: cargo test --locked --release -p gitrust-core --test integration perf_budgets
-
-  release-windows:
-    name: Windows x64 Release
-    needs: verify
+  build-windows:
+    name: Windows x64 Build & Package
     if: github.ref_type == 'tag'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+          cache-on-failure: true
+
+      - name: Release performance budget tests (locked)
+        run: cargo test --locked --release -p gitrust-core --test integration perf_budgets
 
       - name: Build & Package Windows artifacts
         shell: pwsh
@@ -95,6 +94,30 @@ jobs:
           Set-Content -Path "SHA256SUMS.txt" -Value $lines -Encoding Ascii
           Write-Host "=== Unified SHA256SUMS.txt ==="
           Get-Content "SHA256SUMS.txt"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist-windows-x64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - verify
+      - build-windows
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist-windows-x64
+          path: dist
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

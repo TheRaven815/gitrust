@@ -149,10 +149,11 @@ pub use registry::{
 pub use remote_sync::{
     BranchRef, CheckoutDirtyStrategy, CheckoutOutcome, FetchSummary, PullOutcome, PullStrategy,
     PushCommitPreview, PushPlan, RefsSnapshot, TagRef, checkout_branch, checkout_remote_branch,
-    configured_remotes, create_branch, create_tag, delete_branch, delete_remote_branch, delete_tag,
-    execute_push, fast_forward_branch_in_place, fetch_remote, list_branches_and_tags,
-    parse_fetch_porcelain, prepare_push_plan, pull_with_strategy, push_branch_in_place, push_tag,
-    rename_branch, set_branch_upstream, split_remote_ref_with_remotes,
+    checkout_remote_branch_with_strategy, configured_remotes, create_branch, create_tag,
+    delete_branch, delete_remote_branch, delete_tag, execute_push, fast_forward_branch_in_place,
+    fetch_remote, list_branches_and_tags, parse_fetch_porcelain, prepare_push_plan,
+    pull_with_strategy, push_branch_in_place, push_tag, rename_branch, set_branch_upstream,
+    split_remote_ref_with_remotes,
 };
 pub use repo_mgmt::{
     LfsStatus, RemoteInfo, SubmoduleInfo, SubmoduleState, add_remote, inspect_lfs_status,
