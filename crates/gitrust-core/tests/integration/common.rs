@@ -107,6 +107,9 @@ pub(crate) fn setup_offline_remote_and_peers(root: &Path) -> (PathBuf, PathBuf, 
     for dst in [&clone_a, &clone_b] {
         GitCommand::new(Some(root))
             .args([
+                // Match configure_deterministic_identity during the initial checkout, too.
+                "-c",
+                "core.autocrlf=false",
                 "clone",
                 bare_dir.to_string_lossy().as_ref(),
                 dst.to_string_lossy().as_ref(),

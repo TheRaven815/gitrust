@@ -166,7 +166,7 @@ pub fn build_app_menus(locale: Locale) -> Vec<gpui::Menu> {
                     t(locale, "Fetch Active Repository", "Aktif Depoyu Fetch Et"),
                     FetchActive,
                 ),
-                MenuItem::action(t(locale, "Pull…", "Pull…"), PullActive),
+                MenuItem::action("Pull", PullActive),
                 MenuItem::action(t(locale, "Push…", "Push…"), OpenPushDialog),
                 MenuItem::separator(),
                 MenuItem::action(

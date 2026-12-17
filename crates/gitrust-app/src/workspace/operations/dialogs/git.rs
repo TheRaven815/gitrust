@@ -683,7 +683,9 @@ impl CockpitWorkspace {
                                                     if ws.active_real_repo_path().as_deref()
                                                         == Some(repo_for_check.as_path())
                                                     {
+                                                        ws.can_publish_to_github = false;
                                                         ws.refresh_active_repo(cx);
+                                                        ws.refresh_github_context(cx);
                                                     }
                                                 }
                                                 Err(err) => ws.report_core_error(&err, cx),

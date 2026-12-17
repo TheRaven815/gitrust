@@ -57,6 +57,7 @@ pub(crate) struct RepoExtraSnapshot {
     pub detailed_stashes: Vec<DetailedStashEntry>,
     pub shelves: Vec<ShelfEntry>,
     pub remotes: Vec<RemoteInfo>,
+    pub can_publish_to_github: bool,
     pub lfs_status: LfsStatus,
     pub submodules: Vec<SubmoduleInfo>,
 }
@@ -101,12 +102,17 @@ impl CockpitWorkspace {
         if cancel.is_cancelled() {
             return RepoExtraSnapshot::default();
         }
+        let remotes = list_remotes(repo_path);
+        let can_publish_to_github = remotes.as_ref().is_ok_and(|remotes| {
+            gitrust_core::github_api::check_github_publish_remotes(remotes).is_ok()
+        });
         RepoExtraSnapshot {
             in_progress_op: detect_in_progress_op(repo_path).ok().flatten(),
             detailed_worktrees,
             detailed_stashes: list_stashes_detailed(repo_path).unwrap_or_default(),
             shelves: list_shelves(repo_path).unwrap_or_default(),
-            remotes: list_remotes(repo_path).unwrap_or_default(),
+            remotes: remotes.unwrap_or_default(),
+            can_publish_to_github,
             lfs_status: inspect_lfs_status(repo_path),
             submodules: list_submodules(repo_path).unwrap_or_default(),
         }
@@ -119,6 +125,15 @@ impl CockpitWorkspace {
         self.detailed_stashes = snap.detailed_stashes;
         self.shelves = snap.shelves;
         self.remotes = snap.remotes;
+        self.can_publish_to_github = snap.can_publish_to_github;
+        if !self.can_publish_to_github
+            && matches!(
+                self.overlay,
+                Some(ActiveOverlay::PublishGitHubDialog { busy: false, .. })
+            )
+        {
+            self.clear_overlay();
+        }
         self.lfs_status = snap.lfs_status;
         self.submodules = snap.submodules;
 

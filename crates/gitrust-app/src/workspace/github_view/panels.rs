@@ -242,10 +242,11 @@ impl CockpitWorkspace {
                     .bg(palette.card.gpui())
                     .text_xs()
                     .text_color(palette.subtle.gpui())
-                    .child(if locale == Locale::Tr {
-                        "Bu depoda GitHub remote algılanmadı. 'GitHub'a Yayınla' veya GitHub hesabı ekleyebilirsiniz."
-                    } else {
-                        "No GitHub remote detected for this repo. Use 'Publish to GitHub' or sign in."
+                    .child(match (self.is_github_loading(), locale) {
+                        (true, Locale::Tr) => "GitHub bağlantısı kontrol ediliyor…",
+                        (true, _) => "Checking GitHub connection…",
+                        (false, Locale::Tr) => "Bu depoya bağlı bir GitHub deposu bulunamadı.",
+                        (false, _) => "No GitHub remote detected for this repository.",
                     }),
             );
             return root;
@@ -487,16 +488,18 @@ impl CockpitWorkspace {
                         CommandId::OpenCloneFromGitHubDialog,
                         cx,
                     ))
-                    .child(Self::gh_action_chip(
-                        "gh-btn-publish",
-                        if locale == Locale::Tr {
-                            "GitHub'a Yayınla"
-                        } else {
-                            "Publish to GitHub"
-                        },
-                        CommandId::OpenPublishGitHubDialog,
-                        cx,
-                    ))
+                    .when(self.can_publish_to_github(), |el| {
+                        el.child(Self::gh_action_chip(
+                            "gh-btn-publish",
+                            if locale == Locale::Tr {
+                                "GitHub'a Yayınla"
+                            } else {
+                                "Publish to GitHub"
+                            },
+                            CommandId::OpenPublishGitHubDialog,
+                            cx,
+                        ))
+                    })
                     .child(Self::gh_action_chip(
                         "gh-btn-create-pr",
                         if locale == Locale::Tr {
@@ -1179,17 +1182,19 @@ impl CockpitWorkspace {
                                     CommandId::OpenCloneFromGitHubDialog,
                                     cx,
                                 ))
-                                .child(empty_secondary_btn(
-                                    "gh-empty-publish",
-                                    UiIcon::ArrowUp,
-                                    if locale == Locale::Tr {
-                                        "GitHub'a Yayınla"
-                                    } else {
-                                        "Publish to GitHub"
-                                    },
-                                    CommandId::OpenPublishGitHubDialog,
-                                    cx,
-                                ))
+                                .when(self.can_publish_to_github(), |el| {
+                                    el.child(empty_secondary_btn(
+                                        "gh-empty-publish",
+                                        UiIcon::ArrowUp,
+                                        if locale == Locale::Tr {
+                                            "GitHub'a Yayınla"
+                                        } else {
+                                            "Publish to GitHub"
+                                        },
+                                        CommandId::OpenPublishGitHubDialog,
+                                        cx,
+                                    ))
+                                })
                                 .child(empty_secondary_btn(
                                     "gh-empty-refresh",
                                     UiIcon::Refresh,

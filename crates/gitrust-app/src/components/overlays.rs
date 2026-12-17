@@ -147,7 +147,6 @@ pub enum CommandId {
         remote: String,
     },
     SetHistoryScope(HistoryScope),
-    OpenPullStrategyDialog,
     ExecutePull(PullStrategy),
     OpenSmartPushDialog(Option<String>),
     ExecuteSmartPush {

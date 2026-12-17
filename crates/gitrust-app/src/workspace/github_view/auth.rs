@@ -651,6 +651,11 @@ impl CockpitWorkspace {
         use_ssh: bool,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_publish_to_github() {
+            self.clear_overlay();
+            cx.notify();
+            return;
+        }
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
@@ -668,19 +673,12 @@ impl CockpitWorkspace {
             _ => return,
         };
         let prefs = self.prefs_store.snapshot();
-        let host = self
-            .active_github_remote
-            .as_ref()
-            .map(|r| r.host.clone())
-            .or_else(|| {
-                prefs
-                    .github_accounts
-                    .iter()
-                    .find(|a| a.is_default)
-                    .or_else(|| prefs.github_accounts.first())
-                    .map(|a| a.host.clone())
-            })
-            .unwrap_or_else(|| DEFAULT_GITHUB_HOST.to_string());
+        let host = prefs
+            .github_accounts
+            .iter()
+            .find(|a| a.is_default)
+            .or_else(|| prefs.github_accounts.first())
+            .map_or_else(|| DEFAULT_GITHUB_HOST.to_string(), |a| a.host.clone());
         if self.is_repo_write_busy() {
             self.warn_repo_write_busy(cx);
             return;
@@ -750,6 +748,7 @@ impl CockpitWorkspace {
                         );
                     });
                     if ws.active_real_repo_path().as_deref() == Some(repo_for_check.as_path()) {
+                        ws.can_publish_to_github = false;
                         ws.refresh_active_repo(cx);
                         ws.refresh_github_context(cx);
                     }
@@ -759,6 +758,11 @@ impl CockpitWorkspace {
                         ws.overlay.as_mut()
                     {
                         *busy = false;
+                    }
+                    // Creating origin may have succeeded even if the initial push failed.
+                    if ws.active_real_repo_path().as_deref() == Some(repo_for_check.as_path()) {
+                        ws.refresh_active_repo(cx);
+                        ws.refresh_github_context(cx);
                     }
                     ws.report_core_error(&e, cx);
                 }

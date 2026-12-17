@@ -180,6 +180,7 @@ impl CockpitWorkspace {
         self.branches.clear();
         self.sidebar.bump_branches_rev();
         self.remotes.clear();
+        self.can_publish_to_github = false;
         self.commit_composer.update(
             cx,
             crate::components::commit_composer::CommitComposerView::clear_repo_context,
@@ -261,11 +262,15 @@ impl CockpitWorkspace {
     #[allow(clippy::too_many_lines)]
     pub(crate) fn refresh_active_repo(&mut self, cx: &mut Context<Self>) {
         let Some(repo_path) = self.active_real_repo_path() else {
+            self.can_publish_to_github = false;
             self.refresh_in_flight = false;
             self.refresh_pending = false;
             return;
         };
 
+        if self.watched_repo_path.as_deref() != Some(repo_path.as_path()) {
+            self.can_publish_to_github = false;
+        }
         self.ensure_file_watcher(&repo_path);
         self.refresh_generation = self.refresh_generation.wrapping_add(1);
         self.worktrees.metrics_cancel.cancel();
@@ -2190,6 +2195,17 @@ impl CockpitWorkspace {
             },
             |percent, detail| SyncActivity::Pulling { percent, detail },
             move |ws, result, cx| match result {
+                Ok(PullOutcome::NeedsStrategy { branch, behind }) => {
+                    if ws.active_real_repo_path().as_deref() == Some(repo_for_check.as_path())
+                        && ws.overlay.is_none()
+                    {
+                        ws.overlay = Some(ActiveOverlay::PullStrategyDialog {
+                            selected: PullStrategy::FastForwardOnly,
+                            behind,
+                            branch,
+                        });
+                    }
+                }
                 Ok(PullOutcome::UpToDate) => {
                     let msg = if active_locale() == Locale::Tr {
                         "Zaten güncel"
@@ -3098,6 +3114,7 @@ impl CockpitWorkspace {
                         if removed_active {
                             self.reload_project_files(cx);
                             self.refresh_active_repo(cx);
+                            self.refresh_github_context(cx);
                         }
                         cx.notify();
                     }
@@ -3740,17 +3757,7 @@ impl CockpitWorkspace {
                 self.history.scope = scope;
                 self.reload_commit_history(false, cx);
             }
-            CommandId::OpenPullStrategyDialog => {
-                let behind = self.active_repo().map_or(0, |r| r.behind);
-                let branch = self
-                    .active_repo()
-                    .map_or_else(|| "main".to_string(), |r| r.active_branch.clone());
-                self.overlay = Some(ActiveOverlay::PullStrategyDialog {
-                    selected: PullStrategy::FastForwardOnly,
-                    behind,
-                    branch,
-                });
-            }
+            CommandId::PullActive => self.start_async_pull(PullStrategy::Automatic, cx),
             CommandId::ExecutePull(strategy) => {
                 self.start_async_pull(strategy, cx);
             }

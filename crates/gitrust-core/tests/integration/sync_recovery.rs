@@ -78,6 +78,53 @@ fn push_up_to_specific_ancestor_commit_leaves_newer_commits_local() {
 }
 
 #[test]
+fn automatic_pull_fast_forwards_clean_checkout_and_detects_new_divergence() {
+    let tmp = TempTestDir::new("sync_auto_clean");
+    let (_, a, b) = setup_offline_remote_and_peers(tmp.path());
+    let pull = || pull_with_strategy(&b, PullStrategy::Automatic, None, |_| {}).expect("pull");
+    assert_eq!(pull(), PullOutcome::UpToDate);
+
+    let tip = commit_file(&a, "incoming.txt", "first\n", "incoming");
+    git_ok(&a, &["push", "origin", "main"]);
+    assert!(matches!(pull(), PullOutcome::Updated { .. }));
+    assert_eq!(git_ok(&b, &["rev-parse", "HEAD"]).trim(), tip);
+
+    let local = commit_file(&b, "local.txt", "mine\n", "local");
+    commit_file(&a, "incoming.txt", "second\n", "diverged");
+    git_ok(&a, &["push", "origin", "main"]);
+    assert_eq!(
+        pull(),
+        PullOutcome::NeedsStrategy {
+            branch: "main".into(),
+            behind: 1
+        }
+    );
+    assert_eq!(git_ok(&b, &["rev-parse", "HEAD"]).trim(), local);
+}
+
+#[test]
+fn automatic_pull_asks_before_touching_untracked_staged_or_unstaged_edits() {
+    let tmp = TempTestDir::new("sync_auto_dirty");
+    let (_, a, b) = setup_offline_remote_and_peers(tmp.path());
+    commit_file(&a, "incoming.txt", "new\n", "incoming");
+    git_ok(&a, &["push", "origin", "main"]);
+    let check = || {
+        let before = git_ok(&b, &["status", "--porcelain"]);
+        let result = pull_with_strategy(&b, PullStrategy::Automatic, None, |_| {}).expect("pull");
+        assert!(matches!(result, PullOutcome::NeedsStrategy { .. }));
+        assert!(!b.join("incoming.txt").exists());
+        assert_eq!(git_ok(&b, &["status", "--porcelain"]), before);
+    };
+    std::fs::write(b.join("draft.txt"), "draft").expect("write");
+    check();
+    git_ok(&b, &["add", "draft.txt"]);
+    check();
+    git_ok(&b, &["rm", "-f", "draft.txt"]);
+    std::fs::write(b.join("README.md"), "edited").expect("edit");
+    check();
+}
+
+#[test]
 fn pull_ff_only_fails_cleanly_on_diverged_history_without_corrupting_worktree() {
     let tmp = TempTestDir::new("sync_ff_only_diverged");
     let (_bare, peer_a, peer_b) = setup_offline_remote_and_peers(tmp.path());

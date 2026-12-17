@@ -13,9 +13,10 @@ use gitrust_core::{Locale, active_locale};
 
 #[cfg(feature = "gui")]
 use crate::components::overlays::{
-    ActiveOverlay, BranchDialogMode, ConfirmSeverity, ContextMenuBounds, ContextMenuItem,
-    PickerRow, QuickPickerKind, build_branch_picker_rows_with_remotes, build_command_palette_items,
-    build_repo_picker_rows, compute_context_menu_bounds, estimate_context_menu_item_offset_y,
+    ActiveOverlay, BranchDialogMode, CommandId, ConfirmSeverity, ContextMenuBounds,
+    ContextMenuItem, PickerRow, QuickPickerKind, build_branch_picker_rows_with_remotes,
+    build_command_palette_items, build_repo_picker_rows, compute_context_menu_bounds,
+    estimate_context_menu_item_offset_y,
 };
 #[cfg(feature = "gui")]
 use crate::components::virtual_list::{
@@ -38,7 +39,13 @@ impl CockpitWorkspace {
     pub(super) fn picker_rows_for(&self, kind: QuickPickerKind) -> Vec<PickerRow> {
         let locale = active_locale();
         match kind {
-            QuickPickerKind::CommandPalette => build_command_palette_items(locale),
+            QuickPickerKind::CommandPalette => {
+                let mut items = build_command_palette_items(locale);
+                if !self.can_publish_to_github() {
+                    items.retain(|row| !matches!(row.id, CommandId::OpenPublishGitHubDialog));
+                }
+                items
+            }
             QuickPickerKind::RepoPicker => {
                 let recent = self.prefs_store.snapshot().recent_repos;
                 build_repo_picker_rows(&self.repos, &recent, self.active_repo_idx)

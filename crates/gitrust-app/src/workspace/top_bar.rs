@@ -348,11 +348,7 @@ impl CockpitWorkspace {
                                     .border_color(palette.border_strong.gpui())
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
-                                    this.execute_command(
-                                        CommandId::OpenPullStrategyDialog,
-                                        window,
-                                        cx,
-                                    );
+                                    this.execute_command(CommandId::PullActive, window, cx);
                                 }),
                             )
                     })
@@ -738,6 +734,9 @@ impl CockpitWorkspace {
                                         None,
                                         false,
                                     ),
+                                ]
+                                .into_iter()
+                                .chain(this.can_publish_to_github().then(|| {
                                     ContextMenuItem::action(
                                         CommandId::OpenPublishGitHubDialog,
                                         if is_tr {
@@ -747,7 +746,9 @@ impl CockpitWorkspace {
                                         },
                                         None,
                                         false,
-                                    ),
+                                    )
+                                }))
+                                .chain([
                                     ContextMenuItem::action(
                                         CommandId::OpenCreatePrDialog,
                                         if is_tr {
@@ -789,7 +790,8 @@ impl CockpitWorkspace {
                                         None,
                                         true,
                                     ),
-                                ],
+                                ])
+                                .collect(),
                                 cx,
                             );
                         }),

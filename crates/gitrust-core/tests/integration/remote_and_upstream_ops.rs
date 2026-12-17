@@ -18,6 +18,52 @@ use crate::common::{
 };
 
 #[test]
+fn github_publish_requires_free_origin_and_no_github_fetch_or_push_remote() {
+    let tmp = TempTestDir::new("github_publish_remotes");
+    let repo = tmp.path();
+    crate::common::init_fresh_repo(repo);
+    let can_publish = || {
+        let remotes = gitrust_core::list_remotes(repo).expect("remotes");
+        gitrust_core::github_api::check_github_publish_remotes(&remotes).is_ok()
+    };
+    assert!(can_publish());
+    git_ok(
+        repo,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://gitlab.com/org/project.git",
+        ],
+    );
+    assert!(!can_publish());
+    git_ok(repo, &["remote", "rename", "origin", "mirror"]);
+    assert!(can_publish());
+    git_ok(
+        repo,
+        &[
+            "remote",
+            "set-url",
+            "--push",
+            "mirror",
+            "git@github.com:org/project.git",
+        ],
+    );
+    assert!(!can_publish());
+    git_ok(repo, &["remote", "remove", "mirror"]);
+    git_ok(
+        repo,
+        &[
+            "remote",
+            "add",
+            "upstream",
+            "https://github.com/org/project.git",
+        ],
+    );
+    assert!(!can_publish());
+}
+
+#[test]
 fn set_and_unset_branch_upstream_updates_tracking_metadata() {
     let tmp = TempTestDir::new("remote_upstream_set");
     let (_bare, peer_a, _peer_b) = setup_offline_remote_and_peers(tmp.path());

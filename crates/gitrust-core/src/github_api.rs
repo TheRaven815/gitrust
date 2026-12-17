@@ -16,10 +16,11 @@ use serde_json::json;
 use crate::error::{CoreError, CoreResult};
 use crate::git_cli::GitCommand;
 use crate::github_auth::{
-    build_http_agent_for_url, encode_query_component as encode_url_segment, github_api_base,
-    github_web_base, normalize_github_host,
+    SshHostAliasMap, build_http_agent_for_url, encode_query_component as encode_url_segment,
+    github_api_base, github_web_base, normalize_github_host, parse_github_remote_url,
 };
 use crate::proxy::map_ureq_error;
+use crate::repo_mgmt::{RemoteInfo, list_remotes};
 
 /// Category bucket for repositories shown in the "Clone from GitHub" picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -862,8 +863,30 @@ pub fn load_pull_request_template(repo_path: &Path) -> Option<String> {
     None
 }
 
+/// Publishing needs a free `origin` and no existing GitHub remote, regardless of its name.
+/// Resolves SSH aliases locally, without contacting GitHub or requiring an account.
+pub fn check_github_publish_remotes(remotes: &[RemoteInfo]) -> CoreResult<()> {
+    if remotes.iter().any(|remote| remote.name == "origin") {
+        return Err(CoreError::invalid_input("remote `origin` already exists"));
+    }
+    if !remotes.is_empty() {
+        let aliases = SshHostAliasMap::load_default();
+        for remote in remotes {
+            for url in [&remote.fetch_url, &remote.push_url] {
+                if parse_github_remote_url(url, &remote.name, &aliases).is_some() {
+                    return Err(CoreError::invalid_input(format!(
+                        "GitHub remote `{}` already exists",
+                        remote.name
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Publishes a local Git repository to GitHub in 1 click:
-/// 1. Refuses to overwrite an already configured `origin` remote (before creating any remote repo).
+/// 1. Checks for an existing `origin` or GitHub remote before creating any remote repo.
 /// 2. Creates the remote GitHub repository (Public or Private).
 /// 3. Adds the `origin` remote.
 /// 4. Pushes the active branch with `-u origin <branch>`.
@@ -873,16 +896,7 @@ pub fn publish_local_repo_to_github(
     req: &CreateGitHubRepoRequest,
     use_ssh: bool,
 ) -> CoreResult<PublishedRepoOutcome> {
-    // Guard against silently clobbering an existing `origin` remote before creating anything on GitHub.
-    let existing_origin = GitCommand::new(Some(repo_path))
-        .args(["remote", "get-url", "origin"])
-        .output()?;
-    if existing_origin.success() {
-        let existing_url = existing_origin.stdout_lossy().trim().to_string();
-        return Err(CoreError::invalid_input(format!(
-            "remote `origin` already exists ({existing_url}); remove or rename `origin` before publishing to GitHub"
-        )));
-    }
+    check_github_publish_remotes(&list_remotes(repo_path)?)?;
 
     let created = client.create_repository(req)?;
     let remote_url = if use_ssh && !created.ssh_url.is_empty() {

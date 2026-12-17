@@ -113,9 +113,11 @@ pub struct FetchSummary {
     pub remotes_attempted: usize,
 }
 
-/// Pull reconciliation strategy offered in the Pull Strategy Dialog.
+/// Pull policy for one-click updates and explicit strategy choices.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum PullStrategy {
+    /// Fast-forward a clean checkout, asking for a strategy on local edits or divergence.
+    Automatic,
     /// Safe default: fail rather than create an unintended merge commit.
     #[default]
     FastForwardOnly,
@@ -128,6 +130,7 @@ pub enum PullStrategy {
 /// Outcome of executing a pull.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PullOutcome {
+    NeedsStrategy { branch: String, behind: u32 },
     UpToDate,
     Updated { summary: String },
     Conflicts { conflicted_files: Vec<String> },
@@ -1103,15 +1106,26 @@ where
             .arg("-c")
             .arg(format!("branch.{}.mergeoptions=", branch.trim()));
     }
-    if strategy == PullStrategy::FastForwardOnly {
-        return pull_fast_forward(&cmd, cancel, on_progress);
-    }
-    cmd = cmd.args(["pull", "--progress", "--no-recurse-submodules"]);
-    cmd = match strategy {
-        PullStrategy::FastForwardOnly => cmd.arg("--ff-only"),
-        PullStrategy::Merge => cmd.arg("--no-rebase"),
-        PullStrategy::RebaseAutostash => cmd.args(["--rebase", "--autostash"]),
+    let flags: &[&str] = match strategy {
+        PullStrategy::Automatic | PullStrategy::FastForwardOnly => {
+            let automatic = strategy == PullStrategy::Automatic;
+            if automatic {
+                let status = read_working_tree_status(&dirs.worktree_root)?;
+                if !status.entries.is_empty() {
+                    return Ok(PullOutcome::NeedsStrategy {
+                        branch: status.branch.unwrap_or_else(|| "HEAD".into()),
+                        behind: status.counts.behind,
+                    });
+                }
+            }
+            return pull_fast_forward(&cmd, automatic, cancel, on_progress);
+        }
+        PullStrategy::Merge => &["--no-rebase"],
+        PullStrategy::RebaseAutostash => &["--rebase", "--autostash"],
     };
+    cmd = cmd
+        .args(["pull", "--progress", "--no-recurse-submodules"])
+        .args(flags);
 
     match cmd.run_with_progress(cancel, on_progress) {
         Ok(out) => {
@@ -1145,6 +1159,7 @@ where
 
 fn pull_fast_forward<F>(
     git: &GitCommand,
+    automatic: bool,
     cancel: Option<&CancellationToken>,
     on_progress: F,
 ) -> CoreResult<PullOutcome>
@@ -1168,9 +1183,28 @@ where
     {
         return Ok(PullOutcome::UpToDate);
     }
-    git.clone()
+    // Only a negative ancestry check signals divergence. Propagate actual Git failures.
+    match git
+        .clone()
         .args(["merge-base", "--is-ancestor", &old, &incoming])
-        .run_checked()?;
+        .run_checked()
+    {
+        Err(CoreError::GitCommandFailed {
+            exit_code: Some(1), ..
+        }) if automatic => {
+            let behind = git
+                .clone()
+                .args(["rev-list", "--count", &format!("{old}..{incoming}")])
+                .run_stdout_string()?;
+            return Ok(PullOutcome::NeedsStrategy {
+                branch: branch.trim().trim_start_matches("refs/heads/").to_owned(),
+                behind: behind.trim().parse().unwrap_or_default(),
+            });
+        }
+        result => {
+            result?;
+        }
+    }
     let before = local_change_fingerprints(git, &old)?;
     let still_on_original_head = || -> CoreResult<bool> {
         Ok(rev_parse_commit(git, "HEAD")? == old

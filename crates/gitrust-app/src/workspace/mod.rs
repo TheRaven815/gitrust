@@ -270,6 +270,7 @@ pub struct CockpitWorkspace {
     pub(crate) project_tree_generation: u64,
     pub(crate) project_root_failed: Option<String>,
     pub(crate) remotes: Vec<RemoteInfo>,
+    pub(crate) can_publish_to_github: bool,
     pub(crate) lfs_status: LfsStatus,
     pub(crate) submodules: Vec<SubmoduleInfo>,
 
@@ -975,6 +976,7 @@ impl CockpitWorkspace {
             project_tree_generation: 0,
             project_root_failed: None,
             remotes: Vec::new(),
+            can_publish_to_github: false,
             lfs_status: LfsStatus::default(),
             submodules: Vec::new(),
             focus_order: FocusOrderState::default(),
@@ -1146,6 +1148,7 @@ impl CockpitWorkspace {
                 self.overlay,
                 Some(
                     ActiveOverlay::SmartPushDialog { .. }
+                        | ActiveOverlay::PullStrategyDialog { .. }
                         | ActiveOverlay::CommitReviewDialog { .. }
                         | ActiveOverlay::MergeDialog { .. }
                         | ActiveOverlay::RebaseDialog { .. }
@@ -1980,10 +1983,6 @@ impl CockpitWorkspace {
             }
             CommandId::FetchActive => {
                 self.start_async_fetch(cx);
-                return;
-            }
-            CommandId::PullActive => {
-                self.execute_command(CommandId::OpenPullStrategyDialog, window, cx);
                 return;
             }
             CommandId::PushActive | CommandId::ForcePushLeaseConfirm => {

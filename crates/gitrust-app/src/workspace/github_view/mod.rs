@@ -240,6 +240,10 @@ pub(crate) fn plan_ci_refs_to_fetch(
 
 #[cfg(feature = "gui")]
 impl CockpitWorkspace {
+    pub(crate) fn can_publish_to_github(&self) -> bool {
+        self.can_publish_to_github && self.active_github_remote.is_none()
+    }
+
     /// Selects the configured [`GitHubAccount`] metadata for `host` purely from in-memory
     /// preferences (zero OS Keyring I/O on the UI thread).
     pub(crate) fn select_github_account_for_host(&self, host: &str) -> Option<GitHubAccount> {
@@ -628,6 +632,9 @@ impl CockpitWorkspace {
                 self.load_cloneable_github_repos(cx);
             }
             CommandId::OpenPublishGitHubDialog => {
+                if !self.can_publish_to_github() {
+                    return true;
+                }
                 let default_name = self
                     .active_repo()
                     .map_or_else(|| "my-repo".to_string(), |r| r.name.clone());
