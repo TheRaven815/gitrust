@@ -125,6 +125,9 @@ pub struct AppPreferences {
     pub editor_inline_blame: bool,
     /// Automatic background `git fetch` schedule.
     pub auto_fetch: AutoFetchInterval,
+    /// Fetch every registered repository once when the app starts so the repository list shows
+    /// fresh incoming / outgoing counts.
+    pub fetch_all_on_startup: bool,
     /// Scope of automatic background `git fetch` (active repo only vs whole group).
     pub auto_fetch_scope: AutoFetchScope,
     /// Preferred external code editor command/path (e.g., `"code"`, `"zed"`, `"cursor"`).
@@ -186,6 +189,7 @@ impl Default for AppPreferences {
             editor_inline_blame: false,
             auto_fetch: AutoFetchInterval::Off,
             auto_fetch_scope: AutoFetchScope::ActiveRepoOnly,
+            fetch_all_on_startup: true,
             external_editor: None,
             external_terminal: TerminalKind::Auto,
             custom_git_path: None,

@@ -78,7 +78,7 @@ fn push_up_to_specific_ancestor_commit_leaves_newer_commits_local() {
 }
 
 #[test]
-fn automatic_pull_fast_forwards_clean_checkout_and_detects_new_divergence() {
+fn automatic_pull_fast_forwards_then_merges_divergence_without_asking() {
     let tmp = TempTestDir::new("sync_auto_clean");
     let (_, a, b) = setup_offline_remote_and_peers(tmp.path());
     let pull = || pull_with_strategy(&b, PullStrategy::Automatic, None, |_| {}).expect("pull");
@@ -90,10 +90,25 @@ fn automatic_pull_fast_forwards_clean_checkout_and_detects_new_divergence() {
     assert_eq!(git_ok(&b, &["rev-parse", "HEAD"]).trim(), tip);
 
     let local = commit_file(&b, "local.txt", "mine\n", "local");
+    let remote = commit_file(&a, "incoming.txt", "second\n", "diverged");
+    git_ok(&a, &["push", "origin", "main"]);
+    assert!(matches!(pull(), PullOutcome::Updated { .. }));
+    let parents = git_ok(&b, &["rev-list", "--parents", "-n", "1", "HEAD"]);
+    assert!(parents.contains(&local) && parents.contains(&remote));
+    assert!(b.join("local.txt").is_file());
+}
+
+#[test]
+fn bulk_pull_skips_diverged_branches_without_touching_them() {
+    let tmp = TempTestDir::new("sync_bulk_diverged");
+    let (_, a, b) = setup_offline_remote_and_peers(tmp.path());
+    let local = commit_file(&b, "local.txt", "mine\n", "local");
     commit_file(&a, "incoming.txt", "second\n", "diverged");
     git_ok(&a, &["push", "origin", "main"]);
+    let result =
+        pull_with_strategy(&b, PullStrategy::FastForwardOrSkip, None, |_| {}).expect("pull");
     assert_eq!(
-        pull(),
+        result,
         PullOutcome::NeedsStrategy {
             branch: "main".into(),
             behind: 1
@@ -103,25 +118,52 @@ fn automatic_pull_fast_forwards_clean_checkout_and_detects_new_divergence() {
 }
 
 #[test]
-fn automatic_pull_asks_before_touching_untracked_staged_or_unstaged_edits() {
+fn automatic_pull_keeps_untracked_staged_and_unstaged_edits() {
     let tmp = TempTestDir::new("sync_auto_dirty");
     let (_, a, b) = setup_offline_remote_and_peers(tmp.path());
-    commit_file(&a, "incoming.txt", "new\n", "incoming");
-    git_ok(&a, &["push", "origin", "main"]);
-    let check = || {
-        let before = git_ok(&b, &["status", "--porcelain"]);
+    let pull_and_keep = |expected_status: &str| {
         let result = pull_with_strategy(&b, PullStrategy::Automatic, None, |_| {}).expect("pull");
-        assert!(matches!(result, PullOutcome::NeedsStrategy { .. }));
-        assert!(!b.join("incoming.txt").exists());
-        assert_eq!(git_ok(&b, &["status", "--porcelain"]), before);
+        assert!(matches!(result, PullOutcome::Updated { .. }), "{result:?}");
+        assert_eq!(git_ok(&b, &["status", "--porcelain"]), expected_status);
     };
+
+    commit_file(&a, "incoming1.txt", "new\n", "incoming 1");
+    git_ok(&a, &["push", "origin", "main"]);
     std::fs::write(b.join("draft.txt"), "draft").expect("write");
-    check();
+    pull_and_keep("?? draft.txt\n");
+    assert!(b.join("incoming1.txt").is_file());
+
+    commit_file(&a, "incoming2.txt", "new\n", "incoming 2");
+    git_ok(&a, &["push", "origin", "main"]);
     git_ok(&b, &["add", "draft.txt"]);
-    check();
-    git_ok(&b, &["rm", "-f", "draft.txt"]);
-    std::fs::write(b.join("README.md"), "edited").expect("edit");
-    check();
+    pull_and_keep("A  draft.txt\n");
+    assert!(b.join("incoming2.txt").is_file());
+}
+
+#[test]
+fn automatic_pull_autostashes_edits_overlapping_incoming_changes() {
+    let tmp = TempTestDir::new("sync_auto_overlap");
+    let (_, a, b) = setup_offline_remote_and_peers(tmp.path());
+    commit_file(&a, "shared.txt", "line1\nline2\nline3\n", "base");
+    git_ok(&a, &["push", "origin", "main"]);
+    pull_with_strategy(&b, PullStrategy::Automatic, None, |_| {}).expect("sync base");
+
+    commit_file(
+        &a,
+        "shared.txt",
+        "line1 remote\nline2\nline3\n",
+        "remote edit",
+    );
+    git_ok(&a, &["push", "origin", "main"]);
+    std::fs::write(b.join("shared.txt"), "line1\nline2\nline3 local\n").expect("edit");
+
+    let result = pull_with_strategy(&b, PullStrategy::Automatic, None, |_| {}).expect("pull");
+    assert!(matches!(result, PullOutcome::Updated { .. }), "{result:?}");
+    assert_eq!(
+        std::fs::read_to_string(b.join("shared.txt")).expect("read"),
+        "line1 remote\nline2\nline3 local\n"
+    );
+    assert_eq!(git_ok(&b, &["stash", "list"]).trim(), "");
 }
 
 #[test]

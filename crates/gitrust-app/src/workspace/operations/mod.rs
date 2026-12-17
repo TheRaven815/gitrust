@@ -18,14 +18,13 @@ use gpui::{
 
 #[cfg(feature = "gui")]
 use gitrust_core::{
-    BatchFetchTarget, CompareTarget, DetailedStashEntry, DetailedWorktreeInfo, InProgressOpState,
-    LfsStatus, NestedScanLimits, RemoteInfo, ShelfEntry, StashLayerKind, SubmoduleInfo,
-    active_locale, batch_fetch_repos, compare_revisions, detect_in_progress_op,
-    discover_nested_repos_pruned, inspect_lfs_status, inspect_stash_layers, list_remotes,
-    list_shelves, list_stashes_detailed, list_submodules, load_compare_file_diff, load_file_blame,
-    load_file_gutter_diff, load_file_history, load_multi_commit_file_diff,
-    load_multi_commit_summary, load_shelf_file_diff, load_stash_layer_file_diff,
-    load_three_way_conflict, read_project_file, write_project_file,
+    CompareTarget, DetailedStashEntry, DetailedWorktreeInfo, InProgressOpState, LfsStatus,
+    NestedScanLimits, RemoteInfo, ShelfEntry, StashLayerKind, SubmoduleInfo, active_locale,
+    compare_revisions, detect_in_progress_op, discover_nested_repos_pruned, inspect_lfs_status,
+    inspect_stash_layers, list_remotes, list_shelves, list_stashes_detailed, list_submodules,
+    load_compare_file_diff, load_file_blame, load_file_gutter_diff, load_file_history,
+    load_multi_commit_file_diff, load_multi_commit_summary, load_shelf_file_diff,
+    load_stash_layer_file_diff, load_three_way_conflict, read_project_file, write_project_file,
 };
 
 #[cfg(feature = "gui")]
@@ -325,146 +324,6 @@ impl CockpitWorkspace {
                     Err(err) => ws.report_core_error(&err, cx),
                 }
             });
-        })
-        .detach();
-    }
-
-    pub(super) fn start_batch_fetch(
-        &mut self,
-        title: String,
-        targets: Vec<BatchFetchTarget>,
-        cx: &mut Context<Self>,
-    ) {
-        if targets.is_empty() {
-            self.push_warn_notice("No repositories in target set", cx);
-            return;
-        }
-        let seq = AsyncRequestSeqs::bump(&mut self.async_seqs.batch_fetch);
-        self.overlay = Some(ActiveOverlay::BatchFetchDialog {
-            title: title.clone(),
-            running: true,
-            results: Vec::new(),
-        });
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let (sender, receiver) = std::sync::mpsc::channel();
-            let task = cx.background_executor().spawn(async move {
-                gitrust_core::repo_ops::batch_fetch_repos_with_progress(
-                    &targets,
-                    4,
-                    None,
-                    |_, item| {
-                        let _ = sender.send(item.clone());
-                    },
-                )
-            });
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(75))
-                    .await;
-                let mut additions = Vec::new();
-                let done = loop {
-                    match receiver.try_recv() {
-                        Ok(item) => additions.push(item),
-                        Err(std::sync::mpsc::TryRecvError::Empty) => break false,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => break true,
-                    }
-                };
-                if !additions.is_empty() {
-                    let _ = this.update(cx, |ws, cx| {
-                        if ws.async_seqs.batch_fetch != seq {
-                            return;
-                        }
-                        if let Some(ActiveOverlay::BatchFetchDialog {
-                            running: true,
-                            results,
-                            ..
-                        }) = &mut ws.overlay
-                        {
-                            results.extend(additions);
-                            cx.notify();
-                        }
-                    });
-                }
-                if done {
-                    break;
-                }
-            }
-            let results = task.await;
-            let _ = this.update(cx, |ws, cx| {
-                if ws.async_seqs.batch_fetch != seq {
-                    return;
-                }
-                let ok_cnt = results
-                    .iter()
-                    .filter(|r| {
-                        r.outcome
-                            .as_ref()
-                            .is_ok_and(|summary| summary.warnings.is_empty())
-                    })
-                    .count();
-                let err_cnt = results.len().saturating_sub(ok_cnt);
-                if matches!(
-                    ws.overlay,
-                    Some(ActiveOverlay::BatchFetchDialog { running: true, .. })
-                ) {
-                    ws.overlay = Some(ActiveOverlay::BatchFetchDialog {
-                        title,
-                        running: false,
-                        results,
-                    });
-                }
-                ws.status_bar.update(cx, |bar, cx| {
-                    bar.push_notice(
-                        if err_cnt == 0 {
-                            NoticeLevel::Success
-                        } else {
-                            NoticeLevel::Warning
-                        },
-                        format!("Batch Fetch: {ok_cnt} ok, {err_cnt} failed"),
-                        cx,
-                    );
-                });
-                ws.refresh_active_repo(cx);
-            });
-        })
-        .detach();
-    }
-
-    pub(crate) fn retry_single_batch_fetch(&mut self, idx: usize, cx: &mut Context<Self>) {
-        let Some(ActiveOverlay::BatchFetchDialog { results, .. }) = self.overlay.clone() else {
-            return;
-        };
-        let Some(item) = results.get(idx).cloned() else {
-            return;
-        };
-        let seq = self.async_seqs.batch_fetch;
-        let expected_path = item.path.clone();
-        let target = BatchFetchTarget {
-            worktree_id: item.worktree_id,
-            display_name: item.display_name,
-            path: item.path,
-        };
-        cx.spawn(async move |this, cx| {
-            let mut single = cx
-                .background_executor()
-                .spawn(async move { batch_fetch_repos(&[target], 1, None) })
-                .await;
-            if let Some(updated) = single.pop() {
-                let _ = this.update(cx, |ws, cx| {
-                    if ws.async_seqs.batch_fetch != seq {
-                        return;
-                    }
-                    if let Some(ActiveOverlay::BatchFetchDialog { results, .. }) = &mut ws.overlay
-                        && let Some(slot) = results.get_mut(idx)
-                        && slot.path == expected_path
-                    {
-                        *slot = updated;
-                    }
-                    cx.notify();
-                });
-            }
         })
         .detach();
     }

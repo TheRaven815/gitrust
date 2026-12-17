@@ -1,5 +1,6 @@
 //! Root 3-column desktop cockpit workspace for `GitRust`.
 
+mod bulk_sync;
 pub mod center;
 #[cfg(feature = "gui")]
 mod code_editor_pane;
@@ -138,6 +139,14 @@ pub struct CockpitWorkspace {
     pub(crate) refresh_pending: bool,
     pub(crate) write_in_flight: bool,
     pub(crate) initial_repo_loaded: bool,
+    /// Bulk Fetch / Pull / Push currently running across repositories, if any.
+    pub(crate) bulk_running: Option<crate::workspace::model::BulkOp>,
+    /// Whether the one-time startup "fetch all repositories" pass was already scheduled.
+    pub(crate) startup_sync_started: bool,
+    /// When all repository status badges were last re-read (throttles focus refreshes).
+    pub(crate) last_summaries_refresh: Option<std::time::Instant>,
+    /// Live per-repository bulk sync markers keyed by repository path.
+    pub(crate) repo_sync_marks: HashMap<String, crate::workspace::model::RepoSyncMark>,
     pub(crate) typography: TypographyMetrics,
     pub(crate) available_mono_fonts: Vec<String>,
     pub(crate) focus_handle: FocusHandle,
@@ -747,6 +756,10 @@ impl CockpitWorkspace {
             refresh_pending: false,
             write_in_flight: false,
             initial_repo_loaded: false,
+            bulk_running: None,
+            startup_sync_started: false,
+            last_summaries_refresh: None,
+            repo_sync_marks: HashMap::new(),
             typography,
             available_mono_fonts,
             focus_handle,
@@ -1985,7 +1998,11 @@ impl CockpitWorkspace {
                 self.start_async_fetch(cx);
                 return;
             }
-            CommandId::PushActive | CommandId::ForcePushLeaseConfirm => {
+            CommandId::PushActive => {
+                self.quick_push(cx);
+                return;
+            }
+            CommandId::ForcePushLeaseConfirm => {
                 self.execute_command(CommandId::OpenSmartPushDialog(None), window, cx);
                 return;
             }

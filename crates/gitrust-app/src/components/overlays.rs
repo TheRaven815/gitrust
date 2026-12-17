@@ -8,17 +8,16 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use gitrust_core::{
-    BatchFetchItemResult, CiStatusSummary, CommitPreview, CommitRequest, DiscoveredRepo,
-    GitHubRepoCategory, HistoryScope, Locale, MergeMode, MergePreview, PullStrategy, PushPlan,
-    RebasePlanEntry, RebasePreview, ResetMode, ResetPreview, StagingMode, StatusEntry,
-    UnifiedSelection, WorktreeId, WorktreeSyncPlan, WorktreeSyncStrategy,
-    split_remote_ref_with_remotes,
+    CiStatusSummary, CommitPreview, CommitRequest, DiscoveredRepo, GitHubRepoCategory,
+    HistoryScope, Locale, MergeMode, MergePreview, PullStrategy, PushPlan, RebasePlanEntry,
+    RebasePreview, ResetMode, ResetPreview, StagingMode, StatusEntry, UnifiedSelection, WorktreeId,
+    WorktreeSyncPlan, WorktreeSyncStrategy, split_remote_ref_with_remotes,
 };
 
 use crate::fuzzy::PreparedQuery;
 use crate::keymap::format_keystroke_for_platform;
 use crate::strings::UiStrings;
-use crate::workspace::model::{BranchEntry, CenterTab, RefKind, RepoSummary};
+use crate::workspace::model::{BranchEntry, BulkOp, BulkScope, CenterTab, RefKind, RepoSummary};
 
 /// Per-modal owned text input handle (`Entity<TextField>` in GUI builds, `String` in headless tests).
 ///
@@ -207,9 +206,7 @@ pub enum CommandId {
         delta: i32,
     },
     ScanNestedReposActive,
-    BatchFetchGroup(i64),
-    BatchFetchParentAndNested(WorktreeId),
-    BatchFetchAllRepos,
+    BulkSync(BulkOp, BulkScope),
     // First-Class Git Worktree Management
     OpenCreateWorktreeDialog,
     SwitchToWorktreeContext {
@@ -749,11 +746,6 @@ pub enum ActiveOverlay {
         selected: Vec<bool>,
         truncated: bool,
     },
-    BatchFetchDialog {
-        title: String,
-        running: bool,
-        results: Vec<BatchFetchItemResult>,
-    },
     CreateWorktreeDialog {
         create_new_branch: bool,
         path_input: ModalTextInput,
@@ -1234,11 +1226,31 @@ pub fn build_command_palette_items(locale: Locale) -> Vec<PickerRow> {
             None,
         ),
         (
-            CommandId::BatchFetchAllRepos,
+            CommandId::BulkSync(BulkOp::Fetch, BulkScope::All),
             if locale == Locale::Tr {
-                "Tüm Depoları Toplu Fetch Et"
+                "Tüm Depoları Fetch Et"
             } else {
-                "Batch Fetch All Repositories"
+                "Fetch All Repositories"
+            },
+            s.tab_repos,
+            None,
+        ),
+        (
+            CommandId::BulkSync(BulkOp::Pull, BulkScope::All),
+            if locale == Locale::Tr {
+                "Tüm Depoları Pull Et"
+            } else {
+                "Pull All Repositories"
+            },
+            s.tab_repos,
+            None,
+        ),
+        (
+            CommandId::BulkSync(BulkOp::Push, BulkScope::All),
+            if locale == Locale::Tr {
+                "Push Bekleyen Tüm Depoları Push Et"
+            } else {
+                "Push All Repositories With Unpushed Commits"
             },
             s.tab_repos,
             None,

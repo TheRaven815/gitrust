@@ -83,7 +83,7 @@
 - **Birleşik ve Klasik Sahneleme Modları:** Tek adımlı onay kutusu commit akışı (GitHub Desktop tarzı) ile klasik Staged/Unstaged iş akışı arasında anında geçiş; hunk/blok bazlı sahneleme, geri alma ve tek tıkla **Son Commit'i Geri Al**.
 - **Yüksek Performanslı Diff Görüntüleyici:** Yan Yana (Split) ve Birleşik (Unified) görünümler, kelime düzeyinde fark vurgusu, kübik bezier bağlantı şeritleri, etkileşimli genel bakış cetveli, görsel diff önizlemesi ve doğru ikili (binary) / büyük dosya korumaları.
 - **Devre Kesicili Sözdizimi Renklendirme:** Küçültülmüş (minified) veya devasa dosyaların arayüzü kilitlemesini önlemek için satır uzunluğu, kapsam derinliği ve süre limitleriyle korunan asenkron `syntect` renklendirmesi.
-- **Akıllı Senkronizasyon ve Otomatik Fetch:** Pull stratejisi seçici (Fast-Forward Only, Rebase + Autostash, Merge), giden commit önizlemeli Akıllı Push, OID kilitli `--force-with-lease`, belirli bir commit'e kadar push ve arka planda otomatik fetch.
+- **Akıllı Senkronizasyon ve Otomatik Fetch:** Hiç soru sormayan tek tık Pull (fast-forward yapar, çakışan yerel değişiklikleri otomatik stash eder, ayrışmış geçmişi merge eder — `pull.rebase` ayarlıysa rebase), sıradan dallar için tek tık Push (yalnızca alışılmadık hedeflerde Akıllı Push önizlemesi), OID kilitli `--force-with-lease`, belirli bir commit'e kadar push ve arka planda otomatik fetch.
 
 ### Commit Grafiği ve Kod Analizi
 - **Vektörel Commit Grafiği:** Yüksek DPI kübik bezier şerit çizimi, sayfalandırılmış geçmiş, soluklaştırılmış Conventional Commit önekleri ve yapılandırılmış arama (`author:`, `branch:`, `path:`, `after:`, `before:`, SHA, anahtar kelime).
@@ -91,7 +91,7 @@
 - **Dahili Proje Gezgini:** Satır içi Git kenar diff göstergesi, tek hunk geri alma ve işlenmiş Markdown önizlemeli kod görüntüleyici/düzenleyici.
 
 ### Gelişmiş Git ve Çoklu Depo İş Akışları
-- **Çoklu Depo Grupları ve Keşif:** Depoları SQLite destekli daraltılabilir gruplar halinde düzenleme, sembolik bağlantı/junction döngü korumalı iç içe depo tarama ve grup veya tüm depolar için hata izolasyonlu toplu fetch.
+- **Çoklu Depo Grupları ve Toplu Senkronizasyon:** Depoları SQLite destekli daraltılabilir gruplar halinde düzenleme, sembolik bağlantı/junction döngü korumalı iç içe depo tarama, açılışta tüm depoları fetch etme ve tüm depolar ya da bir grup için kenar çubuğunda satır satır canlı ilerlemeyle toplu Fetch / Pull / Push (toplu Pull yalnızca fast-forward yapar, ayrışmış depoları atlar).
 - **Birinci Sınıf Git Worktree Desteği:** Worktree oluşturma, kilitleme/kilidi açma, temizleme (prune), silme, yerinde bağlam değiştirme ve tek tıkla **Ana Worktree ile Eşitle**.
 - **Çakışma Çözümü ve Kurtarma:** Devam eden işlemler için kalıcı üst bilgi çubuğu (`Devam Et` / `Atla` / `İptal Et`) ve dahili 3 yönlü görsel çakışma çözücü.
 - **İleri Düzey İşlemler:** Commit önizlemeli Merge, Görsel Etkileşimli Rebase (`pick` / `reword` / `squash` / `fixup` / `drop` + yeniden sıralama), Cherry-Pick, Revert ve etkilenen dosya önizlemeli Reset (`soft` / `mixed` / `hard` / `keep`).

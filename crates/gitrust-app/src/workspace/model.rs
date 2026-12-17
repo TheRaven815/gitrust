@@ -17,6 +17,30 @@ pub enum ActivityRailTab {
     Settings,
 }
 
+/// Multi-repository sync action run inline from the repository list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BulkOp {
+    Fetch,
+    Pull,
+    Push,
+}
+
+/// Which registered repositories a [`BulkOp`] targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BulkScope {
+    All,
+    Group(i64),
+    ParentAndNested(WorktreeId),
+}
+
+/// Live per-repository marker shown on repository board rows during and after a bulk sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoSyncMark {
+    Running(BulkOp),
+    Skipped(String),
+    Failed(String),
+}
+
 /// Top segmented tabs inside the resizable left sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SidebarTab {

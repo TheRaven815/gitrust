@@ -1032,7 +1032,58 @@ impl CockpitWorkspace {
                                                 }),
                                             ),
                                     ),
-                            ),
+                            )
+                            .child({
+                                let on = prefs.fetch_all_on_startup;
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(palette.subtle.gpui())
+                                            .child(if locale == Locale::Tr {
+                                                "Açılışta tüm depoları fetch et"
+                                            } else {
+                                                "Fetch all repositories on startup"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("set-fetch-all-startup")
+                                            .px(px(7.0))
+                                            .py(px(2.5))
+                                            .rounded(px(5.0))
+                                            .bg(if on {
+                                                palette.select_soft.gpui()
+                                            } else {
+                                                palette.panel.gpui()
+                                            })
+                                            .border_1()
+                                            .border_color(if on {
+                                                palette.active_border.gpui()
+                                            } else {
+                                                palette.border.gpui()
+                                            })
+                                            .text_xs()
+                                            .text_color(palette.text.gpui())
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                let _ = this
+                                                    .prefs_store
+                                                    .update(|p| p.fetch_all_on_startup = !on);
+                                                cx.notify();
+                                            }))
+                                            .child(match (locale == Locale::Tr, on) {
+                                                (true, true) => "Açık",
+                                                (true, false) => "Kapalı",
+                                                (false, true) => "On",
+                                                (false, false) => "Off",
+                                            }),
+                                    )
+                            }),
                     )
                     // External Editor & Terminal Integration + GitHub Accounts
                     .child(self.render_external_tools_settings_section(locale, &prefs, cx))

@@ -8,12 +8,11 @@ use gpui::{Context, Window};
 
 #[cfg(feature = "gui")]
 use gitrust_core::{
-    AdvancedOpOutcome, BatchFetchTarget, Locale, MergeMode, OpRecoveryOutcome, ResetMode,
-    abort_in_progress_op, active_locale, continue_in_progress_op, delete_shelf, drop_stash,
-    lfs_fetch, lfs_prune, lfs_pull, lock_worktree, plan_sync_with_main_worktree, preview_merge,
-    preview_reset, prune_worktrees, remove_remote, remove_worktree, restore_shelf,
-    skip_in_progress_op, submodule_init, submodule_sync, submodule_update_recursive,
-    unlock_worktree,
+    AdvancedOpOutcome, Locale, MergeMode, OpRecoveryOutcome, ResetMode, abort_in_progress_op,
+    active_locale, continue_in_progress_op, delete_shelf, drop_stash, lfs_fetch, lfs_prune,
+    lfs_pull, lock_worktree, plan_sync_with_main_worktree, preview_merge, preview_reset,
+    prune_worktrees, remove_remote, remove_worktree, restore_shelf, skip_in_progress_op,
+    submodule_init, submodule_sync, submodule_update_recursive, unlock_worktree,
 };
 
 #[cfg(feature = "gui")]
@@ -441,77 +440,8 @@ impl CockpitWorkspace {
             CommandId::ScanNestedReposActive => {
                 self.start_async_nested_scan(cx);
             }
-            CommandId::BatchFetchGroup(group_id) => {
-                let title = self
-                    .repo_groups
-                    .iter()
-                    .find(|g| g.id == group_id)
-                    .map_or_else(
-                        || "Group Fetch".to_string(),
-                        |g| format!("Fetch · {}", g.name),
-                    );
-                let member_ids = self
-                    .group_memberships
-                    .get(&group_id)
-                    .cloned()
-                    .unwrap_or_default();
-                let targets: Vec<BatchFetchTarget> = member_ids
-                    .into_iter()
-                    .filter_map(|wt_id| {
-                        self.repos
-                            .iter()
-                            .find(|r| r.worktree_id == Some(wt_id))
-                            .map(|r| BatchFetchTarget {
-                                worktree_id: r.worktree_id,
-                                display_name: r.name.clone(),
-                                path: PathBuf::from(&r.path),
-                            })
-                    })
-                    .collect();
-                self.start_batch_fetch(title, targets, cx);
-            }
-            CommandId::BatchFetchParentAndNested(parent_id) => {
-                let mut targets = Vec::new();
-                if let Some(parent) = self.repos.iter().find(|r| r.worktree_id == Some(parent_id)) {
-                    targets.push(BatchFetchTarget {
-                        worktree_id: parent.worktree_id,
-                        display_name: parent.name.clone(),
-                        path: PathBuf::from(&parent.path),
-                    });
-                }
-                if let Some(children) = self.nested_repos.get(&parent_id) {
-                    for ch in children {
-                        if let Some(repo) = self
-                            .repos
-                            .iter()
-                            .find(|r| r.worktree_id == Some(ch.child_worktree_id))
-                        {
-                            targets.push(BatchFetchTarget {
-                                worktree_id: repo.worktree_id,
-                                display_name: repo.name.clone(),
-                                path: PathBuf::from(&repo.path),
-                            });
-                        }
-                    }
-                }
-                self.start_batch_fetch("Fetch Parent + Nested".to_string(), targets, cx);
-            }
-            CommandId::BatchFetchAllRepos => {
-                let targets: Vec<BatchFetchTarget> = self
-                    .repos
-                    .iter()
-                    .map(|r| BatchFetchTarget {
-                        worktree_id: r.worktree_id,
-                        display_name: r.name.clone(),
-                        path: PathBuf::from(&r.path),
-                    })
-                    .collect();
-                let title = if locale == Locale::Tr {
-                    "Toplu Fetch (Tüm Depolar)".to_string()
-                } else {
-                    "Batch Fetch (All Repositories)".to_string()
-                };
-                self.start_batch_fetch(title, targets, cx);
+            CommandId::BulkSync(op, scope) => {
+                self.start_bulk_sync(op, scope, false, cx);
             }
             other => return Err(other),
         }

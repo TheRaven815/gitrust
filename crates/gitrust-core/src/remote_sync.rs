@@ -116,8 +116,14 @@ pub struct FetchSummary {
 /// Pull policy for one-click updates and explicit strategy choices.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum PullStrategy {
-    /// Fast-forward a clean checkout, asking for a strategy on local edits or divergence.
+    /// One-click pull that never prompts: fast-forwards (carrying local edits and auto-stashing
+    /// them only when the incoming commits touch the same files) and integrates a diverged
+    /// history with a merge, or a rebase when `branch.<name>.rebase` / `pull.rebase` asks for it.
     Automatic,
+    /// Bulk-safe pull: fast-forwards like [`PullStrategy::Automatic`] but never creates merge or
+    /// rebase commits; a diverged branch is left untouched and reported as
+    /// [`PullOutcome::NeedsStrategy`].
+    FastForwardOrSkip,
     /// Safe default: fail rather than create an unintended merge commit.
     #[default]
     FastForwardOnly,
@@ -1107,18 +1113,20 @@ where
             .arg(format!("branch.{}.mergeoptions=", branch.trim()));
     }
     let flags: &[&str] = match strategy {
-        PullStrategy::Automatic | PullStrategy::FastForwardOnly => {
-            let automatic = strategy == PullStrategy::Automatic;
-            if automatic {
-                let status = read_working_tree_status(&dirs.worktree_root)?;
-                if !status.entries.is_empty() {
-                    return Ok(PullOutcome::NeedsStrategy {
-                        branch: status.branch.unwrap_or_else(|| "HEAD".into()),
-                        behind: status.counts.behind,
-                    });
+        PullStrategy::Automatic
+        | PullStrategy::FastForwardOrSkip
+        | PullStrategy::FastForwardOnly => {
+            let report_divergence = strategy != PullStrategy::FastForwardOnly;
+            let outcome = pull_fast_forward(&cmd, report_divergence, cancel, on_progress)?;
+            if strategy == PullStrategy::Automatic
+                && matches!(outcome, PullOutcome::NeedsStrategy { .. })
+            {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    return Err(CoreError::invalid_input("pull cancelled"));
                 }
+                return integrate_diverged_upstream(&cmd, &dirs);
             }
-            return pull_fast_forward(&cmd, automatic, cancel, on_progress);
+            return Ok(outcome);
         }
         PullStrategy::Merge => &["--no-rebase"],
         PullStrategy::RebaseAutostash => &["--rebase", "--autostash"],
@@ -1157,6 +1165,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn pull_fast_forward<F>(
     git: &GitCommand,
     automatic: bool,
@@ -1259,11 +1268,135 @@ where
                 Ok(())
             })();
             match recovery {
+                Ok(()) if automatic && has_tracked_local_changes(git)? => {
+                    // Local edits overlap the incoming commits: stash them around the
+                    // fast-forward exactly like `git pull --autostash` would.
+                    let out = git
+                        .clone()
+                        .args([
+                            "merge",
+                            "--ff-only",
+                            "--autostash",
+                            "--no-overwrite-ignore",
+                            "--",
+                            &incoming,
+                        ])
+                        .run_checked()
+                        .map_err(|_| original)?;
+                    autostash_outcome(git, &out.stdout_lossy())
+                }
                 Ok(()) => Err(original),
                 Err(err) => Err(CoreError::invalid_input(format!(
                     "{original}; could not safely restore the checkout from {incoming} to {old}: {err}"
                 ))),
             }
+        }
+    }
+}
+
+/// Returns `true` when tracked files carry staged or unstaged edits (untracked files ignored).
+fn has_tracked_local_changes(git: &GitCommand) -> CoreResult<bool> {
+    Ok(!git
+        .clone()
+        .read_only()
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .run_stdout_string()?
+        .trim()
+        .is_empty())
+}
+
+/// Maps a successful auto-stashing merge or rebase to an outcome, surfacing conflicts left
+/// behind while re-applying the stashed edits.
+fn autostash_outcome(git: &GitCommand, stdout: &str) -> CoreResult<PullOutcome> {
+    let conflicted_files: Vec<String> = git
+        .clone()
+        .read_only()
+        .args(["diff", "--name-only", "--diff-filter=U", "-z"])
+        .run_stdout_string()?
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if conflicted_files.is_empty() {
+        Ok(PullOutcome::Updated {
+            summary: stdout.trim().to_string(),
+        })
+    } else {
+        Ok(PullOutcome::Conflicts { conflicted_files })
+    }
+}
+
+/// Integrates a diverged upstream without prompting: merges by default (like GitHub Desktop),
+/// or rebases when `branch.<name>.rebase` / `pull.rebase` request it. Local edits are
+/// auto-stashed around the operation.
+fn integrate_diverged_upstream(
+    git: &GitCommand,
+    dirs: &ResolvedGitDirs,
+) -> CoreResult<PullOutcome> {
+    let branch = git
+        .clone()
+        .read_only()
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .run_stdout_string()?
+        .trim()
+        .to_owned();
+    let upstream = git
+        .clone()
+        .read_only()
+        .args([
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ])
+        .run_stdout_string()?
+        .trim()
+        .to_owned();
+    let config_value = |key: &str| -> Option<String> {
+        git.clone()
+            .read_only()
+            .args(["config", "--get", key])
+            .run_stdout_string()
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+    };
+    let rebase = config_value(&format!("branch.{branch}.rebase"))
+        .or_else(|| config_value("pull.rebase"))
+        .is_some_and(|v| {
+            matches!(
+                v.as_str(),
+                "true" | "yes" | "on" | "1" | "merges" | "m" | "interactive" | "i"
+            )
+        });
+    let cmd = if rebase {
+        git.clone().args(["rebase", "--autostash", &upstream])
+    } else {
+        git.clone().args([
+            "merge",
+            "--no-edit",
+            "--no-ff",
+            "--autostash",
+            "--no-overwrite-ignore",
+            &upstream,
+        ])
+    };
+    match cmd.run_checked() {
+        Ok(out) => autostash_outcome(git, &out.stdout_lossy()),
+        Err(err) => {
+            if let Ok(st) = read_working_tree_status(&dirs.worktree_root)
+                && st.has_conflicts
+            {
+                return Ok(PullOutcome::Conflicts {
+                    conflicted_files: st
+                        .entries
+                        .into_iter()
+                        .filter(|e| e.is_conflicted)
+                        .map(|e| e.path)
+                        .collect(),
+                });
+            }
+            Err(err)
         }
     }
 }

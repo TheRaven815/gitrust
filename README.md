@@ -83,7 +83,7 @@
 - **Unified & Classic Staging Modes:** Toggle between single-step checkbox commits (GitHub Desktop style) and traditional Staged/Unstaged workflows, with per-hunk and per-block staging/discarding plus 1-click **Undo Last Commit**.
 - **High-Performance Diff Viewer:** Split and Unified views, inline word-level diff emphasis, cubic-bezier bridge bands, interactive overview ruler, image diff preview, and accurate binary/large-file guards.
 - **Circuit-Breaker Syntax Highlighting:** Asynchronous `syntect` highlighting with strict line-length, scope-depth, and time budgets so minified or huge files never stall the UI.
-- **Smart Sync & Auto-Fetch:** Pull strategy picker (Fast-Forward Only, Rebase + Autostash, Merge), Smart Push with outgoing commit preview, OID-locked `--force-with-lease`, push up to a specific commit, and debounced background auto-fetch.
+- **Smart Sync & Auto-Fetch:** One-click Pull that never asks (fast-forwards, auto-stashes overlapping edits, and merges diverged history — or rebases when `pull.rebase` is set), one-click Push for ordinary branches with a Smart Push review only for unusual targets, OID-locked `--force-with-lease`, push up to a specific commit, and debounced background auto-fetch.
 
 ### Commit Graph & Code Analysis
 - **Vector Commit Graph:** High-DPI cubic-bezier lane rendering, paginated commit history, dimmed Conventional Commit prefixes, and structured search (`author:`, `branch:`, `path:`, `after:`, `before:`, SHA, keyword).
@@ -91,7 +91,7 @@
 - **Built-In Project Explorer:** Code viewer/editor with inline Git gutter diff, single-hunk revert, and rendered Markdown preview.
 
 ### Advanced Git & Multi-Repository Workflows
-- **Multi-Repo Groups & Discovery:** Organize repositories into collapsible SQLite-backed groups, discover nested repositories with symlink/junction loop protection, and run error-isolated batch fetch across groups or all repos.
+- **Multi-Repo Groups & Bulk Sync:** Organize repositories into collapsible SQLite-backed groups, discover nested repositories with symlink/junction loop protection, fetch every repository on startup, and run Fetch / Pull / Push across all repositories or a group with live per-row progress in the sidebar (bulk Pull only fast-forwards and skips diverged repositories).
 - **First-Class Git Worktrees:** Create, lock/unlock, prune, remove, switch context in place, and run 1-click **Sync with Main Worktree**.
 - **Conflict Resolution & Recovery:** Persistent in-progress operation banner (`Continue` / `Skip` / `Abort`) and built-in 3-way visual conflict resolver.
 - **Power Operations:** Merge with commit preview, Visual Interactive Rebase (`pick` / `reword` / `squash` / `fixup` / `drop` + reorder), Cherry-Pick, Revert, and Reset (`soft` / `mixed` / `hard` / `keep`) with affected-file preview.

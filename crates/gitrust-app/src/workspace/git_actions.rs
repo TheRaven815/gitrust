@@ -157,6 +157,18 @@ impl CockpitWorkspace {
                 ws.reconfigure_auto_fetch_targets();
                 ws.reload_repo_groups(cx);
                 ws.refresh_active_repo(cx);
+                ws.refresh_all_repo_summaries(cx);
+                if !ws.startup_sync_started {
+                    ws.startup_sync_started = true;
+                    if ws.prefs_store.snapshot().fetch_all_on_startup {
+                        ws.start_bulk_sync(
+                            crate::workspace::model::BulkOp::Fetch,
+                            crate::workspace::model::BulkScope::All,
+                            true,
+                            cx,
+                        );
+                    }
+                }
                 on_done(ws, cx);
                 cx.notify();
             });
@@ -726,6 +738,17 @@ impl CockpitWorkspace {
         up_to_commit: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.prepare_push(up_to_commit, false, cx);
+    }
+
+    /// One-click Push: pushes straight away when the plan is an ordinary fast-forward to the
+    /// branch's own upstream (or publishes a new branch), and only falls back to the Smart Push
+    /// review dialog for unusual targets.
+    pub(crate) fn quick_push(&mut self, cx: &mut Context<Self>) {
+        self.prepare_push(None, true, cx);
+    }
+
+    fn prepare_push(&mut self, up_to_commit: Option<String>, direct: bool, cx: &mut Context<Self>) {
         let Some(repo) = self.active_real_repo_path() else {
             self.status_bar.update(cx, |bar, cx| {
                 bar.push_notice(
@@ -750,7 +773,38 @@ impl CockpitWorkspace {
                 {
                     return;
                 }
+                let tr = active_locale() == Locale::Tr;
                 match plan_res {
+                    Ok(plan) if direct && plan.behind_remote > 0 => {
+                        ws.push_warn_notice(
+                            if tr {
+                                "Uzak dalda yeni commit'ler var. Önce Pull yapın."
+                            } else {
+                                "The remote branch has new commits. Pull first."
+                            },
+                            cx,
+                        );
+                    }
+                    Ok(plan)
+                        if direct
+                            && plan.outgoing_commits.is_empty()
+                            && !plan.is_new_remote_branch =>
+                    {
+                        ws.status_bar.update(cx, |bar, cx| {
+                            bar.push_notice(
+                                NoticeLevel::Info,
+                                if tr {
+                                    "Push edilecek commit yok"
+                                } else {
+                                    "Nothing to push"
+                                },
+                                cx,
+                            );
+                        });
+                    }
+                    Ok(plan) if direct && !plan.push_remote_differs_from_pull => {
+                        ws.start_async_push(Some(repo_for_check), plan, false, None, cx);
+                    }
                     Ok(plan) => {
                         let needs_lease = plan.behind_remote > 0;
                         ws.overlay = Some(ActiveOverlay::SmartPushDialog {
@@ -1824,7 +1878,7 @@ impl CockpitWorkspace {
                     if same_repo {
                         ws.refresh_active_repo(cx);
                         if and_push {
-                            ws.open_smart_push_dialog(None, cx);
+                            ws.quick_push(cx);
                         }
                     }
                 }
@@ -1945,6 +1999,7 @@ impl CockpitWorkspace {
         if !self.initial_repo_loaded {
             return;
         }
+        self.refresh_all_repo_summaries_throttled(cx);
         let Some(repo_path) = self.active_real_repo_path() else {
             return;
         };
@@ -2481,8 +2536,20 @@ impl CockpitWorkspace {
             return;
         };
 
-        if strategy == CheckoutDirtyStrategy::FailIfDirty && !self.changes.working_files.is_empty()
-        {
+        // Untracked files simply stay in the working tree when switching (Git refuses only if the
+        // target branch would overwrite one), so only staged/unstaged edits need a decision.
+        let tracked_edits = self
+            .changes
+            .status_entries
+            .iter()
+            .filter(|e| !e.is_untracked)
+            .count();
+        let strategy = if strategy == CheckoutDirtyStrategy::FailIfDirty && tracked_edits == 0 {
+            CheckoutDirtyStrategy::CarryChanges
+        } else {
+            strategy
+        };
+        if strategy == CheckoutDirtyStrategy::FailIfDirty {
             let modal_target = match &target {
                 CheckoutTarget::Local(local) => local.clone(),
                 CheckoutTarget::Remote { remote_ref, .. } => remote_ref.clone(),

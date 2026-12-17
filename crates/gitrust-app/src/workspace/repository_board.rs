@@ -16,6 +16,7 @@ use crate::components::overlays::{CommandId, ContextMenuItem};
 use crate::components::ui_icons::{UiIcon, render_ui_icon};
 use crate::components::virtual_list::build_virtual_list;
 use crate::theme::active_palette;
+use crate::workspace::model::{BulkOp, BulkScope, RepoSyncMark};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub(crate) enum RepoFilterMode {
@@ -446,6 +447,217 @@ impl CockpitWorkspace {
         self.sidebar.repo_board.key = None;
     }
 
+    /// One-click Fetch / Pull / Push across every repository. Progress shows on the rows.
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn render_bulk_sync_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let palette = active_palette();
+        let tr = active_locale() == Locale::Tr;
+        let (behind_repos, ahead_repos) = self.bulk_pending_counts();
+        let running = self.bulk_running;
+        let button = |op: BulkOp, icon: UiIcon, label: &'static str, count: usize, hint: String| {
+            let is_running = running == Some(op);
+            let busy = running.is_some();
+            let status_bar = self.status_bar.clone();
+            let highlight = count > 0 && !busy;
+            div()
+                .id(match op {
+                    BulkOp::Fetch => "bulk-fetch-all",
+                    BulkOp::Pull => "bulk-pull-all",
+                    BulkOp::Push => "bulk-push-all",
+                })
+                .flex_1()
+                .h(px(22.0))
+                .rounded(px(4.0))
+                .bg(if highlight {
+                    palette.select_soft.gpui()
+                } else {
+                    palette.card.gpui()
+                })
+                .border_1()
+                .border_color(if highlight {
+                    palette.active_border.gpui()
+                } else {
+                    palette.border.gpui()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(4.0))
+                .text_size(px(11.0))
+                .text_color(palette.text.gpui())
+                .when(busy && !is_running, |el| el.opacity(0.5))
+                .when(!busy, |el| {
+                    el.cursor_pointer()
+                        .hover(|s| s.bg(palette.hover.gpui()))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            ws.execute_command(CommandId::BulkSync(op, BulkScope::All), window, cx);
+                        }))
+                })
+                .on_hover(move |hovered, _, cx| {
+                    let hint = hovered.then(|| hint.clone());
+                    status_bar.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
+                })
+                .child(render_ui_icon(
+                    icon,
+                    11.0,
+                    if is_running || highlight {
+                        palette.primary.gpui()
+                    } else {
+                        palette.muted.gpui()
+                    },
+                ))
+                .child(if is_running {
+                    format!("{label}…")
+                } else {
+                    label.to_string()
+                })
+                .when(count > 0, |el| {
+                    el.child(
+                        div()
+                            .px(px(3.0))
+                            .rounded(px(3.0))
+                            .bg(palette.primary.gpui())
+                            .text_size(px(10.0))
+                            .text_color(palette.primary_text.gpui())
+                            .font_family(crate::theme::active_code_font())
+                            .child(count.to_string()),
+                    )
+                })
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .pb(px(3.0))
+            .child(button(
+                BulkOp::Fetch,
+                UiIcon::Refresh,
+                "Fetch",
+                0,
+                if tr {
+                    "Tüm depoları fetch et".to_string()
+                } else {
+                    "Fetch every repository".to_string()
+                },
+            ))
+            .child(button(
+                BulkOp::Pull,
+                UiIcon::ArrowDown,
+                "Pull",
+                behind_repos,
+                if tr {
+                    "Tüm depoları çek (yalnızca güvenli fast-forward; ayrışmış depolar atlanır)"
+                        .to_string()
+                } else {
+                    "Pull every repository (safe fast-forward only; diverged ones are skipped)"
+                        .to_string()
+                },
+            ))
+            .child(button(
+                BulkOp::Push,
+                UiIcon::ArrowUp,
+                "Push",
+                ahead_repos,
+                if tr {
+                    "Commit'lenmiş ama push edilmemiş tüm depoları gönder".to_string()
+                } else {
+                    "Push every repository with committed but unpushed work".to_string()
+                },
+            ))
+    }
+
+    /// Add / Clone / Init plus an overflow menu for less frequent repository list tools.
+    pub(super) fn render_repo_lifecycle_bar(
+        locale: Locale,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let palette = active_palette();
+        let tr = locale == Locale::Tr;
+        let button = |id: &'static str, label: &'static str, cmd: CommandId| {
+            div()
+                .id(id)
+                .flex_1()
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(palette.card.gpui())
+                .border_1()
+                .border_color(palette.border.gpui())
+                .hover(|s| s.bg(palette.hover.gpui()))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .text_color(palette.text.gpui())
+                .cursor_pointer()
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.execute_command(cmd.clone(), window, cx);
+                }))
+                .child(label)
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .pb(px(3.0))
+            .border_b_1()
+            .border_color(palette.border.gpui())
+            .child(button(
+                "repos-add-local-btn",
+                if tr { "+ Ekle" } else { "+ Add" },
+                CommandId::OpenAddRepoDialog,
+            ))
+            .child(button(
+                "repos-clone-btn",
+                if tr { "Klonla" } else { "Clone" },
+                CommandId::OpenCloneRepoDialog,
+            ))
+            .child(button(
+                "repos-init-btn",
+                "Init",
+                CommandId::OpenInitRepoDialog,
+            ))
+            .child(
+                div()
+                    .id("repos-more-btn")
+                    .px(px(5.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(palette.border.gpui())
+                    .bg(palette.card.gpui())
+                    .hover(|s| s.bg(palette.hover.gpui()))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |ws, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            ws.open_context_menu(
+                                event.position.x.into(),
+                                event.position.y.into(),
+                                vec![
+                                    board_action(
+                                        CommandId::OpenCreateGroupDialog,
+                                        if tr { "Yeni grup…" } else { "New group…" },
+                                        false,
+                                    ),
+                                    board_action(
+                                        CommandId::ScanNestedReposActive,
+                                        if tr {
+                                            "Aktif depodaki alt depoları tara"
+                                        } else {
+                                            "Scan active repository for nested repositories"
+                                        },
+                                        false,
+                                    ),
+                                ],
+                                cx,
+                            );
+                        }),
+                    )
+                    .child(render_ui_icon(UiIcon::MoreDots, 11.0, palette.muted.gpui())),
+            )
+    }
+
     #[allow(clippy::too_many_lines)]
     pub(super) fn render_repository_board(
         &mut self,
@@ -515,33 +727,35 @@ impl CockpitWorkspace {
                     }),
                 ),
             )
-            .child(
-                div()
-                    .id("ungrouped-drop")
-                    .px(px(5.0))
-                    .py(px(3.0))
-                    .text_xs()
-                    .text_color(palette.muted.gpui())
-                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                        style.bg(palette.select_soft.gpui())
-                    })
-                    .drag_over::<DraggedRepo>(move |style, _, _, _| {
-                        style.bg(palette.select_soft.gpui())
-                    })
-                    .on_drop(cx.listener(|ws, paths: &ExternalPaths, _, cx| {
-                        cx.stop_propagation();
-                        ws.drop_repository_paths(paths.paths(), None, cx);
-                    }))
-                    .on_drop(cx.listener(|ws, dragged: &DraggedRepo, _, cx| {
-                        cx.stop_propagation();
-                        ws.move_dragged_repo(dragged.id, None, None, cx);
-                    }))
-                    .child(if tr {
-                        "Grupsuz alana bırak"
-                    } else {
-                        "Drop here to ungroup"
-                    }),
-            )
+            .when(cx.has_active_drag(), |el| {
+                el.child(
+                    div()
+                        .id("ungrouped-drop")
+                        .px(px(5.0))
+                        .py(px(3.0))
+                        .text_xs()
+                        .text_color(palette.muted.gpui())
+                        .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                            style.bg(palette.select_soft.gpui())
+                        })
+                        .drag_over::<DraggedRepo>(move |style, _, _, _| {
+                            style.bg(palette.select_soft.gpui())
+                        })
+                        .on_drop(cx.listener(|ws, paths: &ExternalPaths, _, cx| {
+                            cx.stop_propagation();
+                            ws.drop_repository_paths(paths.paths(), None, cx);
+                        }))
+                        .on_drop(cx.listener(|ws, dragged: &DraggedRepo, _, cx| {
+                            cx.stop_propagation();
+                            ws.move_dragged_repo(dragged.id, None, None, cx);
+                        }))
+                        .child(if tr {
+                            "Grupsuz alana bırak"
+                        } else {
+                            "Drop here to ungroup"
+                        }),
+                )
+            })
             .when(self.sidebar.repo_board.rows.is_empty(), |el| {
                 el.child(
                     div()
@@ -602,7 +816,9 @@ impl CockpitWorkspace {
                     .on_click(cx.listener(move |ws, _, window, cx| ws.execute_command(CommandId::ToggleGroupCollapsed(id), window, cx)))
                     .on_mouse_down(MouseButton::Right, cx.listener(move |ws, event: &gpui::MouseDownEvent, _, cx| {
                         ws.open_context_menu(event.position.x.into(), event.position.y.into(), vec![
-                            board_action(CommandId::BatchFetchGroup(id), "Fetch", false),
+                            board_action(CommandId::BulkSync(BulkOp::Fetch, BulkScope::Group(id)), "Fetch", false),
+                            board_action(CommandId::BulkSync(BulkOp::Pull, BulkScope::Group(id)), "Pull", false),
+                            board_action(CommandId::BulkSync(BulkOp::Push, BulkScope::Group(id)), "Push", false),
                             board_action(CommandId::OpenRenameGroupDialog { group_id: id, current_name: ws.repo_groups.iter().find(|g| g.id == id).map_or_default(|g| g.name.clone()) }, if tr { "Yeniden adlandır" } else { "Rename group" }, false),
                             board_action(CommandId::MoveGroupOrder { group_id: id, delta: -1 }, if tr { "Yukarı taşı" } else { "Move up" }, false),
                             board_action(CommandId::MoveGroupOrder { group_id: id, delta: 1 }, if tr { "Aşağı taşı" } else { "Move down" }, false),
@@ -738,7 +954,10 @@ impl CockpitWorkspace {
                                 }
                                 if nested > 0 {
                                     actions.push(board_action(
-                                        CommandId::BatchFetchParentAndNested(id),
+                                        CommandId::BulkSync(
+                                            BulkOp::Fetch,
+                                            BulkScope::ParentAndNested(id),
+                                        ),
                                         if tr {
                                             "Depo ve alt depoları fetch et"
                                         } else {
@@ -832,14 +1051,67 @@ impl CockpitWorkspace {
                                     })
                                     .child(repo.name.clone()),
                             )
-                            .child(
+                            .child({
+                                let (text, color) = match self.repo_sync_marks.get(&repo.path) {
+                                    Some(RepoSyncMark::Running(op)) => (
+                                        format!(
+                                            "{} · {}",
+                                            repo.active_branch,
+                                            match (op, tr) {
+                                                (BulkOp::Fetch, true) => "fetch ediliyor…",
+                                                (BulkOp::Pull, true) => "pull ediliyor…",
+                                                (BulkOp::Push, true) => "push ediliyor…",
+                                                (BulkOp::Fetch, false) => "fetching…",
+                                                (BulkOp::Pull, false) => "pulling…",
+                                                (BulkOp::Push, false) => "pushing…",
+                                            }
+                                        ),
+                                        palette.primary.gpui(),
+                                    ),
+                                    Some(RepoSyncMark::Skipped(reason)) => {
+                                        (format!("⚠ {reason}"), palette.warning.gpui())
+                                    }
+                                    Some(RepoSyncMark::Failed(reason)) => (
+                                        format!("✕ {}", reason.lines().next().unwrap_or_default()),
+                                        palette.danger.gpui(),
+                                    ),
+                                    None => (repo.active_branch.clone(), palette.muted.gpui()),
+                                };
                                 div()
                                     .truncate()
                                     .text_size(px(10.0))
                                     .font_family(crate::theme::active_code_font())
-                                    .text_color(palette.muted.gpui())
-                                    .child(repo.active_branch.clone()),
-                            ),
+                                    .text_color(color)
+                                    .child(text)
+                            }),
+                    )
+                    .when_some(
+                        match self.repo_sync_marks.get(&repo.path) {
+                            Some(RepoSyncMark::Skipped(reason) | RepoSyncMark::Failed(reason)) => {
+                                Some(reason.clone())
+                            }
+                            _ => None,
+                        },
+                        |el, reason| {
+                            let status_bar = self.status_bar.clone();
+                            el.on_hover(move |hovered, _, cx| {
+                                let hint = hovered.then(|| reason.clone());
+                                status_bar.update(cx, |bar, cx| bar.set_hover_hint(hint, cx));
+                            })
+                        },
+                    )
+                    .when(
+                        matches!(
+                            self.repo_sync_marks.get(&repo.path),
+                            Some(RepoSyncMark::Running(_))
+                        ),
+                        |el| {
+                            el.child(render_ui_icon(
+                                UiIcon::Refresh,
+                                11.0,
+                                palette.primary.gpui(),
+                            ))
+                        },
                     )
                     .child(board_badges(dirty, ahead, behind, nested))
                     .into_any_element()
@@ -874,11 +1146,18 @@ fn board_badges(dirty: usize, ahead: u32, behind: u32, nested: usize) -> impl In
         .gap(px(4.0))
         .text_size(px(10.0))
         .font_family(crate::theme::active_code_font())
-        .when(ahead > 0 || behind > 0, |el| {
+        .when(behind > 0, |el| {
             el.child(
                 div()
-                    .text_color(palette.muted.gpui())
-                    .child(format!("↑{ahead} ↓{behind}")),
+                    .text_color(palette.remote.gpui())
+                    .child(format!("↓{behind}")),
+            )
+        })
+        .when(ahead > 0, |el| {
+            el.child(
+                div()
+                    .text_color(palette.primary.gpui())
+                    .child(format!("↑{ahead}")),
             )
         })
         .when(dirty > 0, |el| {

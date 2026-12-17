@@ -160,7 +160,6 @@ impl CockpitWorkspace {
             | ActiveOverlay::CiChecksDialog { .. }
             | ActiveOverlay::ForkSyncConflictDialog { .. }
             | ActiveOverlay::NestedReposConfirmDialog { .. }
-            | ActiveOverlay::BatchFetchDialog { .. }
             | ActiveOverlay::WorktreeSyncDialog { .. }
             | ActiveOverlay::RebaseDialog { .. }
             | ActiveOverlay::CherryPickDialog { .. }

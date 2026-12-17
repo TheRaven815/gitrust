@@ -355,7 +355,7 @@ impl CockpitWorkspace {
                     .on_hover(move |hovered, _, cx| {
                         let hint = hovered.then(|| {
                             if has_repo {
-                                format!("git pull --ff-only (↓{behind})")
+                                format!("Pull (↓{behind})")
                             } else {
                                 no_repo_hint.to_string()
                             }
@@ -418,7 +418,7 @@ impl CockpitWorkspace {
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                     this.execute_command(
-                                        CommandId::OpenSmartPushDialog(None),
+                                        CommandId::PushActive,
                                         window,
                                         cx,
                                     );
